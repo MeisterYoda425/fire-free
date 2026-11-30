@@ -1,0 +1,30 @@
+# Packages that install-firetv.ps1 disables on request ("pm disable-user --user 0"). One per line.
+# They are only DISABLED, never uninstalled; undo-debloat.ps1 (written by the installer) or uninstall-firetv.ps1 switches them back on.
+#
+# Deliberately NOT listed:
+#  - com.amazon.device.software.ota, com.amazon.device.software.ota.override and every other update/settings package:
+#    Fire OS security updates stay ON.
+#  - com.amazon.tv.launcher, com.amazon.firehomestarter, com.amazon.device.metrics, com.amazon.ftvads.deeplinking:
+#    protected by Fire OS 8 (pm refuses them). Fire Free bypasses Amazon's home screen with its Home service instead.
+#
+# Which packages exist depends on the Fire OS version; missing ones are skipped.
+
+# Ads and tracking
+com.amazon.hybridadidservice
+com.amazon.tv.acr
+com.amazon.media.recommendations
+com.amazon.sneakpeek
+com.amazon.shoptv.client
+com.amazon.shoptv.firetv.client
+com.amazon.minitv.android.app
+com.amazon.device.telemetry.emitter
+com.amazon.wirelessmetrics.service
+
+# Unused Amazon apps
+com.amazon.bueller.music
+com.amazon.tahoe
+com.amazon.gamehub
+com.amazon.tv.ftvambient
+com.amazon.storm.lightning.tutorial
+com.amazon.tmm.tutorial
+com.amazon.tv.livetv

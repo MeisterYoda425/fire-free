@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="180" height="180">
+  <title>Fire Free</title>
+  <rect width="180" height="180" rx="22" fill="#0b0b0d"/>
+  <path d="M50 38 L138 90 L50 142 Z" fill="#f4f4f6" stroke="#f4f4f6" stroke-width="10" stroke-linejoin="round"/>
+  <path d="M76 110 C68 96, 80 86, 84 72 C92 84, 102 92, 98 110 C95 122, 80 122, 76 110 Z" fill="#ff6a2b"/>
+</svg>

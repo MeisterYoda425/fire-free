@@ -1,0 +1,208 @@
+package de.firefree.launcher;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.LruCache;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** Image loader: memory LRU + disk cache, RGB_565 decode, 3 worker threads. */
+final class Img {
+    static final LruCache<String, Bitmap> MEM = new LruCache<String, Bitmap>((int) (Runtime.getRuntime().maxMemory() / 6)) {
+        @Override protected int sizeOf(String k, Bitmap b) { return b.getByteCount(); }
+    };
+    // Background priority: decoding must never steal CPU from the UI thread's animations.
+    static final ExecutorService POOL = Executors.newFixedThreadPool(3, r -> new Thread(() -> {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        r.run();
+    }));
+    static final Handler MAIN = new Handler(Looper.getMainLooper());
+    static final int MAX_DISK_FILES = 400; // shortcut: count-based trim, enough for a home screen's worth of art
+
+    interface Done { void on(Bitmap b); }
+
+    /**
+     * Backdrop with the home screen's dark gradients baked in (left fade for the text, bottom fade for the rows),
+     * so the GPU draws one full-screen layer per frame instead of three. Call off the main thread for big sizes.
+     */
+    static Bitmap scrim(Bitmap src, int w, int h) {
+        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas c = new android.graphics.Canvas(out);
+        android.graphics.Rect r = content(src); // without the black bars some backdrops carry
+        float s = Math.max(w / (float) r.width(), h / (float) r.height());
+        float dw = r.width() * s, dh = r.height() * s;
+        c.drawBitmap(src, r, new android.graphics.RectF((w - dw) / 2, (h - dh) / 2, (w + dw) / 2, (h + dh) / 2),
+                new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
+        android.graphics.Paint g = new android.graphics.Paint();
+        g.setDither(true);
+        // ≥80 % black under the whole text column (left ~55 %), so white/grey text keeps WCAG AA contrast on bright art
+        g.setShader(new android.graphics.LinearGradient(0, 0, w, 0, new int[] {0xF2000000, 0xE0000000, 0x70000000, 0x00000000},
+                new float[] {0f, .5f, .78f, 1f}, android.graphics.Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, h, g);
+        g.setShader(new android.graphics.LinearGradient(0, h, 0, h * .38f, new int[] {0xFF000000, 0xE0000000, 0x00000000}, null,
+                android.graphics.Shader.TileMode.CLAMP));
+        c.drawRect(0, h * .38f, w, h, g);
+        return out;
+    }
+
+    /**
+     * The picture without black bars: edge rows/columns are cut while every sampled pixel in them is near black.
+     * At most 30 % per side, so a dark scene is never mistaken for a bar.
+     */
+    static android.graphics.Rect content(Bitmap b) {
+        int w = b.getWidth(), h = b.getHeight(), l = 0, t = 0, r = w, btm = h;
+        while (t < h * .3f && dark(b, t, true)) t++;
+        while (btm > h * .7f && dark(b, btm - 1, true)) btm--;
+        while (l < w * .3f && dark(b, l, false)) l++;
+        while (r > w * .7f && dark(b, r - 1, false)) r--;
+        return new android.graphics.Rect(l, t, r, btm);
+    }
+
+    /** True if row (or column) `i` is black: 32 samples along it, none brighter than 18/255. */
+    static boolean dark(Bitmap b, int i, boolean row) {
+        int n = row ? b.getWidth() : b.getHeight();
+        for (int k = 0; k < 32; k++) {
+            int p = row ? b.getPixel(k * (n - 1) / 31, i) : b.getPixel(i, k * (n - 1) / 31);
+            if (((p >> 16) & 255) > 18 || ((p >> 8) & 255) > 18 || (p & 255) > 18) return false;
+        }
+        return true;
+    }
+
+    /** Rounded card image: BlurHash preview at once, then the real image crossfades in. */
+    static void into(RoundImage v, Jf.Pic pic) {
+        String url = pic.url;
+        v.setTag(url);
+        Bitmap hit = MEM.get(url);
+        if (hit != null) { v.set(hit, false); return; }
+        v.set(null, false);
+        Bitmap blurHit = pic.hash == null ? null : BLURS.get(pic.hash);
+        if (blurHit != null) v.set(blurHit, false);
+        else if (pic.hash != null) POOL.execute(() -> {
+            Bitmap bl = blur(pic.hash);
+            MAIN.post(() -> { if (bl != null && url.equals(v.getTag()) && v.cur == null) v.set(bl, false); });
+        });
+        get(v.getContext(), url, b -> {
+            if (b != null && url.equals(v.getTag())) v.set(b, v.cur != null);
+        });
+    }
+
+    /** Loads into memory/disk cache only, so the next backdrop is ready before it is shown. */
+    static void prefetch(Context c, String url) { get(c, url, b -> {}); }
+
+    // ---- BlurHash decoder (https://blurha.sh), 32x20 output, cached by hash.
+    static final LruCache<String, Bitmap> BLURS = new LruCache<>(200);
+    static final String B83 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~";
+
+    static Bitmap blur(String hash) {
+        if (hash == null || hash.length() < 6) return null;
+        Bitmap hit = BLURS.get(hash);
+        if (hit != null) return hit;
+        try {
+            int size = b83(hash, 0, 1), ny = size / 9 + 1, nx = size % 9 + 1;
+            if (hash.length() != 4 + 2 * nx * ny) return null;
+            float maxAc = (b83(hash, 1, 2) + 1) / 166f;
+            float[][] col = new float[nx * ny][];
+            int dc = b83(hash, 2, 6);
+            col[0] = new float[] {toLinear(dc >> 16), toLinear((dc >> 8) & 255), toLinear(dc & 255)};
+            for (int i = 1; i < col.length; i++) {
+                int v = b83(hash, 4 + i * 2, 6 + i * 2);
+                col[i] = new float[] {signPow((v / 361 - 9) / 9f) * maxAc, signPow((v / 19 % 19 - 9) / 9f) * maxAc, signPow((v % 19 - 9) / 9f) * maxAc};
+            }
+            int w = 32, h = 20;
+            int[] px = new int[w * h];
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                float r = 0, g = 0, b = 0;
+                for (int j = 0; j < ny; j++) for (int i = 0; i < nx; i++) {
+                    float basis = (float) (Math.cos(Math.PI * x * i / w) * Math.cos(Math.PI * y * j / h));
+                    float[] c = col[i + j * nx];
+                    r += c[0] * basis; g += c[1] * basis; b += c[2] * basis;
+                }
+                px[x + y * w] = 0xFF000000 | (toSrgb(r) << 16) | (toSrgb(g) << 8) | toSrgb(b);
+            }
+            Bitmap out = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888);
+            BLURS.put(hash, out);
+            return out;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static int b83(String s, int from, int to) {
+        int v = 0;
+        for (int i = from; i < to; i++) v = v * 83 + B83.indexOf(s.charAt(i));
+        return v;
+    }
+
+    static float toLinear(int c) { float x = c / 255f; return x <= .04045f ? x / 12.92f : (float) Math.pow((x + .055f) / 1.055f, 2.4f); }
+
+    static int toSrgb(float v) {
+        float x = Math.max(0f, Math.min(1f, v));
+        return (int) (x <= .0031308f ? x * 12.92f * 255 + .5f : (1.055f * Math.pow(x, 1 / 2.4f) - .055f) * 255 + .5f);
+    }
+
+    static float signPow(float v) { return Math.copySign(v * v, v); }
+
+    static void get(Context c, String url, Done done) {
+        Bitmap hit = MEM.get(url);
+        if (hit != null) { done.on(hit); return; }
+        Context app = c.getApplicationContext();
+        POOL.execute(() -> {
+            Bitmap b = load(app, url);
+            if (b != null) MEM.put(url, b);
+            MAIN.post(() -> done.on(b));
+        });
+    }
+
+    static Bitmap load(Context c, String url) {
+        File dir = new File(c.getCacheDir(), "img");
+        File f = new File(dir, sha1(url)); // a 32-bit hashCode could map two images to one file
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inPreferredConfig = url.contains("/Images/Logo") ? Bitmap.Config.ARGB_8888 : Bitmap.Config.RGB_565; // logos need alpha
+        if (f.exists()) {
+            Bitmap b = BitmapFactory.decodeFile(f.getPath(), o);
+            if (b != null) return b;
+        }
+        try {
+            HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
+            con.setConnectTimeout(4000);
+            con.setReadTimeout(8000);
+            if (con.getResponseCode() != 200) return null;
+            byte[] data;
+            try (InputStream in = con.getInputStream()) { data = Jf.readAll(in); }
+            dir.mkdirs();
+            try (FileOutputStream out = new FileOutputStream(f)) { out.write(data); }
+            trim(dir);
+            return BitmapFactory.decodeByteArray(data, 0, data.length, o);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static String sha1(String s) {
+        try {
+            StringBuilder b = new StringBuilder();
+            for (byte x : java.security.MessageDigest.getInstance("SHA-1").digest(s.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                b.append(String.format("%02x", x));
+            return b.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(s.hashCode()) + "_" + s.length();
+        }
+    }
+
+    static void trim(File dir) {
+        File[] files = dir.listFiles();
+        if (files == null || files.length <= MAX_DISK_FILES) return;
+        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+        for (int i = 0; i < files.length - MAX_DISK_FILES; i++) files[i].delete();
+    }
+}

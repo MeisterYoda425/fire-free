@@ -1,0 +1,28 @@
+# build output
+launcher/build/
+*.apk
+*.idsig
+*.class
+*.dex
+
+# signing: never commit keys or passwords
+*.keystore
+*.jks
+*.p12
+*.pem
+signing.local.ps1
+
+# local files written by the scripts / the server
+undo-debloat.ps1
+platform-tools/
+server/*.json
+server/*.log
+server/*.txt
+server/venv/
+__pycache__/
+
+# editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

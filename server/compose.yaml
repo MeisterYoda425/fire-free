@@ -1,0 +1,32 @@
+# Example for TrueNAS SCALE (Apps -> Discover Apps -> ⋮ -> Install via YAML) or plain Docker Compose.
+# Replace every value marked CHANGE-ME. Nothing here is needed by the Fire Free app itself.
+#
+# JELLYFIN_API_KEY: Jellyfin -> Dashboard -> API Keys. Never commit a filled-in copy of this file.
+# MEDIA_PATH:       the host folder that holds your Jellyfin libraries (Filme, Serien, Musik, Musikvideos ...).
+#                   The scripts live in a sub-folder "fire-free-trailers" there: copy server/*.py into it first.
+# Tools are installed into a venv in that folder once and reused on every restart.
+# Runs as the 568:568 user (TrueNAS "apps"), not root. Change user/OWNER to the user that runs Jellyfin.
+#   Once, before the first start:  chown -R 568:568 <MEDIA_PATH>/fire-free-trailers
+services:
+  trailers:
+    image: python:3.12-slim
+    container_name: fire-free-trailers
+    restart: unless-stopped
+    user: "568:568"
+    environment:
+      JELLYFIN_URL: "http://CHANGE-ME-jellyfin-host:8096"
+      JELLYFIN_API_KEY: "CHANGE-ME"
+      MAX_HEIGHT: "1080"
+      INTERVAL_HOURS: "24"
+      OWNER: "568:568"
+      TZ: Europe/Berlin
+      HOME: /data/fire-free-trailers  # pip and yt-dlp caches; the apps user has no home in the image
+    volumes:
+      - /CHANGE-ME/path/to/media:/data
+    command:
+      - sh
+      - -c
+      - >
+        V=/data/fire-free-trailers/venv;
+        [ -x $$V/bin/python ] || { python -m venv $$V && $$V/bin/pip install -q "yt-dlp[default]" deno imageio-ffmpeg; };
+        exec $$V/bin/python -u /data/fire-free-trailers/trailers.py

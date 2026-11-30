@@ -1,0 +1,8 @@
+﻿# Copy to signing.local.ps1 (untracked, see .gitignore) and fill in. Never commit the keystore or its passwords.
+#
+# Create a release keystore once (keep it and its password safe; losing it means users must uninstall to update):
+#   keytool -genkeypair -keystore C:\path\to\fire-free-release.jks -alias firefree -keyalg RSA -keysize 2048 -validity 10000
+$env:FIREFREE_KEYSTORE      = 'C:\path\to\fire-free-release.jks'
+$env:FIREFREE_KEYSTORE_PASS = 'change-me'
+# $env:FIREFREE_KEY_ALIAS   = 'firefree'      # default
+# $env:FIREFREE_KEY_PASS    = 'change-me'     # default: same as the keystore password
