@@ -1,8 +1,8 @@
 # Fire Free
 
-[![Release](https://img.shields.io/github/v/release/OWNER/REPO)](https://github.com/OWNER/REPO/releases/latest)
-[![Lizenz: MIT](https://img.shields.io/github/license/OWNER/REPO)](LICENSE)
-[![Downloads](https://img.shields.io/github/downloads/OWNER/REPO/total)](https://github.com/OWNER/REPO/releases)
+[![Release](https://img.shields.io/github/v/release/MeisterYoda425/fire-free)](https://github.com/MeisterYoda425/fire-free/releases/latest)
+[![Lizenz: MIT](https://img.shields.io/github/license/MeisterYoda425/fire-free)](LICENSE)
+[![Downloads](https://img.shields.io/github/downloads/MeisterYoda425/fire-free/total)](https://github.com/MeisterYoda425/fire-free/releases)
 
 Ein ruhiger, werbefreier Startbildschirm für den **Amazon Fire TV** (entwickelt und getestet auf dem Fire TV 4K Max, Fire OS 8), bedient mit der Fernbedienung aus etwa drei Metern Abstand. Apps und eigene Filme stehen im Mittelpunkt, Amazons Werbung nicht.
 
