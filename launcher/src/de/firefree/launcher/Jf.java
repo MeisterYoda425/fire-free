@@ -63,6 +63,7 @@ final class Jf {
             case "latest": return "/Items/Latest?" + u + "&Limit=20&IncludeItemTypes=Movie,Series" + FIELDS;
             case "fav":    return "/Items?" + u + "&Filters=IsFavorite&IncludeItemTypes=Movie,Series,MusicAlbum&Recursive=true"
                                 + "&SortBy=DateCreated&SortOrder=Descending&Limit=20" + FIELDS;
+            case "upcoming": return "/Shows/Upcoming?" + u + "&Limit=24" + FIELDS;
             case "music":  return "/Items?" + u + "&IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=Random&Limit=16" + FIELDS;
             case "ambient": return "/Items?" + u + "&IncludeItemTypes=Movie,Series&Recursive=true&SortBy=Random&ImageTypes=Backdrop&Limit=30"; // idle screen, no row
             default:       return "/Items?" + u + "&IncludeItemTypes=Movie,Series&Recursive=true&SortBy=Random"
@@ -101,10 +102,52 @@ final class Jf {
         try { return read(cacheFile(key)); } catch (Exception e) { return null; }
     }
 
-    String search(String term) throws Exception {
+    String search(String term, boolean music) throws Exception {
         return http("GET", "/Items?userId=" + user() + "&searchTerm=" + URLEncoder.encode(term, "UTF-8")
-                + "&IncludeItemTypes=Movie,Series,Episode&Recursive=true&Limit=30" + FIELDS, null);
+                + "&IncludeItemTypes=Movie,Series,Episode" + (music ? ",MusicAlbum,MusicArtist,Audio" : "") + "&Recursive=true&Limit=30" + FIELDS, null);
     }
+
+    String byGenre(String genre) throws Exception {
+        return http("GET", "/Items?userId=" + user() + "&Genres=" + URLEncoder.encode(genre, "UTF-8")
+                + "&IncludeItemTypes=Movie,Series&Recursive=true&SortBy=SortName&Limit=30" + FIELDS, null);
+    }
+
+    /** Genre names of films and series, cached in prefs ("|"-separated) for the search page and "Überrasch mich". */
+    List<String> genres(boolean refresh) {
+        List<String> out = new ArrayList<>();
+        try {
+            if (refresh) {
+                JSONArray a = new JSONObject(http("GET", "/Genres?userId=" + user() + "&IncludeItemTypes=Movie,Series&SortBy=SortName", null)).optJSONArray("Items");
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; a != null && i < a.length(); i++) sb.append(i > 0 ? "|" : "").append(a.getJSONObject(i).optString("Name"));
+                prefs.edit().putString("genres", sb.toString()).apply();
+            }
+        } catch (Exception ignored) {}
+        String g = prefs.getString("genres", "");
+        if (!g.isEmpty()) out.addAll(java.util.Arrays.asList(g.split("[|]")));
+        return out;
+    }
+
+    /** One random unplayed film, optionally of a genre and a length class (0 any, 1 under 90 min, 2 90 to 150, 3 over 150); null if none fits. */
+    Item surprise(String genre, int len) throws Exception {
+        String q = "/Items?userId=" + user() + "&IncludeItemTypes=Movie&Recursive=true&SortBy=Random&Filters=IsUnplayed&Limit=60" + FIELDS
+                + (genre.isEmpty() ? "" : "&Genres=" + URLEncoder.encode(genre, "UTF-8"));
+        for (Item it : parse(http("GET", q, null))) {
+            long min = it.runTicks / 600_000_000L;
+            if (len == 0 || it.runTicks == 0 || (len == 1 ? min < 90 : len == 2 ? min >= 90 && min <= 150 : min > 150)) return it;
+        }
+        return null;
+    }
+
+    /** Sessions of this user that are playing something right now (any device), newest first. */
+    List<JSONObject> playing() throws Exception {
+        JSONArray a = new JSONArray(http("GET", "/Sessions?ControllableByUserId=" + user() + "&ActiveWithinSeconds=90", null));
+        List<JSONObject> out = new ArrayList<>();
+        for (int i = 0; i < a.length(); i++) if (a.getJSONObject(i).optJSONObject("NowPlayingItem") != null) out.add(a.getJSONObject(i));
+        return out;
+    }
+
+    void playPause(String sessionId) throws Exception { http("POST", "/Sessions/" + sessionId + "/Playing/PlayPause", null); }
 
     /** Stream URL of the first local trailer file of a movie/series, or null if the server has none. */
     String localTrailerUrl(String itemId) {
@@ -182,8 +225,10 @@ final class Jf {
 
     // ---- Items
     static final class Item {
-        String id, name, type, series, seriesId, overview, artist;
+        String id, name, type, series, seriesId, overview, artist, albumId, albumTag;
         boolean isAlbum() { return "MusicAlbum".equals(type); }
+        /** Music is square art: album, artist, track. */
+        boolean isSquare() { return isAlbum() || "MusicArtist".equals(type) || "Audio".equals(type); }
         int season, episode, year;
         long runTicks, posTicks;
         double played, stars;
@@ -224,6 +269,8 @@ final class Jf {
         it.series = o.optString("SeriesName", null);
         it.artist = o.optString("AlbumArtist", null);
         it.seriesId = o.optString("SeriesId", null);
+        it.albumId = o.optString("AlbumId", null);
+        it.albumTag = o.optString("AlbumPrimaryImageTag", null);
         it.overview = o.optString("Overview", "");
         it.stars = o.optDouble("CommunityRating", 0);
         it.season = o.optInt("ParentIndexNumber");
@@ -286,6 +333,7 @@ final class Jf {
     }
 
     static Pic poster(Item it, int h) {
+        if (it.primaryTag == null && it.albumId != null && it.albumTag != null) return img(it, it.albumId, "Primary", it.albumTag, "maxHeight=" + h); // a track shows its album's cover
         if (it.isEpisode() && it.seriesId != null && it.seriesPrimaryTag != null)
             return img(it, it.seriesId, "Primary", it.seriesPrimaryTag, "maxHeight=" + h);
         return img(it, it.id, "Primary", it.primaryTag, "maxHeight=" + h);

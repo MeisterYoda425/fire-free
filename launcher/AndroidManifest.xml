@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="de.firefree.launcher"
-    android:versionCode="2"
+    android:versionCode="10000"
     android:versionName="1.0.0">
 
     <!-- targetSdk 28: no package-visibility rules, so the app list works without QUERY_ALL_PACKAGES -->
@@ -12,6 +12,8 @@
     <!-- granted once via adb (pm grant): lets Fire Free re-enable its Home service after updates -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- "Apps: zuletzt benutzt": granted once via adb (appops set ... GET_USAGE_STATS allow) -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 

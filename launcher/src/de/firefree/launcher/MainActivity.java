@@ -71,11 +71,12 @@ public class MainActivity extends Activity {
         // reachable through the full settings menu instead (ACTION_SETTINGS tile).
         {"Alle Einstellungen", "Bild, Ton, Konto", null},
     };
-    static final String[] JF_ROWS = {"resume", "next", "latest", "suggest", "fav", "musicRecent", "musicTop", "music"};
-    static final String[] POSTER_ROWS = {"latest", "suggest", "fav", "musicRecent", "musicTop", "music"};
+    static final String[] JF_ROWS = {"resume", "next", "latest", "suggest", "fav", "musicRecent", "musicTop", "music", "upcoming"};
+    static final String[] POSTER_ROWS = {"latest", "upcoming", "suggest", "fav", "musicRecent", "musicTop", "music"};
     // choices of the "Startseite" settings; the pref stores the index, the defaults are the old fixed values
     static final int[] WHEEL_N = {4, 8, 12}, ROTATE_S = {5, 8, 12, 20}, TRAILER_S = {3, 5, 6, 8}, SHUFFLE_MIN = {15, 30, 60, 0};
     static final int[] AMBIENT_MIN = {0, 2, 5, 10, 30}, AMBIENT_SEC = {10, 20, 40}, SLEEP_MIN = {0, 15, 30, 45, 60, 90};
+    static final String[] GOTO_APPS = {null, MAIN_APP, "org.smarttube.stable", "last"}; // "Nach dem Einschalten": index = pref "bootApp"
     static final float[] AMBIENT_DIM = {.4f, .6f, .8f};
     static final float[] TRAILER_VOL = {0f, .3f, .6f}, THEME_VOL = {.2f, .35f, .6f};
     static final DecelerateInterpolator EASE = new DecelerateInterpolator(1.6f);
@@ -128,6 +129,7 @@ public class MainActivity extends Activity {
         jf = new Jf(this);
         prefs = getSharedPreferences("ui", MODE_PRIVATE);
         buildUi();
+        bootPending = SystemClock.elapsedRealtime() < 180_000; // the TV was just switched on: "Nach dem Einschalten" may open an app
         if (jf.connected()) for (String k : JF_ROWS) rowJson.put(k, jf.cachedRow(k));
         if (jf.connected()) ambJson = jf.cachedRow("ambient");
         applyJellyfin();
@@ -175,6 +177,11 @@ public class MainActivity extends Activity {
         super.onResume();
         resumed = true;
         new Thread(() -> HomeService.ensureEnabled(getApplicationContext())).start(); // also here; may pause briefly, never on the UI thread
+        if (!sleepAmbient && (screenWasOff || bootPending)) openAfterWake();
+        bootPending = false;
+        refreshUsage();
+        nowTick.run();
+        wxTick.run();
         if (shuffleMs() > 0 && System.currentTimeMillis() - lastShuffle > shuffleMs()) { // back after a while: show something else on top
             lastShuffle = System.currentTimeMillis();
             shuffleSeed = System.nanoTime();
@@ -210,6 +217,8 @@ public class MainActivity extends Activity {
         super.onPause();
         resumed = false;
         ui.removeCallbacks(autoRefresh);
+        ui.removeCallbacks(nowTick);
+        ui.removeCallbacks(wxTick);
         ui.removeCallbacks(ambientCheck);
         hideAmbient();
         ui.removeCallbacks(tick);
@@ -351,13 +360,16 @@ public class MainActivity extends Activity {
         Runnable follow = () -> heroBox.setTranslationY(heroSpace.getTop() - scroller.getScrollY());
         heroSpace.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> follow.run());
         scroller.setOnScrollChangeListener((v, x, y, ox, oy) -> follow.run());
-        for (String k : new String[] {"apps", "ctx", "fav", "latest", "suggest", "musicRecent", "musicTop", "music"}) { // settings: own page via the top button
+        for (String k : new String[] {"apps", "ctx", "now", "fav", "latest", "upcoming", "suggest", "musicRecent", "musicTop", "music"}) { // settings: own page via the top button
             Section s = new Section(k);
             sections.put(k, s);
             page.addView(s.view);
         }
         sections.get("apps").label.setText("Apps");
         sections.get("latest").label.setText("Neu auf dem Server");
+        sections.get("upcoming").label.setText("Demnächst");
+        sections.get("now").label.setText("Jetzt läuft");
+        sections.get("now").view.setVisibility(View.GONE);
         sections.get("suggest").label.setText("Vorschläge für dich");
         sections.get("fav").label.setText("Merkliste");
         sections.get("musicRecent").label.setText("Zuletzt gehört");
@@ -396,6 +408,10 @@ public class MainActivity extends Activity {
         w.setText("↓ –");
         w.setVisibility(showRate() ? View.VISIBLE : View.GONE);
         status.addView(w);
+        TextView wx = text(15, INK2, false); // weather: "12° · Regen"
+        wx.setPadding(dp(16), 0, 0, 0);
+        wx.setVisibility(View.GONE);
+        status.addView(wx);
         TextView sl = text(15, INK, false); // sleep timer: "Schlaf 24 min" while it runs
         sl.setPadding(dp(16), 0, 0, 0);
         sl.setVisibility(View.GONE);
@@ -403,7 +419,8 @@ public class MainActivity extends Activity {
         TextView cl = text(22, INK, false);
         cl.setPadding(dp(16), 0, 0, 0);
         status.addView(cl);
-        if (current == null) { rate = w; clock = cl; sleepChip = sl; } else { pageRate = w; pageClock = cl; pageSleepChip = sl; }
+        if (current == null) { rate = w; clock = cl; sleepChip = sl; wxChip = wx; } else { pageRate = w; pageClock = cl; pageSleepChip = sl; pageWxChip = wx; }
+        wxShow();
         bar.addView(status, new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL));
         return bar;
     }
@@ -625,12 +642,12 @@ public class MainActivity extends Activity {
         if (!selectsTitle(v)) stopTheme(); // apps, menu: quiet
         ui.removeCallbacks(trailerStart);
         Section s = sectionOf(v);
-        Section apps = sections.get("apps"), ctx = sections.get("ctx");
+        Section apps = sections.get("apps"), ctx = sections.get("ctx"), now = sections.get("now");
         // Top block (apps + continue row) keeps the hero visible; deeper rows scroll up and dim the backdrop.
-        boolean top = s == null || s == apps || s == ctx;
+        boolean top = s == null || s == apps || s == ctx || s == now;
         int H = getResources().getDisplayMetrics().heightPixels;
         // continue row: slide up just enough that it is fully on screen; deeper rows: row at the top
-        scrollTo(s == ctx ? Math.max(0, s.view.getBottom() + dp(16) - H) : top ? 0 : s.view.getTop() - dp(56));
+        scrollTo(s == ctx || s == now ? Math.max(0, s.view.getBottom() + dp(16) - H) : top ? 0 : s.view.getTop() - dp(56));
         setBackdropDim(top ? 1f : .35f);
         // The continue row belongs to Moonfin/Jellyfin: hide it softly while another app tile is focused.
         boolean appTile = s == apps && v.getTag() instanceof ResolveInfo;
@@ -1039,7 +1056,7 @@ public class MainActivity extends Activity {
     /** A card in a media row, or the wheel itself: focus that means "this title". */
     boolean selectsTitle(View v) {
         Section s = sectionOf(v);
-        return v != null && (v == heroSpace || (s != null && s != sections.get("apps")));
+        return v != null && (v == heroSpace || (s != null && s != sections.get("apps") && s != sections.get("now")));
     }
 
     final Runnable themeStart = () -> {
@@ -1228,7 +1245,7 @@ public class MainActivity extends Activity {
             catch (Exception ignored) {}
         });
         for (String k : JF_ROWS) {
-            if ((k.equals("fav") || k.startsWith("music")) && !rowOn(k)) continue; // hidden rows cost no request
+            if ((k.equals("fav") || k.startsWith("music") || k.equals("upcoming")) && !rowOn(k)) continue; // hidden rows cost no request
             // random picks: new ones every 6 h, never reshuffled while you look at them (unless there is nothing yet)
             if ((k.equals("suggest") || k.equals("music")) && !first && rowJson.get(k) != null && System.currentTimeMillis() - lastSuggest < 6 * 3600_000L) continue;
             if (k.equals("suggest")) lastSuggest = System.currentTimeMillis();
@@ -1333,6 +1350,7 @@ public class MainActivity extends Activity {
         s.items.removeAllViews();
         List<Jf.Item> list = rowOn(key) ? Jf.parse(rowJson.get(key)) : new ArrayList<>();
         if (key.equals("latest") || key.equals("suggest")) { Set<String> nope = blocked(); list.removeIf(it -> isBlocked(it, nope)); }
+        if (key.equals("upcoming")) { Set<String> once = new HashSet<>(); list.removeIf(it -> !once.add(seriesOrId(it))); } // each series once
         for (Jf.Item it : list) s.items.addView(mediaCard(it, true));
         s.view.setVisibility(list.isEmpty() ? View.GONE : View.VISIBLE);
         restoreFocus(s, f);
@@ -1349,7 +1367,7 @@ public class MainActivity extends Activity {
     }
 
     View mediaCard(Jf.Item it, boolean poster) {
-        int w = poster ? posterW : wideW, h = it.isAlbum() ? posterW : poster ? posterW * 3 / 2 : wideW * 9 / 16; // album covers are square
+        int w = poster ? posterW : wideW, h = it.isSquare() ? posterW : poster ? posterW * 3 / 2 : wideW * 9 / 16; // album covers are square
         FrameLayout card = new FrameLayout(this);
         RoundImage img = new RoundImage(this, dp(6));
         card.addView(img, new FrameLayout.LayoutParams(-1, -1));
@@ -1397,6 +1415,11 @@ public class MainActivity extends Activity {
      * moonfin://item?id=…&serverId=…&userId=…). Falls back to the official Jellyfin app's StartupActivity.
      */
     void openInJellyfin(Jf.Item it) {
+        if (isLocked(MAIN_APP)) { askPin("PIN", () -> openItem(it)); return; }
+        openItem(it);
+    }
+
+    void openItem(Jf.Item it) {
         String sid = jf.prefs.getString("sid", "");
         Uri link = Uri.parse("moonfin://item?id=" + it.id + (sid.isEmpty() ? "" : "&serverId=" + sid) + "&userId=" + jf.user());
         try {
@@ -1553,7 +1576,14 @@ public class MainActivity extends Activity {
         Map<ResolveInfo, String> label = new HashMap<>();
         for (ResolveInfo ri : apps.values())
             if (!hidden.contains(ri.activityInfo.packageName)) { rest.add(ri); label.put(ri, ri.loadLabel(pm).toString()); }
-        Collections.sort(rest, (a, c) -> label.get(a).compareToIgnoreCase(label.get(c)));
+        boolean recent = pref("usageFirst", 0) == 1 && !usage.isEmpty();
+        Collections.sort(rest, (a, c) -> {
+            if (recent) {
+                int u = Long.compare(usage.getOrDefault(c.activityInfo.packageName, 0L), usage.getOrDefault(a.activityInfo.packageName, 0L));
+                if (u != 0) return u;
+            }
+            return label.get(a).compareToIgnoreCase(label.get(c));
+        });
         ordered.addAll(rest);
         allApps = ordered; // the Apps page shows the same list
 
@@ -1690,6 +1720,12 @@ public class MainActivity extends Activity {
     }
 
     void launch(String pkg) {
+        if (isLocked(pkg)) { askPin("PIN", () -> launchNow(pkg)); return; }
+        launchNow(pkg);
+    }
+
+    void launchNow(String pkg) {
+        prefs.edit().putString("lastApp", pkg).apply();
         PackageManager pm = getPackageManager();
         Intent i = pm.getLeanbackLaunchIntentForPackage(pkg);
         if (i == null) i = pm.getLaunchIntentForPackage(pkg);
@@ -1699,11 +1735,14 @@ public class MainActivity extends Activity {
     void appMenu(ResolveInfo ri) {
         String pkg = ri.activityInfo.packageName;
         List<String> favs = favorites();
-        boolean fav = favs.contains(pkg);
-        String[] opts = {fav ? "Aus Favoriten entfernen" : "Zu Favoriten (nach vorne)", "Ausblenden", "Deinstallieren"};
+        boolean fav = favs.contains(pkg), locked = isLocked(pkg);
+        List<String> opts = new ArrayList<>(Arrays.asList(fav ? "Aus Favoriten entfernen" : "Zu Favoriten (nach vorne)", "Ausblenden", "Deinstallieren"));
+        if (fav) { opts.add("Nach links"); opts.add("Nach rechts"); }
+        opts.add(locked ? "Entsperren" : "Mit PIN sperren");
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(ri.loadLabel(getPackageManager()))
-                .setItems(opts, (d, which) -> {
+                .setItems(opts.toArray(new String[0]), (d, which) -> {
+                    String o = opts.get(which);
                     if (which == 0) {
                         if (fav) favs.remove(pkg); else favs.add(pkg);
                         prefs.edit().putString("favs", TextUtils.join(",", favs)).apply();
@@ -1711,12 +1750,33 @@ public class MainActivity extends Activity {
                         Set<String> h = hidden();
                         h.add(pkg);
                         prefs.edit().putStringSet("hidden", h).apply();
-                    } else {
+                    } else if (which == 2) {
                         startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg)));
+                    } else if (o.startsWith("Nach ")) {
+                        moveFavorite(favs, pkg, o.equals("Nach links") ? -1 : 1);
+                    } else if (locked) {
+                        askPin("PIN", () -> { setLocked(pkg, false); refreshPage(); });
+                        return;
+                    } else if (!hasPin()) {
+                        newPin(() -> setLocked(pkg, true));
+                        return;
+                    } else {
+                        setLocked(pkg, true);
                     }
                     loadApps();
                     refreshPage(); // the Apps page shows the change at once
                 }).show();
+    }
+
+    /** Swaps a favourite with the next one in that direction that is actually shown (not uninstalled, not hidden). */
+    void moveFavorite(List<String> favs, String pkg, int dir) {
+        Set<String> shown = new HashSet<>();
+        for (ResolveInfo r : allApps) shown.add(r.activityInfo.packageName);
+        int i = favs.indexOf(pkg), j = i + dir;
+        while (j >= 0 && j < favs.size() && !shown.contains(favs.get(j))) j += dir;
+        if (i < 0 || j < 0 || j >= favs.size()) return;
+        Collections.swap(favs, i, j);
+        prefs.edit().putString("favs", TextUtils.join(",", favs)).apply();
     }
 
     // ------------------------------------------------------------------ settings
@@ -1934,7 +1994,7 @@ public class MainActivity extends Activity {
         String[] labels = {left > 0 ? "Einschlaftimer (" + (left + 59_999) / 60_000 + " Min)\u2026" : "Einschlaftimer\u2026",
                 themeMusic() ? "Titelmusik ausschalten" : "Titelmusik einschalten",
                 prefs.getBoolean("autoTrailer", true) ? "Trailer ausschalten" : "Trailer einschalten",
-                "Ruhemodus jetzt", "Jetzt aktualisieren"};
+                "Ruhemodus jetzt", "Jetzt aktualisieren", "\u00dcberrasch mich"};
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Schnellmen\u00fc")
                 .setItems(labels, (d, which) -> {
@@ -1942,7 +2002,8 @@ public class MainActivity extends Activity {
                     else if (which == 1) toggleAuto("themeMusic");
                     else if (which == 2) toggleAuto("autoTrailer");
                     else if (which == 3) showAmbient(false);
-                    else fullRefresh("manual");
+                    else if (which == 4) fullRefresh("manual");
+                    else surprise();
                 }).show();
     }
 
@@ -1955,6 +2016,308 @@ public class MainActivity extends Activity {
                     ui.removeCallbacks(tick);
                     tick.run();
                 }).show();
+    }
+
+    // ------------------------------------------------------------------ extras: Jetzt läuft, weather, surprise, usage order, start app, PIN
+
+    // ---- Jetzt läuft: slim bar while this user plays something (here or on another device); OK = play/pause
+    String nowSig = "";
+
+    boolean nowOn() { return jf.connected() && pref("hide_now", 0) == 0; }
+
+    final Runnable nowTick = new Runnable() {
+        @Override public void run() {
+            ui.removeCallbacks(this);
+            if (!resumed) return;
+            if (!nowOn()) { nowApply(null); return; }
+            if (!pageOpen() && !serverDown) net.execute(() -> {
+                try {
+                    List<JSONObject> l = jf.playing();
+                    ui.post(() -> nowApply(l.isEmpty() ? null : l.get(0)));
+                } catch (Exception ignored) {} // silent: the bar just keeps its last state
+            });
+            ui.postDelayed(this, 15_000);
+        }
+    };
+
+    void nowApply(JSONObject s) {
+        Section sec = sections.get("now");
+        if (s == null) {
+            if (sec.view.getVisibility() == View.GONE) return;
+            boolean had = indexOfFocus(sec) >= 0;
+            nowSig = "";
+            sec.items.removeAllViews();
+            sec.view.setVisibility(View.GONE);
+            if (had) focusRow(sections.get("apps"));
+            return;
+        }
+        JSONObject np = s.optJSONObject("NowPlayingItem"), ps = s.optJSONObject("PlayState");
+        boolean paused = ps != null && ps.optBoolean("IsPaused");
+        String sig = s.optString("Id") + np.optString("Id") + paused;
+        if (sig.equals(nowSig)) return; // same state: no rebuild (the page would re-measure)
+        nowSig = sig;
+        android.util.Log.i("FireFree", "session device=" + s.optString("DeviceName") + " remote=" + s.optBoolean("SupportsRemoteControl") + " paused=" + paused);
+        Jf.Item it = Jf.item(np);
+        String top = it.isEpisode() && it.series != null ? it.series : it.name;
+        String sub = it.isEpisode() ? it.episodeLabel(" · ") + " · „" + it.name + "“" : it.artist != null ? it.artist : it.year > 0 ? String.valueOf(it.year) : "";
+        String where = s.optString("DeviceName");
+        int h = dp(64), w = wideW * 2 + dp(16);
+        FrameLayout bar = new FrameLayout(this);
+        RoundImage img = new RoundImage(this, dp(6));
+        bar.addView(img, new FrameLayout.LayoutParams(h, h));
+        Img.into(img, Jf.poster(it, 160));
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_VERTICAL);
+        TextView a = text(15, INK, true), b = text(13, INK2, false), st = text(13, INK, true);
+        a.setText(top);
+        b.setText(sub.isEmpty() ? where : sub + "  ·  " + where);
+        for (TextView t : new TextView[] {a, b}) { t.setSingleLine(true); t.setEllipsize(TextUtils.TruncateAt.END); col.addView(t); }
+        FrameLayout.LayoutParams lc = new FrameLayout.LayoutParams(-1, -1);
+        lc.setMargins(h + dp(14), 0, dp(110), 0);
+        bar.addView(col, lc);
+        st.setText(paused ? "Weiter" : "Pause");
+        st.setPadding(dp(12), dp(5), dp(12), dp(5));
+        st.setBackground(new Glass(dp(6), 0x26FFFFFF));
+        FrameLayout.LayoutParams ls = new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL);
+        ls.setMarginEnd(dp(12));
+        bar.addView(st, ls);
+        bar.setContentDescription("Jetzt läuft: " + top);
+        decorate(bar, w, h, () -> hero("Jetzt läuft", where, top, sub, null));
+        bar.setBackground(null);
+        bar.setOnClickListener(v -> net.execute(() -> {
+            try { jf.playPause(s.optString("Id")); ui.postDelayed(nowTick, 700); }
+            catch (Exception e) { ui.post(() -> toast("Nicht möglich auf diesem Gerät")); }
+        }));
+        int f = indexOfFocus(sec);
+        sec.items.removeAllViews();
+        sec.items.addView(bar);
+        sec.view.setVisibility(View.VISIBLE);
+        if (f >= 0) bar.requestFocus();
+    }
+
+    // ---- weather chip next to the clock (Open-Meteo, off by default)
+    TextView wxChip, pageWxChip;
+
+    boolean wxOn() { return pref("wxOn", 0) == 1 && !prefs.getString("wxLat", "").isEmpty(); }
+
+    void wxShow() {
+        String t = wxOn() ? prefs.getString("wxText", "") : "";
+        for (TextView c : new TextView[] {wxChip, pageWxChip}) if (c != null) {
+            c.setVisibility(t.isEmpty() ? View.GONE : View.VISIBLE);
+            if (!t.contentEquals(c.getText())) c.setText(t);
+        }
+    }
+
+    final Runnable wxTick = new Runnable() {
+        @Override public void run() {
+            ui.removeCallbacks(this);
+            wxShow();
+            if (!wxOn() || !resumed) return;
+            long age = System.currentTimeMillis() - prefs.getLong("wxAt", 0);
+            if (age < 30 * 60_000L) { ui.postDelayed(this, 30 * 60_000L - age); return; }
+            net.execute(() -> {
+                try {
+                    String t = Weather.now(prefs.getString("wxLat", ""), prefs.getString("wxLon", ""));
+                    prefs.edit().putString("wxText", t).putLong("wxAt", System.currentTimeMillis()).apply();
+                } catch (Exception ignored) {} // silent: the old reading stays
+                ui.post(() -> { wxShow(); ui.removeCallbacks(this); ui.postDelayed(this, 30 * 60_000L); });
+            });
+        }
+    };
+
+    void cityDialog() {
+        EditText in = new EditText(this);
+        in.setSingleLine(true);
+        in.setText(prefs.getString("wxCity", ""));
+        in.setTextColor(INK);
+        in.setHint("Stadt");
+        in.setHintTextColor(INK2);
+        in.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        LinearLayout box = new LinearLayout(this);
+        box.setPadding(dp(24), dp(12), dp(24), dp(4));
+        box.addView(in, new LinearLayout.LayoutParams(-1, -2));
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Ort für das Wetter").setView(box)
+                .setPositiveButton("Speichern", (d, w) -> {
+                    String c = in.getText().toString().trim();
+                    if (c.isEmpty()) return;
+                    net.execute(() -> {
+                        try {
+                            String[] r = Weather.find(c);
+                            ui.post(() -> {
+                                if (r == null) { toast("Ort nicht gefunden"); return; }
+                                prefs.edit().putString("wxCity", r[0]).putString("wxLat", r[1]).putString("wxLon", r[2]).putLong("wxAt", 0).apply();
+                                wxTick.run();
+                                refreshPage();
+                            });
+                        } catch (Exception e) { ui.post(() -> toast("Ort nicht gefunden")); }
+                    });
+                }).setNegativeButton("Abbrechen", null).show();
+    }
+
+    // ---- Überrasch mich: a random unwatched film (length and genre from the settings), opened like any card
+    void surprise() {
+        if (!jf.connected()) { toast("Erst Jellyfin verbinden"); return; }
+        toast("Überrasch mich …");
+        net.execute(() -> {
+            try {
+                Jf.Item it = jf.surprise(prefs.getString("surpriseGenre", ""), pref("surpriseLen", 0));
+                ui.post(() -> { if (it == null) toast("Nichts Passendes gefunden"); else openInJellyfin(it); });
+            } catch (Exception e) { ui.post(() -> toast("Server nicht erreichbar")); }
+        });
+    }
+
+    /** Cycles through "Alle" + the server's genres; the pref holds the name. */
+    View genreCard(String key, String title) {
+        List<String> all = new ArrayList<>(jf.genres(false));
+        all.add(0, "");
+        int i = Math.max(0, all.indexOf(prefs.getString(key, "")));
+        if (all.size() == 1 && jf.connected()) net.execute(() -> { if (!jf.genres(true).isEmpty()) ui.post(this::refreshPage); });
+        return textCard(title, all.get(i).isEmpty() ? "Alle" : all.get(i), fifthW, () -> {
+            prefs.edit().putString(key, all.get((i + 1) % all.size())).apply();
+            refreshPage();
+        }, "Fire Free", "");
+    }
+
+    // ---- apps by recent use (needs the usage-access appop)
+    Map<String, Long> usage = new HashMap<>();
+
+    boolean usageAllowed() {
+        android.app.AppOpsManager ao = (android.app.AppOpsManager) getSystemService(APP_OPS_SERVICE);
+        return ao.checkOpNoThrow("android:get_usage_stats", android.os.Process.myUid(), getPackageName()) == android.app.AppOpsManager.MODE_ALLOWED;
+    }
+
+    void refreshUsage() {
+        if (pref("usageFirst", 0) == 0) return;
+        net.execute(() -> {
+            try {
+                if (!usageAllowed()) return;
+                android.app.usage.UsageStatsManager um = (android.app.usage.UsageStatsManager) getSystemService(USAGE_STATS_SERVICE);
+                long now = System.currentTimeMillis();
+                Map<String, Long> m = new HashMap<>();
+                Map<String, android.app.usage.UsageStats> st = um.queryAndAggregateUsageStats(now - 30L * 86400_000L, now);
+                if (st != null) for (android.app.usage.UsageStats u : st.values()) m.put(u.getPackageName(), u.getLastTimeUsed());
+                ui.post(() -> { usage = m; loadApps(); });
+            } catch (Exception ignored) {}
+        });
+    }
+
+    // ---- PIN lock for chosen apps: 4 digits by D-pad (up/down = digit, OK = next, left = back)
+    String pinHash(String p) { return Img.sha1("ff|" + p); }
+
+    boolean hasPin() { return prefs.getString("pin", null) != null; }
+
+    boolean isLocked(String pkg) { return hasPin() && prefs.getStringSet("locked", Collections.emptySet()).contains(pkg); }
+
+    void pinDialog(String title, java.util.function.Consumer<String> done) {
+        int[] d = {0, 0, 0, 0};
+        int[] at = {0};
+        TextView[] t = new TextView[4];
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER);
+        row.setPadding(dp(40), dp(20), dp(40), dp(24));
+        for (int i = 0; i < 4; i++) {
+            t[i] = text(40, INK, true);
+            t[i].setGravity(Gravity.CENTER);
+            t[i].setPadding(dp(14), dp(8), dp(14), dp(8));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(64), -2);
+            lp.setMarginEnd(dp(10));
+            row.addView(t[i], lp);
+        }
+        Runnable draw = () -> {
+            for (int i = 0; i < 4; i++) {
+                t[i].setText(i < at[0] ? "•" : i == at[0] ? String.valueOf(d[i]) : "–");
+                t[i].setBackground(new Glass(dp(8), i == at[0] ? 0x40FFFFFF : 0x14FFFFFF));
+            }
+        };
+        draw.run();
+        AlertDialog dlg = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(title).setView(row).create();
+        dlg.setOnKeyListener((x, k, e) -> {
+            if (k == KeyEvent.KEYCODE_BACK) return false;
+            if (e.getAction() != KeyEvent.ACTION_DOWN) return true;
+            switch (k) {
+                case KeyEvent.KEYCODE_DPAD_UP: d[at[0]] = (d[at[0]] + 1) % 10; break;
+                case KeyEvent.KEYCODE_DPAD_DOWN: d[at[0]] = (d[at[0]] + 9) % 10; break;
+                case KeyEvent.KEYCODE_DPAD_LEFT: at[0] = Math.max(0, at[0] - 1); break;
+                case KeyEvent.KEYCODE_DPAD_RIGHT: at[0] = Math.min(3, at[0] + 1); break;
+                case KeyEvent.KEYCODE_DPAD_CENTER:
+                case KeyEvent.KEYCODE_ENTER:
+                    if (++at[0] == 4) { x.dismiss(); done.accept("" + d[0] + d[1] + d[2] + d[3]); return true; }
+                    break;
+                default: return false;
+            }
+            draw.run();
+            return true;
+        });
+        dlg.show();
+    }
+
+    /** Asks for the PIN, then runs `ok`. */
+    void askPin(String title, Runnable ok) {
+        pinDialog(title, p -> { if (pinHash(p).equals(prefs.getString("pin", ""))) ok.run(); else toast("Falsche PIN"); });
+    }
+
+    void newPin(Runnable then) {
+        pinDialog("Neue PIN", a -> ui.post(() -> pinDialog("PIN wiederholen", b -> {
+            if (!a.equals(b)) { toast("PINs sind verschieden"); return; }
+            prefs.edit().putString("pin", pinHash(a)).apply();
+            if (then != null) then.run();
+            refreshPage();
+        })));
+    }
+
+    void setLocked(String pkg, boolean on) {
+        Set<String> l = new HashSet<>(prefs.getStringSet("locked", Collections.emptySet()));
+        if (on) l.add(pkg); else l.remove(pkg);
+        prefs.edit().putStringSet("locked", l).apply();
+    }
+
+    void pinMenu() {
+        if (!hasPin()) { newPin(null); return; }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("App-Sperre")
+                .setItems(new String[] {"PIN ändern", "PIN entfernen (alle Apps frei)"}, (d, which) -> askPin("Aktuelle PIN", () -> {
+                    if (which == 0) newPin(null);
+                    else { prefs.edit().remove("pin").remove("locked").apply(); refreshPage(); }
+                })).show();
+    }
+
+    // ---- start behaviour: open an app when the TV was switched on (never on a plain Home press)
+    boolean bootPending;
+
+    boolean installed(String pkg) {
+        PackageManager pm = getPackageManager();
+        return pm.getLeanbackLaunchIntentForPackage(pkg) != null || pm.getLaunchIntentForPackage(pkg) != null;
+    }
+
+    void openAfterWake() {
+        int i = pref("bootApp", 0);
+        if (i == 0) return;
+        String pkg = GOTO_APPS[i];
+        if ("last".equals(pkg)) pkg = prefs.getString("lastApp", null);
+        else if (!installed(pkg) && pkg.equals("org.smarttube.stable")) pkg = "org.smarttube.beta";
+        if (pkg == null || !installed(pkg)) return;
+        String p = pkg;
+        ui.postDelayed(() -> { if (resumed && !ambientOn) launch(p); }, 700); // a locked app still asks for the PIN
+    }
+
+    /** The "Extras" group of the settings page. */
+    List<View> extraCards() {
+        List<View> out = new ArrayList<>();
+        String[] onOff = {"An", "Aus"};
+        out.add(choiceCard("Jetzt läuft", "hide_now", onOff, 0));
+        out.add(choiceCard("Demnächst", "hide_upcoming", onOff, 0));
+        out.add(choiceCard("Suche: Musik", "hide_searchMusic", onOff, 0));
+        out.add(choiceCard("Letzte Suchen", "hide_recent", onOff, 0));
+        out.add(choiceCard("Genres in der Suche", "hide_genres", onOff, 0));
+        out.add(choiceCard("Apps: zuletzt benutzt", "usageFirst", new String[] {"Aus", pref("usageFirst", 0) == 1 && !usageAllowed() ? "An, kein Zugriff" : "An"}, 0));
+        out.add(choiceCard("Wetter", "wxOn", new String[] {"Aus", "An"}, 0));
+        out.add(textCard("Wetter-Ort", prefs.getString("wxCity", "").isEmpty() ? "Nicht gesetzt" : prefs.getString("wxCity", ""), fifthW, this::cityDialog, "Fire Free", ""));
+        out.add(choiceCard("Überraschung: Länge", "surpriseLen", new String[] {"Egal", "Kurz", "Normal", "Lang"}, 0));
+        out.add(genreCard("surpriseGenre", "Überraschung: Genre"));
+        out.add(textCard("Überrasch mich", "Zufälligen Film öffnen", fifthW, this::surprise, "Fire Free", ""));
+        out.add(choiceCard("Nach dem Einschalten", "bootApp", new String[] {"Nichts öffnen", "Moonfin", "SmartTube", "Letzte App"}, 0));
+        out.add(textCard("App-Sperre", hasPin() ? prefs.getStringSet("locked", Collections.emptySet()).size() + " Apps gesperrt" : "PIN festlegen", fifthW, this::pinMenu, "Fire Free", ""));
+        return out;
     }
 
     // ------------------------------------------------------------------ motion preferences
@@ -1980,7 +2343,15 @@ public class MainActivity extends Activity {
 
     /** A "Startseite" setting changed: apply what is already on screen. */
     void onPref(String key) {
-        if (key.startsWith("hide_")) {
+        if (key.equals("hide_now")) {
+            nowTick.run();
+        } else if (key.equals("wxOn")) {
+            wxTick.run();
+        } else if (key.equals("hide_recent") || key.equals("hide_genres")) {
+            dropPage("search"); // rebuilt with the new setting next time
+        } else if (key.equals("usageFirst")) {
+            if (pref(key, 0) == 1) refreshUsage(); else { usage = new HashMap<>(); loadApps(); }
+        } else if (key.startsWith("hide_") && !key.equals("hide_searchMusic") && !key.equals("hide_recent") && !key.equals("hide_genres")) {
             applyJellyfin();
             if (jf.connected()) refreshJellyfin(); // a row switched on may have nothing loaded yet
         } else if (key.equals("wheelSource") || key.equals("wheelSize")) {
@@ -2136,6 +2507,8 @@ public class MainActivity extends Activity {
                 grid(body, tv, 5);
                 body.addView(groupLabel("Startseite"));
                 grid(body, homeCards(), 5);
+                body.addView(groupLabel("Extras"));
+                grid(body, extraCards(), 5);
                 body.addView(groupLabel("Fire Free"));
                 grid(body, own, 5);
                 first = tv.get(0);
@@ -2188,6 +2561,40 @@ public class MainActivity extends Activity {
                 .hideSoftInputFromWindow(getWindow().getDecorView().getWindowToken(), 0);
     }
 
+    Runnable recentRebuild; // the search page stays built: its chips are refreshed in place
+
+    List<String> recentSearches() {
+        String r = prefs.getString("recent", "");
+        return r.isEmpty() ? new ArrayList<>() : new ArrayList<>(Arrays.asList(r.split("\n")));
+    }
+
+    /** A horizontal strip of focusable things (chips, genre tiles) that scrolls like a card row. */
+    HorizontalScrollView strip(LinearLayout col) {
+        HorizontalScrollView hs = new FocusRow(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.setClipChildren(false);
+        hs.setClipToPadding(false);
+        hs.setPadding(dp(8), dp(8), dp(8), dp(8));
+        LinearLayout items = new LinearLayout(this);
+        items.setClipChildren(false);
+        hs.addView(items);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.leftMargin = -dp(8);
+        col.addView(hs, lp);
+        return hs;
+    }
+
+    View chip(String label, Runnable click) {
+        TextView c = text(15, INK, false);
+        c.setText(label);
+        c.setSingleLine(true);
+        c.setPadding(dp(16), 0, dp(16), 0);
+        c.setGravity(Gravity.CENTER_VERTICAL);
+        decorate(c, -2, dp(40), null);
+        c.setOnClickListener(v -> click.run());
+        return c;
+    }
+
     View searchPage(LinearLayout col) {
         EditText in = new EditText(this);
         in.setSingleLine(true);
@@ -2195,7 +2602,7 @@ public class MainActivity extends Activity {
         in.setShowSoftInputOnFocus(false);
         in.setOnClickListener(v -> ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
                 .showSoftInput(v, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT));
-        in.setHint("Film, Serie oder Folge");
+        in.setHint("Film, Serie, Folge oder Musik");
         in.setHintTextColor(INK2);
         in.setTextColor(INK);
         in.setTextSize(22);
@@ -2205,35 +2612,68 @@ public class MainActivity extends Activity {
         in.setBackground(g);
         in.setOnFocusChangeListener((v, has) -> g.setLit(has));
         col.addView(in, new LinearLayout.LayoutParams(dp(560), -2));
+        LinearLayout recent = (LinearLayout) strip(col).getChildAt(0), genres = (LinearLayout) strip(col).getChildAt(0);
+        ((View) recent.getParent()).setVisibility(View.GONE);
+        ((View) genres.getParent()).setVisibility(View.GONE);
         TextView status = text(15, INK2, false);
-        status.setPadding(0, dp(16), 0, dp(16));
+        status.setPadding(0, dp(8), 0, dp(16));
         col.addView(status);
         LinearLayout results = new LinearLayout(this);
         results.setOrientation(LinearLayout.VERTICAL);
         results.setClipChildren(false);
         col.addView(results);
         if (!jf.connected()) { status.setText("Erst Jellyfin verbinden (Einstellungen → Jellyfin verbinden)."); return in; }
-        in.setOnEditorActionListener((v, a, e) -> {
-            hideKeyboard(); // "Weiter"/search on the keyboard: keyboard away, results get the focus
-            String term = in.getText().toString().trim();
-            if (term.isEmpty()) return true;
-            status.setText("Suche „" + term + "“ …");
+        java.util.function.BiConsumer<String, java.util.concurrent.Callable<String>> go = (label, fetch) -> {
+            status.setText("Suche „" + label + "“ …");
             net.execute(() -> {
                 try {
-                    String json = jf.search(term);
+                    String json = fetch.call();
                     ui.post(() -> {
                         if (!pageOpen()) return;
                         results.removeAllViews();
                         List<View> cards = new ArrayList<>();
                         for (Jf.Item it : Jf.parse(json)) cards.add(mediaCard(it, true));
                         grid(results, cards, 8);
-                        status.setText(cards.isEmpty() ? "Nichts gefunden für „" + term + "“." : cards.size() + " Treffer für „" + term + "“");
+                        status.setText(cards.isEmpty() ? "Nichts gefunden für „" + label + "“." : cards.size() + " Treffer für „" + label + "“");
                         if (!cards.isEmpty()) cards.get(0).requestFocus();
                     });
                 } catch (Exception ex) {
                     ui.post(() -> status.setText("Suche fehlgeschlagen. Ist der Server erreichbar?"));
                 }
             });
+        };
+        recentRebuild = () -> {
+            recent.removeAllViews();
+            List<String> r = pref("hide_recent", 0) == 0 ? recentSearches() : new ArrayList<>();
+            for (String t : r) recent.addView(chip(t, () -> { in.setText(t); go.accept(t, () -> jf.search(t, pref("hide_searchMusic", 0) == 0)); }));
+            ((View) recent.getParent()).setVisibility(r.isEmpty() ? View.GONE : View.VISIBLE);
+        };
+        recentRebuild.run();
+        Runnable genreRebuild = () -> {
+            genres.removeAllViews();
+            List<String> gl = pref("hide_genres", 0) == 0 ? jf.genres(false) : new ArrayList<>();
+            for (String t : gl) {
+                View c = chip(t, () -> go.accept(t, () -> jf.byGenre(t)));
+                genres.addView(c);
+            }
+            ((View) genres.getParent()).setVisibility(gl.isEmpty() ? View.GONE : View.VISIBLE);
+        };
+        genreRebuild.run();
+        net.execute(() -> { // genres change rarely: refresh quietly, redraw only if the list changed
+            String before = jf.prefs.getString("genres", "");
+            jf.genres(true);
+            if (!before.equals(jf.prefs.getString("genres", ""))) ui.post(genreRebuild);
+        });
+        in.setOnEditorActionListener((v, a, e) -> {
+            hideKeyboard(); // "Weiter"/search on the keyboard: keyboard away, results get the focus
+            String term = in.getText().toString().trim();
+            if (term.isEmpty()) return true;
+            List<String> r = recentSearches();
+            r.remove(term);
+            r.add(0, term);
+            prefs.edit().putString("recent", TextUtils.join("\n", r.subList(0, Math.min(8, r.size())))).apply();
+            recentRebuild.run();
+            go.accept(term, () -> jf.search(term, pref("hide_searchMusic", 0) == 0));
             return true;
         });
         return in;
