@@ -1,0 +1,37 @@
+name: Wunsch / Idee
+description: Eine neue Funktion oder Verbesserung vorschlagen
+title: "[Idee] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Was fehlt dir oder stört dich?
+      description: Beschreibe die Situation vor dem Fernseher, nicht nur die Lösung.
+    validations:
+      required: true
+  - type: textarea
+    id: idee
+    attributes:
+      label: Wie könnte es aussehen?
+      description: Ablauf mit der Fernbedienung (Tasten, Menüs), gern mit Skizze.
+    validations:
+      required: false
+  - type: dropdown
+    id: jellyfin
+    attributes:
+      label: Braucht die Idee Jellyfin?
+      options:
+        - Nein, geht auch ohne
+        - Ja
+        - Weiß nicht
+    validations:
+      required: true
+  - type: checkboxes
+    id: einhalten
+    attributes:
+      label: Leitplanken
+      description: Fire Free bleibt werbefrei, ohne Tracking und ohne Konto.
+      options:
+        - label: Die Idee kommt ohne Werbung, Tracking und fremde Server aus.
+          required: true

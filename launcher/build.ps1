@@ -31,7 +31,7 @@ jar -u -0 -M -f build\base.apk -C build\dex classes.dex
 # next to this script (copy signing.local.ps1.example). Passwords go to apksigner via environment, not the command line.
 # Without them the build is signed with the standard Android debug key (~/.android/debug.keystore, created if missing):
 # fine for trying it out, but such an APK can only be updated by another build signed with the same key.
-if (Test-Path "$PSScriptRoot\signing.local.ps1") { . "$PSScriptRoot\signing.local.ps1" }
+if ((Test-Path "$PSScriptRoot\signing.local.ps1") -and -not $env:FIREFREE_DEBUG_SIGN) { . "$PSScriptRoot\signing.local.ps1" } # FIREFREE_DEBUG_SIGN=1: skip it (scripts\make-release.ps1 dry runs)
 if ($env:FIREFREE_KEYSTORE) {
     if (-not (Test-Path $env:FIREFREE_KEYSTORE)) { throw "FIREFREE_KEYSTORE points to a missing file: $env:FIREFREE_KEYSTORE" }
     if (-not $env:FIREFREE_KEYSTORE_PASS) { throw "FIREFREE_KEYSTORE_PASS is not set" }

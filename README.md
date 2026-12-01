@@ -1,14 +1,36 @@
 # Fire Free
 
+[![Release](https://img.shields.io/github/v/release/OWNER/REPO)](https://github.com/OWNER/REPO/releases/latest)
+[![Lizenz: MIT](https://img.shields.io/github/license/OWNER/REPO)](LICENSE)
+[![Downloads](https://img.shields.io/github/downloads/OWNER/REPO/total)](https://github.com/OWNER/REPO/releases)
+
 Ein ruhiger, werbefreier Startbildschirm für den **Amazon Fire TV** (entwickelt und getestet auf dem Fire TV 4K Max, Fire OS 8), bedient mit der Fernbedienung aus etwa drei Metern Abstand. Apps und eigene Filme stehen im Mittelpunkt, Amazons Werbung nicht.
 
 Fire Free funktioniert **ohne Server und ohne Konto** als reiner Launcher. Wer einen eigenen [Jellyfin](https://jellyfin.org)-Server hat, kann ihn koppeln und bekommt dazu Weiterschauen, Vorschläge, Trailer, Titelmusik und Musik-Reihen.
 
 > English summary at the end of this file.
 
-<!-- Screenshots: siehe Liste unten -->
+## Screenshots
+
 ![Startseite mit Trailer-Rad](docs/screenshots/home-wheel.png)
 
+Weitere Bilder liegen in [docs/screenshots/](docs/screenshots/).
+
+<details>
+<summary>Für Mitwirkende: diese Screens fehlen noch (PNG, 1920x1080, <code>adb exec-out screencap -p > datei.png</code>)</summary>
+
+1. `home-wheel.png`: Startseite mit Rad und Trailer/Bild
+2. `home-apps.png`: Apps-Reihe und Reihen darunter (Weiterschauen, Neu ...)
+3. `all-apps.png`: Seite „Alle Apps“
+4. `music-row.png`: Reihe „Musik für dich“
+5. `card-menu.png`: Karten-Menü (Merken, Als gesehen ...)
+6. `quick-menu.png`: Schnellmenü mit Einschlaftimer
+7. `settings-home.png`: Einstellungen, Gruppe „Startseite“
+8. `ambient.png`: Ruhemodus
+9. `jellyfin-connect.png`: Dialog mit Quick-Connect-Code
+10. `installer.png`: Terminal mit dem Installer (IP geschwärzt)
+
+</details>
 ## Was es kann
 
 - **Startseite ohne Werbung**: Apps-Reihe (Favoriten vorne, App-Kacheln in der Farbe ihres Symbols), eine Seite „Alle Apps“, Suche, Verknüpfungen zu den Fire-TV-Einstellungen. Glas-Optik, schwarzer Hintergrund, große Schrift.
@@ -107,6 +129,8 @@ copy launcher\signing.local.ps1.example launcher\signing.local.ps1   # Pfad und 
 
 Oder die Umgebungsvariablen `FIREFREE_KEYSTORE`, `FIREFREE_KEYSTORE_PASS` (optional `FIREFREE_KEY_ALIAS`, `FIREFREE_KEY_PASS`) setzen. `signing.local.ps1`, `*.jks` und `*.keystore` stehen in `.gitignore`. Den Schlüssel gut sichern: ohne ihn lässt sich keine App-Aktualisierung mehr über die alte installieren.
 
+Für ein Release (Betreuer): `scripts\make-release.ps1 -Version 1.0.0` gleicht die Quellen mit dem Arbeitsprojekt ab, baut mit dem Release-Schlüssel und legt ZIP, APK und `SHA256SUMS.txt` in `dist\` (nichts wird hochgeladen).
+
 Zum Verteilen `launcher\build\fire-free.apk` als `fire-free.apk` zusammen mit `install-firetv.ps1`, `uninstall-firetv.ps1`, `firetv-common.ps1` und `packages-debloat.txt` bereitstellen.
 
 ## FAQ
@@ -145,18 +169,3 @@ MIT, siehe [LICENSE](LICENSE).
 **Install (Windows, PowerShell 5.1/7):** enable *ADB debugging* on the TV (Settings → My Fire TV → About: click the device name 7 times, then Developer options → ADB debugging), download Google's [platform-tools](https://developer.android.com/tools/releases/platform-tools), put `fire-free.apk` next to the scripts and run `.\install-firetv.ps1` (enter the TV's IP, accept the prompt on the TV). The installer optionally *disables* (never uninstalls) Amazon's ad/tracking apps listed in `packages-debloat.txt` (OTA/system update packages are deliberately left alone) and writes `undo-debloat.ps1`. `.\uninstall-firetv.ps1` reverts everything.
 
 **Notes:** never run `pm clear` on Fire OS (it wipes app data). If Home goes back to Amazon after an update, open Fire Free once. Build with `launcher\build.ps1` (no Gradle; debug-signed unless you set `FIREFREE_KEYSTORE`/`FIREFREE_KEYSTORE_PASS` or create `signing.local.ps1`). The UI is in German. The optional NAS service in [`server/`](server/README.md) fetches trailers and theme songs for Jellyfin. MIT licensed; not affiliated with Amazon.
-
-## Screenshots, die noch fehlen / screenshots to add
-
-Ablage in `docs/screenshots/` (PNG, 1920x1080, per `adb exec-out screencap -p > datei.png`):
-
-1. `home-wheel.png`: Startseite mit Rad und Trailer/Bild
-2. `home-apps.png`: Apps-Reihe und Reihen darunter (Weiterschauen, Neu ...)
-3. `all-apps.png`: Seite „Alle Apps“
-4. `music-row.png`: Reihe „Musik für dich“
-5. `card-menu.png`: Karten-Menü (Merken, Als gesehen ...)
-6. `quick-menu.png`: Schnellmenü mit Einschlaftimer
-7. `settings-home.png`: Einstellungen, Gruppe „Startseite“
-8. `ambient.png`: Ruhemodus
-9. `jellyfin-connect.png`: Dialog mit Quick-Connect-Code
-10. `installer.png`: Terminal mit dem Installer (IP geschwärzt)

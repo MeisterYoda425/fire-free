@@ -26,3 +26,7 @@ __pycache__/
 .idea/
 Thumbs.db
 desktop.ini
+
+# release output and private release helpers
+dist/
+scripts/leak-patterns.local.txt

@@ -1,0 +1,71 @@
+name: Fehler melden
+description: Etwas funktioniert nicht wie erwartet
+title: "[Fehler] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Danke fürs Melden. Bitte keine Passwörter, Tokens oder öffentlichen Serveradressen einfügen.
+        Sicherheitslücken bitte privat melden (siehe SECURITY.md).
+  - type: textarea
+    id: was
+    attributes:
+      label: Was ist passiert?
+      description: Was hast du gemacht, was hast du erwartet, was ist stattdessen passiert?
+    validations:
+      required: true
+  - type: textarea
+    id: schritte
+    attributes:
+      label: Schritte zum Nachstellen
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Fire-Free-Version
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: geraet
+    attributes:
+      label: Fire-TV-Modell und Fire-OS-Version
+      placeholder: "Fire TV 4K Max, Fire OS 8"
+    validations:
+      required: true
+  - type: dropdown
+    id: jellyfin
+    attributes:
+      label: Jellyfin
+      options:
+        - Nicht verbunden
+        - Verbunden (Quick Connect)
+    validations:
+      required: true
+  - type: dropdown
+    id: bereich
+    attributes:
+      label: Bereich
+      options:
+        - Startseite / Apps
+        - Home-Taste / Home-Dienst
+        - Rad, Trailer, Titelmusik
+        - Reihen, Merkliste, Musik
+        - Ruhemodus, Einschlaftimer
+        - Installer / Deinstallation / Debloat
+        - Sonstiges
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Ausgabe, Logs, Screenshots
+      description: Z. B. Ausgabe von install-firetv.ps1 (IP bitte schwärzen).
+      render: shell
+    validations:
+      required: false
