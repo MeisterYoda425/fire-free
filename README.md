@@ -12,25 +12,16 @@ Fire Free funktioniert **ohne Server und ohne Konto** als reiner Launcher. Wer e
 
 ## Screenshots
 
-![Startseite mit Trailer-Rad](docs/screenshots/home-wheel.png)
+![Startseite: Trailer läuft groß im Vorschlagsrad](docs/screenshots/home-wheel.png)
 
-Weitere Bilder liegen in [docs/screenshots/](docs/screenshots/).
+| | |
+|---|---|
+| ![Startseite mit Apps und Weiterschauen](docs/screenshots/home-apps.png)<br>Startseite: Apps und „Weiterschauen“ | ![Musik-Reihen](docs/screenshots/music-row.png)<br>Zuletzt gehört, Oft gehört, Musik für dich |
+| ![Karten-Menü](docs/screenshots/card-menu.png)<br>Menü-Taste auf einer Karte: Merken, gehört/gesehen | ![Schnellmenü](docs/screenshots/quick-menu.png)<br>Schnellmenü: Einschlaftimer, Ruhemodus, Überrasch mich |
+| ![Alle Apps](docs/screenshots/all-apps.png)<br>Alle Apps | ![Einstellungen](docs/screenshots/settings-home.png)<br>Einstellungen |
+| ![Suche](docs/screenshots/search.png)<br>Suche mit Genres | ![Ruhemodus](docs/screenshots/ambient.png)<br>Ruhemodus |
 
-<details>
-<summary>Für Mitwirkende: diese Screens fehlen noch (PNG, 1920x1080, <code>adb exec-out screencap -p > datei.png</code>)</summary>
-
-1. `home-wheel.png`: Startseite mit Rad und Trailer/Bild
-2. `home-apps.png`: Apps-Reihe und Reihen darunter (Weiterschauen, Neu ...)
-3. `all-apps.png`: Seite „Alle Apps“
-4. `music-row.png`: Reihe „Musik für dich“
-5. `card-menu.png`: Karten-Menü (Merken, Als gesehen ...)
-6. `quick-menu.png`: Schnellmenü mit Einschlaftimer
-7. `settings-home.png`: Einstellungen, Gruppe „Startseite“
-8. `ambient.png`: Ruhemodus
-9. `jellyfin-connect.png`: Dialog mit Quick-Connect-Code
-10. `installer.png`: Terminal mit dem Installer (IP geschwärzt)
-
-</details>
+<sub>Die Inhalte auf den Bildern stammen aus einer privaten Jellyfin-Bibliothek; Fire Free bringt selbst keine Medien mit.</sub>
 ## Was es kann
 
 - **Startseite ohne Werbung**: Apps-Reihe (Favoriten vorne, App-Kacheln in der Farbe ihres Symbols), eine Seite „Alle Apps“, Suche, Verknüpfungen zu den Fire-TV-Einstellungen. Glas-Optik, schwarzer Hintergrund, große Schrift.
