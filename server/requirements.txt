@@ -1,0 +1,5 @@
+yt-dlp[default]
+deno
+imageio-ffmpeg
+mutagen
+tzdata

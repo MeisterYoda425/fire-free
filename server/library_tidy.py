@@ -4,8 +4,8 @@ Tidy the Jellyfin movie and series libraries to Jellyfin's naming scheme, with t
     Filme/<Title> (<Year>)/<Title> (<Year>).<ext>      (+ every side file of that video, same new stem)
     Serien/<Title> (<Year>)/Season NN/<episode files>   (episode names stay if they carry SxxEyy / NxNN)
 
-    python3 library_tidy.py /path/to/media --plan /tmp/tidy-plan.txt          # dry run: writes the plan, changes nothing
-    python3 library_tidy.py /path/to/media --apply [--collections DIR]       # does it, writes <root>/undo-library-tidy.sh
+    python3 library_tidy.py /data --plan /tmp/tidy-plan.txt          # dry run: writes the plan, changes nothing
+    python3 library_tidy.py /data --apply [--collections DIR]       # does it, writes <root>/undo-library-tidy.sh
 
 Titles come from the Jellyfin API (URL and key are read from `midclt call app.config fire-free-trailers` on the NAS and
 never printed). `--items FILE` reads a saved API dump instead (test runs).
@@ -27,6 +27,8 @@ import time
 import unicodedata
 import urllib.request
 
+import ffconfig  # next to this file
+
 sh = shlex.quote
 
 VIDEO = (".mp4", ".mkv", ".avi", ".m2ts", ".m4v", ".ts", ".webm", ".mov", ".wmv", ".mpg", ".mpeg")
@@ -42,7 +44,7 @@ SE = re.compile(r"(?<![a-z0-9])s(\d{1,2})[ ._-]*e(\d{1,3})", re.I)           # S
 NX = re.compile(r"(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?![a-z0-9])", re.I)        # 1X17
 SEASON_DIR = re.compile(r"(?:^|[ ._\-\[(])(?:s|season|staffel)[ ._]?(\d{1,2})(?=$|[ ._\-\])])", re.I)
 NOT_SEASON = {".chapters", "trailers", "extrafanart", "theme-music", "metadata"}
-MANUAL_EXCLUDE = {"aufbruch mond"}  # Jellyfin identifies it wrongly as "Aufbruch in die Neue Welt: Die Pilgerväter"
+MANUAL_EXCLUDE = {"aufbruch mond"}
 
 
 # ------------------------------------------------------------------ name logic
@@ -139,9 +141,12 @@ class Jelly:
         self.movie, self.series, self.season, self.episode = by("Movie"), by("Series"), by("Season"), by("Episode")
 
 
+JF_ROOT = "/data"  # how Jellyfin's items name the tidy root
+
+
 def cpath(root, p):
     """host path -> path inside the Jellyfin container (/data/...)"""
-    return "/data/" + os.path.relpath(p, root).replace(os.sep, "/")
+    return JF_ROOT + "/" + os.path.relpath(p, root).replace(os.sep, "/")
 
 
 # ------------------------------------------------------------------ plan
@@ -215,12 +220,12 @@ def dup_targets(names_to_stems):
     return out
 
 
-def plan_movies(p, jf):
-    base = os.path.join(p.root, "Filme")
+def plan_movies(p, jf, name="Filme"):
+    base = os.path.join(p.root, name)
     wants = {}
     for fname in os.listdir(base):
         fp = os.path.join(base, fname)
-        if os.path.isdir(fp) and fname.lower() not in MANUAL_EXCLUDE:
+        if os.path.isdir(fp) and fname.lower() not in MANUAL_EXCLUDE and not closed(fp):
             v = movie_video(fp, sorted(os.listdir(fp)))
             it = jf.movie.get(cpath(p.root, os.path.join(fp, v[0]))) if len(v) == 1 else None
             if it and related(fname, it["Name"]):
@@ -228,7 +233,7 @@ def plan_movies(p, jf):
     dups = dup_targets(wants.values())
     for fname in sorted(os.listdir(base)):
         fp = os.path.join(base, fname)
-        if not os.path.isdir(fp):
+        if not os.path.isdir(fp) or ffconfig.skip_dir(fname) or closed(fp):
             continue
         if fname.lower() in MANUAL_EXCLUDE:
             p.note("EXCLUDED Filme", f"{fname}: excluded by hand (Jellyfin misidentifies it)")
@@ -281,8 +286,8 @@ def plan_movies(p, jf):
         p.count("movies")
 
 
-def plan_series(p, jf):
-    base = os.path.join(p.root, "Serien")
+def plan_series(p, jf, name="Serien"):
+    base = os.path.join(p.root, name)
     wants = {}
     for sname in os.listdir(base):
         it = jf.series.get(cpath(p.root, os.path.join(base, sname)))
@@ -291,7 +296,7 @@ def plan_series(p, jf):
     dups = dup_targets(wants.values())
     for sname in sorted(os.listdir(base)):
         sp = os.path.join(base, sname)
-        if not os.path.isdir(sp):
+        if not os.path.isdir(sp) or ffconfig.skip_dir(sname) or closed(sp):
             continue
         item = jf.series.get(cpath(p.root, sp))
         if not item:
@@ -436,11 +441,19 @@ def plan_series(p, jf):
         p.count("series")
 
 
-def plan(root, items):
+def closed(path):
+    """Excluded ("nicht anfassen"), or a folder that holds something excluded: never renamed."""
+    pol = ffconfig.POLICY[0]
+    return pol is not None and bool(pol.why(path, True) or pol.whole(path))
+
+
+def plan(root, items, movies="Filme", series="Serien"):
     jf = Jelly(items)
     p = Plan(root)
-    plan_movies(p, jf)
-    plan_series(p, jf)
+    if movies:
+        plan_movies(p, jf, movies)
+    if series:
+        plan_series(p, jf, series)
     return p
 
 
@@ -616,7 +629,7 @@ def self_check():
 if __name__ == "__main__":
     self_check()
     args = sys.argv[1:]
-    root = args[0] if args and not args[0].startswith("--") else os.environ.get("MEDIA_ROOT", "/data")
+    root = args[0] if args and not args[0].startswith("--") else "/data"
     opt = lambda name: args[args.index(name) + 1] if name in args else None
     items = json.load(open(opt("--items"), encoding="utf-8")) if opt("--items") else fetch_items()
     p = plan(root, items)

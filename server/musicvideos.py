@@ -5,11 +5,12 @@ Per song: one YouTube search ("<artist> <title> official music video"), then the
   - comes from the artist's own channel or the artist's VEVO channel (no third-party uploads at all),
   - names the song and is no lyric/live/cover/remix/audio upload,
   - is about as long as the song (a full-length video, not a teaser),
-  - exists in 1080p or better (4K when the artist uploaded it) with sound of 128 kb/s or more.
+  - in the best quality the artist uploaded (4K down to 240p: the official videos of older bands exist in 360p-480p only).
 Saved flat as /data/Musikvideos/<Artist> - <Title>.mp4 with .nfo, album cover, thumbnail and backdrop.
 Runs in daily portions (YouTube rate limits); songs without a match are retried after 60 days.
 Called by trailers.py on every pass.
 """
+import glob
 import json
 import os
 import re
@@ -22,7 +23,9 @@ from concurrent.futures import ThreadPoolExecutor
 import urllib.parse
 
 ROOT = "/data/Musikvideos"
-MUSIC = "/data/Musik/"
+VIDEO_EXT = (".mp4", ".mkv")  # mp4 = older files (mvremux.py turns the VP9 ones into mkv), mkv = new downloads and converted ones
+MUSIC = "/data/Musik/"  # or a tuple of prefixes (trailers.py sets it from the settings)
+OUT = [lambda p: p]  # our path -> how Jellyfin calls it (PATH_MAP)
 SEARCHES = int(os.environ.get("MV_SEARCHES_PER_RUN", "6000"))  # the whole library in one pass; YouTube throttling stops it early
 DOWNLOADS = int(os.environ.get("MV_DOWNLOADS_PER_RUN", "1000"))  # no own cap: every match is saved; searches are the limit
 BAD = re.compile(r"lyric|live|cover|karaoke|reaction|remix|visuali[sz]er|\baudio\b|8.?bit|slowed|sped up|nightcore|teaser|"
@@ -97,24 +100,83 @@ def search(artist, title):
     r = subprocess.run([sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--flat-playlist", "-J",
                         f"ytsearch8:{artist} {title} official music video"], capture_output=True, text=True, timeout=120)
     try:
-        return json.loads(r.stdout).get("entries") or []
+        found = json.loads(r.stdout).get("entries") or []
     except ValueError:
         return []
+    asked = 0
+    for e in found:  # some hits come without a channel name: ask for it when the title says it is the official video
+        name = norm(e.get("title") or "")
+        if not (e.get("channel") or e.get("uploader")) and asked < 2 and e.get("id") and norm(artist) in name and norm(title) in name                 and VIDEO_WORD.search(e.get("title") or "") and not BAD.search(e.get("title") or ""):
+            asked += 1
+            try:
+                q = subprocess.run([sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--no-playlist", "--skip-download", "--print", "channel",
+                                    f"https://www.youtube.com/watch?v={e['id']}"], capture_output=True, text=True, timeout=90)
+                e["channel"] = q.stdout.strip().splitlines()[0] if q.stdout.strip() else None
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return found
 
 
-def download(video_id, target, ffmpeg, min_height=1080):
+def work_file(path, tag):
+    """A work file for `path` in the hidden `.fft-work` next to it (with .ignore, same dataset: the final replace is a
+    rename). Never beside the video: Jellyfin would show `x.tags.mp4` as a second music video."""
+    work = os.path.join(os.path.dirname(path), ".fft-work")
+    os.makedirs(work, exist_ok=True)
+    if not os.path.exists(os.path.join(work, ".ignore")):
+        open(os.path.join(work, ".ignore"), "w").close()
+    return os.path.join(work, os.path.basename(path) + tag)
+
+
+def media_info(path, ffmpeg):
+    """(duration s or None, has video, has audio) from the ffmpeg header."""
+    exe = ffmpeg[1] if len(ffmpeg) > 1 else "ffmpeg"
+    r = subprocess.run([exe, "-hide_banner", "-i", path], capture_output=True, text=True, errors="replace", timeout=60)
+    return parse_media(r.stderr)
+
+
+def parse_media(text):
+    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    return (int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None,
+            bool(re.search(r": Video: (?!.*attached pic)", text)), bool(re.search(r": Audio: ", text)))
+
+
+def same_film(old, new, ffmpeg):
+    """New file may replace the old one: both lengths known and within 3 s, the new one has picture and sound. '' = yes."""
+    (d0, _, _), (d1, v1, a1) = media_info(old, ffmpeg), media_info(new, ffmpeg)
+    if not d0 or not d1:
+        return "Länge nicht lesbar"
+    if abs(d0 - d1) > 3:
+        return "Länge weicht ab (%.0f s statt %.0f s)" % (d1, d0)
+    return "" if v1 and a1 else "Bild oder Ton fehlt"
+
+
+MIN_HEIGHT = [240]  # settings.ini musikvideo_mindesthoehe
+
+
+def download(video_id, target, ffmpeg, min_height=None, keep=False):
     """Best stream up to 4K as VP9 or H.264, never below min_height, sound >= 120 kb/s. No AV1: the Fire TV 4K Max
     hardware AV1 decoder manages ~6 fps at 4K in Moonfin (tunneled playback drops the frames: sound, black picture)."""
+    min_height = min_height or MIN_HEIGHT[0]
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    tmp = target + ".part.mp4"
+    work = os.path.join(os.path.dirname(target), ".fft-work")  # hidden + .ignore: fragments never show up in Jellyfin
+    os.makedirs(work, exist_ok=True)
+    if not os.path.exists(os.path.join(work, ".ignore")):
+        open(os.path.join(work, ".ignore"), "w").close()
+    box = os.path.splitext(target)[1].lstrip(".").lower() or "mp4"  # new videos land in mkv (VP9 there from the start), upgrades keep the old name's container
+    tmp = os.path.join(work, os.path.basename(target) + ".part." + box)
     r = subprocess.run([sys.executable, "-m", "yt_dlp", "--quiet", "--no-warnings", "--no-playlist", *ffmpeg,
-                        "-f", f"bv*[height>={min_height}][height<=2160][vcodec!^=av01]+ba[abr>=120]", "-S", "res,vcodec:vp9,acodec:m4a",
-                        "--merge-output-format", "mp4", "--max-filesize", "2500M", "-o", tmp,
+                        "-f", f"bv*[height>={min_height}][height<=2160][vcodec!^=av01]+ba[abr>=120]/bv*[height>={min_height}][height<=2160][vcodec!^=av01]+ba", "-S", "res,vcodec:vp9,acodec:m4a",
+                        "--merge-output-format", box, "--max-filesize", "2500M", "-o", tmp,
                         f"https://www.youtube.com/watch?v={video_id}"], capture_output=True, text=True, timeout=3600)
     if r.returncode != 0 or not os.path.isfile(tmp):
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        for frag in glob.glob(glob.escape(tmp) + "*"):  # yt-dlp leaves .f313.webm.part / .f140.m4a pieces behind
+            try:
+                os.remove(frag)
+            except OSError:
+                pass
         raise RuntimeError((r.stderr or r.stdout).strip().splitlines()[-1:] or "no HD stream")
+    if keep:
+        return tmp  # the caller checks it first and moves it into place
     os.replace(tmp, target)
 
 
@@ -122,16 +184,87 @@ def nfo(path, artist, title, song, album=None, mb=None):
     """Metadata Jellyfin reads first: title, artist, original album + year (MusicBrainz), genres (music library)."""
     album, mb = album or {}, mb or {}
     esc = lambda s: str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    tags = [f"<title>{esc(title)}</title>", f"<artist>{esc(artist)}</artist>"]
+    tags = [f"<title>{esc(artist)} - {esc(title)}</title>", f"<originaltitle>{esc(title)}</originaltitle>",  # Jellyfin's search looks only at titles
+            f"<artist>{esc(artist)}</artist>"]
     if mb.get("album") or song.get("Album"):
         tags.append(f"<album>{esc(mb.get('album') or song['Album'])}</album>")
     year = mb.get("year") or song.get("ProductionYear") or album.get("ProductionYear")
     if year:
         tags += [f"<year>{year}</year>", f"<premiered>{year}-01-01</premiered>"]
     genres = [g.strip() for x in (song.get("Genres") or album.get("Genres") or []) for g in str(x).split(";") if g.strip()]  # "Rock; Metal" -> two
+    try:
+        import musicfix  # same clean vocabulary as the music tags
+        genres = musicfix.clean_genres(genres, mb.get("album") or song.get("Album") or "")
+    except Exception:
+        pass
     tags += [f"<genre>{esc(g)}</genre>" for g in dict.fromkeys(genres)]
-    with open(os.path.splitext(path)[0] + ".nfo", "w", encoding="utf-8") as f:
-        f.write("<musicvideo>" + "".join(tags) + "</musicvideo>\n")
+    dst = os.path.splitext(path)[0] + ".nfo"
+    tmp = work_file(dst, ".part")  # whole file or nothing: Jellyfin must never read a half-written nfo
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("<musicvideo>" + "".join(tags) + "</musicvideo>" + chr(10))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, dst)
+
+
+def add_search_titles(root=ROOT, log=print):
+    """The shown title becomes "artist - song" (wanted, and Jellyfin's search looks at titles only: an artist's name found no
+    video); the plain song stays as <originaltitle>. Idempotent. Returns the number of changed files."""
+    n = 0
+    for p in sorted(glob.glob(glob.escape(root) + "/*.nfo")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                txt = f.read()
+            t = re.search(r"<title>(.*?)</title>", txt, re.S)
+            a = [x.strip() for x in re.findall(r"<artist>(.*?)</artist>", txt, re.S) if x.strip()]
+            if "<musicvideo>" not in txt or not t or not t.group(1).strip() or not a:
+                continue
+            song, pre = t.group(1).strip(), ", ".join(a) + " - "
+            if song.lower().startswith(pre.lower()):
+                continue
+            body = re.sub(r"<originaltitle>.*?</originaltitle>", "", txt[t.end():], flags=re.S)
+            tmp = work_file(p, ".part")
+            with open(tmp, "w", encoding="utf-8", newline=chr(10)) as f:
+                f.write(txt[:t.start()] + f"<title>{pre}{song}</title><originaltitle>{song}</originaltitle>" + body)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+            n += 1
+        except Exception as e:
+            log(f"✗ {os.path.basename(p)}: {e}")
+    return n
+
+
+def fix_nfo_genres(root=ROOT, dry=False, log=print):
+    """One-time (idempotent) clean-up of the <genre> elements of every .nfo with musicfix's vocabulary. Each changed nfo is
+    first copied to <name>.nfo.bak-genre (never overwritten). Returns [(file, before, after)]."""
+    import html
+    import musicfix
+    out = []
+    for p in sorted(glob.glob(glob.escape(root) + "/*.nfo")):
+        try:
+            with open(p, encoding="utf-8") as f:
+                txt = f.read()
+            old = [html.unescape(g) for g in re.findall(r"<genre>(.*?)</genre>", txt, re.S)]
+            m = re.search(r"<album>(.*?)</album>", txt, re.S)
+            new = musicfix.clean_genres(old, html.unescape(m.group(1)) if m else "")
+            if new == old:
+                continue
+            out.append((os.path.basename(p), old, new))
+            if dry:
+                continue
+            if not os.path.exists(p + ".bak-genre"):
+                shutil.copy2(p, p + ".bak-genre")
+            esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")  # noqa: E731
+            body = re.sub(r"<genre>.*?</genre>", "", txt, flags=re.S).replace("</musicvideo>", "".join(
+                f"<genre>{esc(g)}</genre>" for g in new) + "</musicvideo>")
+            tmp = p + ".part"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(body)
+            os.replace(tmp, p)
+        except Exception as e:
+            log(f"✗ {os.path.basename(p)}: {e}")
+    return out
 
 
 def thumb(path, video_id):
@@ -221,9 +354,10 @@ def cover(path, song, api_bytes, mb=None):
 def clean_tags(path, ffmpeg):
     """Drop YouTube's container labels ('ISO Media file produced by Google Inc.' as track name); no re-encode."""
     exe = ffmpeg[1] if len(ffmpeg) > 1 else "ffmpeg"
-    tmp = path + ".tags.mp4"
+    ext = os.path.splitext(path)[1].lower() or ".mp4"
+    tmp = work_file(path, ".tags" + ext)
     r = subprocess.run([exe, "-hide_banner", "-y", "-i", path, "-map", "0", "-c", "copy", "-map_metadata", "-1",
-                        "-metadata:s:v", "handler_name=Video", "-metadata:s:a", "handler_name=Audio", "-movflags", "+faststart", tmp],
+                        "-metadata:s:v", "handler_name=Video", "-metadata:s:a", "handler_name=Audio"] + (["-movflags", "+faststart"] if ext == ".mp4" else []) + [tmp],
                        capture_output=True, text=True, timeout=600)
     if r.returncode == 0 and os.path.isfile(tmp):
         os.replace(tmp, path)
@@ -268,7 +402,7 @@ def library_options(api):
     }
 
 
-def ensure_library(api, log):
+def ensure_library(api, log, change=True):
     """The Jellyfin library 'Musikvideos' (type music videos) on /data/Musikvideos with all metadata services on."""
     os.makedirs(ROOT, exist_ok=True)
     try:  # report (not install) catalogue plugins that know music videos, e.g. IMVDb
@@ -282,9 +416,11 @@ def ensure_library(api, log):
     opts = library_options(api)
     if not mine:
         api("/Library/VirtualFolders?name=Musikvideos&collectionType=musicvideos&refreshLibrary=false&paths="
-            + urllib.parse.quote(ROOT), "POST", {"LibraryOptions": opts})
+            + urllib.parse.quote(OUT[0](ROOT)), "POST", {"LibraryOptions": opts})
         log("library 'Musikvideos' created in Jellyfin")
         return None
+    if not change:  # an existing library keeps the options its owner chose
+        return mine.get("ItemId")
     have = mine.get("LibraryOptions") or {}
     want = {t["Type"]: set(t["MetadataFetchers"]) | set(t["ImageFetchers"]) for t in opts["TypeOptions"]}
     on = {t["Type"]: set(t.get("MetadataFetchers") or []) | set(t.get("ImageFetchers") or []) for t in have.get("TypeOptions") or []}
@@ -302,7 +438,8 @@ def flatten(done, save, log):
     for junk in ("folder.jpg", "folder.png", "poster.jpg", "fanart.jpg", "backdrop.jpg"):  # Jellyfin's own folder pictures
         if os.path.exists(os.path.join(ROOT, junk)):
             os.remove(os.path.join(ROOT, junk))
-    for d in [os.path.join(ROOT, x) for x in os.listdir(ROOT) if os.path.isdir(os.path.join(ROOT, x))]:
+    # never a hidden folder: moving .fft-work/.ignore up here made Jellyfin hide the whole library (01.12.2026)
+    for d in [os.path.join(ROOT, x) for x in os.listdir(ROOT) if not x.startswith(".") and x.lower() not in ("@eadir", "#recycle", "#snapshot", "@tmp") and os.path.isdir(os.path.join(ROOT, x))]:
         for junk in ("folder.jpg", "folder.png", "poster.jpg", "fanart.jpg", "backdrop.jpg"):
             if os.path.exists(os.path.join(d, junk)):
                 os.remove(os.path.join(d, junk))
@@ -313,7 +450,7 @@ def flatten(done, save, log):
                 if src in done:
                     done.discard(src)
                     done.add(dst)
-                moved += f.endswith(".mp4")
+                moved += f.endswith(VIDEO_EXT)
         if not os.listdir(d):
             os.rmdir(d)
             moved += 1
@@ -321,6 +458,12 @@ def flatten(done, save, log):
         save(sorted(done))
         log(f"music videos: artist folders removed, one flat list ({moved} files/folders)")
     return moved
+
+
+def have(target):
+    """The video exists under either container: a converted mkv (mvremux.py) must never look 'missing' and be downloaded again."""
+    base = os.path.splitext(target)[0]
+    return any(os.path.lexists(base + e) for e in VIDEO_EXT)
 
 
 def split_name(f):
@@ -337,15 +480,20 @@ def video_info(path, ffmpeg):
     return (m.group(1), int(m.group(2))) if m else ("", 0)
 
 
-def upgrade_4k(songs_by_key, ffmpeg, owner, checked, save, budget, log):
+def upgrade_4k(songs_by_key, ffmpeg, owner, checked, save, budget, log, progress=None, count=None):
     """Videos saved in 1080p are looked up once more and replaced by the 4K upload where the artist has one;
     AV1 files (no picture in Moonfin) are replaced by VP9/H.264 in any case."""
-    used = 0
-    for f in sorted(os.listdir(ROOT)):
+    used = replaced = 0
+    names = sorted(os.listdir(ROOT))
+    P = progress("Musikvideos 4K", len(names), "Videos auf 4K oder AV1 prüfen") if progress else None
+    for f in names:
+        if P:
+            P.step(f)
         path = os.path.join(ROOT, f)
-        if used >= budget or not f.endswith(".mp4") or ".part" in f or ".4k" in f:
+        if used >= budget or not f.endswith(VIDEO_EXT) or ".part" in f or ".4k" in f:
             continue
         codec, height = video_info(path, ffmpeg)
+        ext = os.path.splitext(path)[1]  # the new file keeps the container of the one it replaces
         if codec == "av1":
             checked.discard(path)  # must be replaced, also when it was checked before
         elif path in checked:
@@ -361,32 +509,46 @@ def upgrade_4k(songs_by_key, ffmpeg, owner, checked, save, budget, log):
         if hit:
             try:
                 try:
-                    download(hit["id"], path + ".4k.mp4", ffmpeg, min_height=2000)
+                    new = download(hit["id"], path + ".4k" + ext, ffmpeg, min_height=2000, keep=True)
                 except Exception:
                     if codec != "av1":
                         raise
-                    download(hit["id"], path + ".4k.mp4", ffmpeg, min_height=1080)  # AV1 must go even without 4K
-                os.replace(path + ".4k.mp4", path)
+                    new = download(hit["id"], path + ".4k" + ext, ffmpeg, min_height=1080, keep=True)  # AV1 must go even without 4K
+                try:
+                    bad = same_film(path, new, ffmpeg)
+                except Exception as e:
+                    bad = f"Prüfung fehlgeschlagen: {e}"
+                if bad:  # a wrong or cut video must never replace the one we have
+                    os.remove(new)
+                    log(f"✗ Musikvideo nicht ersetzt: {artist} - {title}: {bad}")
+                    raise RuntimeError(bad)
+                os.replace(new, path)
                 clean_tags(path, ffmpeg)
                 try:
                     os.chown(path, *owner)
                 except OSError:
                     pass
-                log(f"mv   {'replaced AV1' if codec == 'av1' else '4K'} {artist} - {title}")
+                replaced += 1
+                if count:
+                    count("videos4k")
+                log(f"✓ Musikvideo {'ersetzt (war AV1)' if codec == 'av1' else 'in 4K'}: {artist} - {title}")
             except Exception:
                 pass  # no 4K upload: the 1080p video stays
         save(sorted(checked))
         time.sleep(3)
+    if P:
+        P.done(f"{replaced} ersetzt, {used} neu gesucht")
     return used
 
 
 def backfill(by_key, albums, api_bytes, ffmpeg, owner, done, save):
     """Videos saved before covers/backdrops/full nfo existed get them once (keyed by file, so it never repeats)."""
     n = 0
-    for d, _, files in os.walk(ROOT):
+    for d, dirs, files in os.walk(ROOT):
+        dirs[:] = [x for x in dirs if not x.startswith(".") and x.lower() not in ("@eadir", "#recycle", "#snapshot", "@tmp")]  # never the originals in .originale
         for f in files:
             path = os.path.join(d, f)
-            if not f.endswith(".mp4") or ".part" in f or ".tags" in f or ".4k" in f or path in done:
+            if not f.endswith(VIDEO_EXT) or ".part" in f or ".tags" in f or ".4k" in f or path in done:
                 continue
             artist, title = split_name(f)
             song = by_key.get(norm(artist) + "|" + norm(title)) or {}
@@ -397,29 +559,40 @@ def backfill(by_key, albums, api_bytes, ffmpeg, owner, done, save):
     return n
 
 
-def run(api, log, state_path, load_json, save_json, ffmpeg, owner, api_bytes=None, meta_path=None):
-    """One daily portion. Returns the number of videos saved."""
-    library = ensure_library(api, log)
+def run(api, log, state_path, load_json, save_json, ffmpeg, owner, api_bytes=None, meta_path=None, progress=None, count=None,
+        new="an", k4="an", existing="an"):
+    """One daily portion. Returns the number of videos saved. new / k4 / existing: "an", "probelauf" (only logged) or "aus"."""
+    doing = "an" in (new, k4, existing)
+    library = ensure_library(api, log, change=existing == "an") if doing else None
     items = api("/Items?Recursive=true&IncludeItemTypes=Audio&Fields=Path,Genres,ProductionYear&EnableImages=true")["Items"]
     albums = {a["Id"]: a for a in api("/Items?Recursive=true&IncludeItemTypes=MusicAlbum&Fields=Genres,ProductionYear&EnableImages=false")["Items"]}
     state = load_json(state_path, {})  # song key -> time it was looked up without a match
     by_key = {norm(i.get("AlbumArtist") or "") + "|" + norm(clean_title(i.get("Name") or "")): i for i in items}
     all_songs = songs(items)
     searched = 0
-    if api_bytes and meta_path:
+    if "probelauf" in (new, k4, existing):
+        n_missing = sum(not have(os.path.join(ROOT, f"{safe(a)} - {safe(t)}.mkv")) for a, t, _s in all_songs)
+        n_have = len([f for f in (os.listdir(ROOT) if os.path.isdir(ROOT) else []) if f.endswith(VIDEO_EXT)])
+        for v, text in ((new, f"{n_missing} Songs ohne Musikvideo würden gesucht"), (k4, f"{n_have} Videos würden auf eine 4K-Fassung geprüft"),
+                        (existing, f"{n_have} vorhandene Videos würden geordnet (Ordner, Cover, nfo)")):
+            if v == "probelauf":
+                log("Musikvideos (Probelauf): " + text + ", nichts geändert")
+    if api_bytes and meta_path and doing:
         done = set(load_json(meta_path, []))
-        if flatten(done, lambda d: save_json(meta_path, d), log) and library:  # Jellyfin forgets the old folders
+        if existing == "an" and flatten(done, lambda d: save_json(meta_path, d), log) and library:  # Jellyfin forgets the old folders
             api(f"/Items/{library}/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default", "POST")
-        k4 = meta_path.replace(".json", "-4k.json")
-        checked = set(load_json(k4, []))
-        searched += upgrade_4k({norm(a) + "|" + norm(t): (a, t, s) for a, t, s in all_songs}, ffmpeg, owner, checked,
-                               lambda d: save_json(k4, d), SEARCHES // 5, log)
-        fixed = backfill(by_key, albums, api_bytes, ffmpeg, owner, done, lambda d: save_json(meta_path, d))
+        k4_path = meta_path.replace(".json", "-4k.json")
+        checked = set(load_json(k4_path, []))
+        searched += 0 if k4 != "an" else upgrade_4k({norm(a) + "|" + norm(t): (a, t, s) for a, t, s in all_songs}, ffmpeg, owner, checked,
+                               lambda d: save_json(k4_path, d), SEARCHES // 5, log, progress, count)
+        fixed = 0 if existing != "an" else backfill(by_key, albums, api_bytes, ffmpeg, owner, done, lambda d: save_json(meta_path, d))
         if fixed and library:  # new covers and metadata replace what Jellyfin had read before
             # read the new .nfo and pictures; ReplaceAllMetadata would make Jellyfin ignore our .nfo
             api(f"/Items/{library}/Refresh?Recursive=true&MetadataRefreshMode=FullRefresh&ImageRefreshMode=FullRefresh"
                 "&ReplaceAllMetadata=false&ReplaceAllImages=false", "POST")  # ReplaceAllImages deleted our -poster.jpg files
-            log(f"music videos: {fixed} got original album covers, backdrops and full metadata; Jellyfin refresh started")
+            log(f"✓ Musikvideos: {fixed} mit Original-Cover, Hintergrund und Metadaten versehen (Jellyfin liest sie neu ein)")
+    if new != "an":
+        return 0
     saved = empty = started = 0
     lock = threading.Lock()  # guards state + its file, the meta_path list and the saved counter (shared by the workers)
 
@@ -433,28 +606,33 @@ def run(api, log, state_path, load_json, save_json, ffmpeg, owner, api_bytes=Non
                 if meta_path:
                     save_json(meta_path, sorted(set(load_json(meta_path, [])) | {target}))
                 saved += 1
-                log(f"mv   {artist} - {title} <- {hit.get('channel') or hit.get('uploader')} | {hit.get('title')}")
+                if count:
+                    count("videos")
+                log(f"✓ Musikvideo: {artist} - {title} <- {hit.get('channel') or hit.get('uploader')}")
         except Exception:
             with lock:
                 state[key] = time.time()
                 save_json(state_path, state)
 
     # Searches stay sequential (YouTube rate-limits them); the slow download/finish part overlaps in 4 workers.
+    P = progress("Musikvideos", min(SEARCHES, len(all_songs)), "Songs auf offizielle Videos prüfen") if progress else None
     with ThreadPoolExecutor(max_workers=4) as pool:  # leaving the block waits for all running downloads
         for artist, title, secs in all_songs:
             if searched >= SEARCHES or started >= DOWNLOADS:  # DOWNLOADS caps started downloads
                 break
             key = norm(artist) + "|" + norm(title)
-            target = os.path.join(ROOT, f"{safe(artist)} - {safe(title)}.mp4")  # flat: no folder per artist
+            target = os.path.join(ROOT, f"{safe(artist)} - {safe(title)}.mkv")  # flat: no folder per artist; mkv from the start
             with lock:
                 recent = time.time() - state.get(key, 0) < 60 * 86400
-            if os.path.exists(target) or recent:
+            if have(target) or recent:
                 continue
             searched += 1
+            if P:
+                P.step(f"{artist} - {title}")
             found = search(artist, title)
             empty = 0 if found else empty + 1
             if empty >= 25:  # 25 empty answers in a row: YouTube is throttling, continue tomorrow
-                log("music videos: YouTube answers no more searches, pausing until the next pass")
+                log("Musikvideos: YouTube liefert keine Treffer mehr, weiter beim nächsten Durchlauf")
                 break
             hit = pick(found, artist, title, secs)
             if hit:
@@ -466,10 +644,37 @@ def run(api, log, state_path, load_json, save_json, ffmpeg, owner, api_bytes=Non
                     state[key] = time.time()
                     save_json(state_path, state)
             time.sleep(3)
+    if P:
+        P.done(f"{saved} gespeichert, {searched} Songs gesucht")
     return saved
 
 
 def self_check():
+    import tempfile
+    global ROOT
+    # a replacement must have the same length (3 s) and picture + sound
+    head = "  Duration: 00:03:10.50, start: 0.0, bitrate: 900 kb/s" + chr(10)
+    full = head + "  Stream #0:0: Video: vp9, yuv420p, 3840x2160" + chr(10) + "  Stream #0:1: Audio: aac, 48000 Hz, stereo"
+    assert parse_media(full) == (190.5, True, True) and parse_media(head) == (190.5, False, False) and parse_media("")[0] is None
+    old_mi, texts = media_info, {"old": full, "ok": full.replace("03:10.50", "03:12.00"), "short": full.replace("03:10.50", "01:00.00"),
+                                  "mute": head + "  Stream #0:0: Video: vp9, 3840x2160", "none": "Invalid data"}
+    globals()["media_info"] = lambda path, ff: parse_media(texts[path])
+    try:
+        assert same_film("old", "ok", []) == "" and "weicht ab" in same_film("old", "short", [])
+        assert same_film("old", "mute", []) == "Bild oder Ton fehlt" and same_film("old", "none", []) == "Länge nicht lesbar"
+    finally:
+        globals()["media_info"] = old_mi
+    wd = tempfile.mkdtemp()  # nfo: written through .fft-work, atomic, nothing but the nfo left beside the video
+    nfo(os.path.join(wd, "A - B.mp4"), "A", "B", {})
+    assert sorted(os.listdir(wd)) == [".fft-work", "A - B.nfo"] and os.listdir(os.path.join(wd, ".fft-work")) == [".ignore"]
+    shutil.rmtree(wd)
+    old, ROOT = ROOT, tempfile.mkdtemp()
+    for d, f in ((".fft-work", ".ignore"), ("Enigma", "Enigma - Sadeness.mp4")):
+        os.makedirs(os.path.join(ROOT, d))
+        open(os.path.join(ROOT, d, f), "w").close()
+    flatten(set(), lambda *a: None, lambda *a: None)
+    assert sorted(os.listdir(ROOT)) == [".fft-work", "Enigma - Sadeness.mp4"], "hidden work folder stays, artist folder goes flat"
+    ROOT = old
     assert clean_title("Numb (2003 Remaster)") == "Numb" and clean_title("The Wizard - 2009 Remaster") == "The Wizard"
     assert clean_title("Song feat. Someone") == "Song"
     e = [{"title": "Linkin Park - Numb (Live)", "channel": "Linkin Park", "duration": 190, "id": "a"},
@@ -494,3 +699,8 @@ def self_check():
     assert pick([{"title": "Enigma - Principles Of Lust (Official Video)", "channel": "Enigma", "duration": 260, "id": "e"}],
                 "Enigma", "Principles Of Lust", (202.0, 720.0))["id"] == "e"
     assert split_name("Enigma - Principles Of Lust.mp4") == ("Enigma", "Principles Of Lust")
+    assert split_name("Enigma - Principles Of Lust.mkv") == ("Enigma", "Principles Of Lust")
+    wd = tempfile.mkdtemp()  # mp4 converted to mkv (or the other way round) is still "there": no second download
+    open(os.path.join(wd, "A - B.mkv"), "w").close()
+    assert have(os.path.join(wd, "A - B.mp4")) and have(os.path.join(wd, "A - B.mkv")) and not have(os.path.join(wd, "C - D.mkv"))
+    shutil.rmtree(wd)

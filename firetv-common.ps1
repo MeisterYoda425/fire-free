@@ -77,3 +77,15 @@ function Get-Packages([string]$ListFile) {
     if (-not (Test-Path $ListFile)) { throw "Paketliste fehlt: $ListFile" }
     return @(Get-Content $ListFile | ForEach-Object { ($_ -replace '#.*$', '').Trim() } | Where-Object { $_ -match '^[a-z0-9._]+$' })
 }
+
+# "Awake" / "Asleep" / "Dozing" from the power service; $null if it cannot be read. Only reads: never wakes the TV.
+function Get-TvWakefulness {
+    $w = Invoke-Tv 'dumpsys power | grep mWakefulness='
+    if ($w -match 'mWakefulness=(\w+)') { return $Matches[1] }
+    return $null
+}
+
+# Wraps a value in single quotes for the TV's shell (adb shell hands the line to a shell: ; $ | & would otherwise act).
+function ConvertTo-ShSingleQuoted([string]$Text) {
+    return "'" + ($Text -replace "'", "'\''") + "'"
+}

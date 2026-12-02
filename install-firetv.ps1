@@ -31,6 +31,15 @@ $dev = Read-DeviceAddress $Device
 Connect-Device $dev
 Write-Host "Verbunden mit $dev" -ForegroundColor Green
 
+# A sleeping TV is not woken and nothing is installed on it without asking: the install presses keys and opens screens.
+$wake = Get-TvWakefulness
+if ($wake -ne 'Awake') {
+    Write-Host "Der Fernseher ist nicht eingeschaltet (Zustand: $(if ($wake) { $wake } else { 'unbekannt' }))." -ForegroundColor Yellow
+    $answer = (Read-Host 'Trotzdem jetzt installieren? Das Gerät wird dabei nicht geweckt, der Abschlusstest entfällt (j/N)').Trim()
+    if ($answer -notmatch '^(j|ja|y|yes)$') { Write-Host 'Abgebrochen. Bitte den Fernseher einschalten und das Skript erneut starten.'; return }
+}
+$tvAwake = ($wake -eq 'Awake')
+
 # --- install -------------------------------------------------------------------------------------------------------
 Write-Host 'Installiere Fire Free ...'
 $out = Invoke-Adb -s $dev install -r $Apk
@@ -48,21 +57,26 @@ Invoke-Tv "cmd package compile -m speed -f $script:FFPackage" | Out-Null
 # --- accessibility service (merged with existing entries) -----------------------------------------------------------
 $list = @(Get-AccessibilityList)
 if ($list -notcontains $script:FFService) { $list += $script:FFService }
-Invoke-Tv ("settings put secure enabled_accessibility_services " + ($list -join ':')) | Out-Null
+Invoke-Tv ("settings put secure enabled_accessibility_services " + (ConvertTo-ShSingleQuoted ($list -join ':'))) | Out-Null
 Invoke-Tv 'settings put secure accessibility_enabled 1' | Out-Null
 
 # --- open Fire Free, press Home, check ---------------------------------------------------------------------------------
 # Fire OS drops the Home service on every update and does not tell the app; opening Fire Free once lets it notice and switch it on.
-Invoke-Tv "am start -n $script:FFPackage/.MainActivity" | Out-Null
-Start-Sleep 6
-Invoke-Tv 'input keyevent KEYCODE_HOME' | Out-Null
-Start-Sleep 3
-$front = Invoke-Tv 'dumpsys activity activities | grep mResumedActivity | head -1'
-if ($front -match 'de\.firefree\.launcher') {
-    Write-Host 'OK: Fire Free ist installiert, die Home-Taste führt zu Fire Free.' -ForegroundColor Green
+if (-not $tvAwake) {
+    # Opening an app and pressing keys could wake the sleeping TV: skipped on purpose.
+    Write-Host 'Der Fernseher schläft: Fire Free wird nicht geöffnet und Home nicht geprüft. Beim nächsten Einschalten Fire Free einmal öffnen (Apps) und Home drücken.' -ForegroundColor Yellow
 } else {
-    Write-Host "Achtung: Nach Home ist nicht Fire Free vorn ($front)." -ForegroundColor Yellow
-    Write-Host '  Öffne Fire Free einmal von Hand (Apps) und drücke Home erneut; hilft das nicht, starte den Fire TV neu.'
+    Invoke-Tv "am start -n $script:FFPackage/.MainActivity" | Out-Null
+    Start-Sleep 6
+    Invoke-Tv 'input keyevent KEYCODE_HOME' | Out-Null
+    Start-Sleep 3
+    $front = Invoke-Tv 'dumpsys activity activities | grep mResumedActivity | head -1'
+    if ($front -match 'de\.firefree\.launcher') {
+        Write-Host 'OK: Fire Free ist installiert, die Home-Taste führt zu Fire Free.' -ForegroundColor Green
+    } else {
+        Write-Host "Achtung: Nach Home ist nicht Fire Free vorn ($front)." -ForegroundColor Yellow
+        Write-Host '  Öffne Fire Free einmal von Hand (Apps) und drücke Home erneut; hilft das nicht, starte den Fire TV neu.'
+    }
 }
 
 # --- optional debloat ---------------------------------------------------------------------------------------------------

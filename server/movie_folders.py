@@ -3,8 +3,8 @@ Give every movie that lies loose in the movies folder its own folder, so Jellyfi
 "-trailer.mp4" and theme.mp3 (Jellyfin ignores trailers of movies in a shared flat folder).
 trailers.py runs this on every pass, so new movies dropped into the folder are handled too.
 
-    python3 movie_folders.py /path/to/media/Filme            # dry run: only prints the plan
-    python3 movie_folders.py /path/to/media/Filme --apply    # moves, appends to the undo script
+    python3 movie_folders.py /data/Filme            # dry run: only prints the plan
+    python3 movie_folders.py /data/Filme --apply    # moves, appends to the undo script
 
 A movie "B.mp4" takes along only files that clearly belong to it: B.nfo, B.trickplay/, B_chapters.xml,
 B.srt / B.de.srt, B.edl, and B-poster/backdrop/landscape/logo/fanart/thumb/banner/trailer.*
@@ -35,14 +35,15 @@ def belongs(base, name):
 def plan(folder, min_age=MIN_AGE):
     names = sorted(os.listdir(folder))
     now = time.time()
-    movies = [n for n in names if os.path.isfile(os.path.join(folder, n)) and n.lower().endswith(VIDEO)
+    movies = [n for n in names if not n.startswith("._") and os.path.isfile(os.path.join(folder, n)) and n.lower().endswith(VIDEO)
               and not re.search(r"-trailer\.\w+$", n, re.I) and os.path.splitext(n)[0]
               and now - os.path.getmtime(os.path.join(folder, n)) >= min_age]
-    moves, taken = [], set()
+    moves, taken, stems = [], set(), set()
     for m in movies:
         base = os.path.splitext(m)[0]
-        if os.path.exists(os.path.join(folder, base)):
-            continue  # a folder of that name exists already: never mix two movies
+        if os.path.exists(os.path.join(folder, base)) or base.lower() in stems:
+            continue  # a folder of that name exists already / two videos with one name (A.mkv, A.mp4): never mix two movies, the second stays
+        stems.add(base.lower())
         group = [m] + [n for n in names if n != m and n not in taken and belongs(base, n)]
         taken.update(group)
         moves.append((base, group))
@@ -51,19 +52,29 @@ def plan(folder, min_age=MIN_AGE):
 
 
 def apply(folder, moves):
-    """Move each group into its folder; the undo lines are appended to <folder>/undo-movie-folders.sh."""
-    undo = []
-    for base, group in moves:
-        dest = os.path.join(folder, base)
-        os.mkdir(dest)
-        os.chmod(dest, 0o770)  # run by hand over ssh it was owner-only (700): Jellyfin (group apps) could not read it
-        for n in group:
-            os.rename(os.path.join(folder, n), os.path.join(dest, n))
-            undo.append(f"mv -n {sh(os.path.join(dest, n))} {sh(folder)}/")
-        undo.append(f"rmdir {sh(dest)}")
-    if undo:
-        with open(os.path.join(folder, "undo-movie-folders.sh"), "a") as f:
-            f.write(f"# {time.strftime('%Y-%m-%d %H:%M')}\n" + "\n".join(undo) + "\n")
+    """Move each group into its folder; every undo line is appended to <folder>/undo-movie-folders.sh (and on disk)
+    BEFORE its rename, so a crash or an error half way leaves a script that covers everything moved so far."""
+    if not moves:
+        return
+    with open(os.path.join(folder, "undo-movie-folders.sh"), "a") as f:
+        def line(text):
+            f.write(text + chr(10))
+            f.flush()
+            os.fsync(f.fileno())
+        line(f"# {time.strftime('%Y-%m-%d %H:%M')}")
+        for base, group in moves:
+            dest = os.path.join(folder, base)
+            os.mkdir(dest)
+            try:
+                os.chmod(dest, 0o770)  # run by hand over ssh it was owner-only (700): Jellyfin (group apps) could not read it
+            except OSError:  # chmod is forbidden on some datasets: the folder is usable anyway
+                pass
+            try:
+                for n in group:
+                    line(f"mv -n {sh(os.path.join(dest, n))} {sh(folder)}/")
+                    os.rename(os.path.join(folder, n), os.path.join(dest, n))
+            finally:
+                line(f"rmdir {sh(dest)}")
 
 
 def self_check():
@@ -80,9 +91,32 @@ def self_check():
     os.utime(os.path.join(d, "Old.mp4"), (time.time() - 7200, time.time() - 7200))
     moves, _ = plan(d)
     assert moves == [("Old", ["Old.mp4", "Old-poster.jpg"])], moves
-    apply(d, moves)
+    real_chmod = os.chmod
+    os.chmod = lambda *a: (_ for _ in ()).throw(PermissionError("chmod forbidden"))  # must not stop the move
+    try:
+        apply(d, moves)
+    finally:
+        os.chmod = real_chmod
     assert sorted(os.listdir(os.path.join(d, "Old"))) == ["Old-poster.jpg", "Old.mp4"]
     assert os.path.isfile(os.path.join(d, "New.mkv"))
+    undo = open(os.path.join(d, "undo-movie-folders.sh")).read().splitlines()
+    assert undo[1].startswith("mv -n ") and undo[-1].startswith("rmdir ") and len(undo) == 4, undo
+    # two videos with one name: only the first moves, the other stays and shows up in the leftovers
+    d2 = tempfile.mkdtemp()
+    for n in ("Twin.mkv", "Twin.mp4", "Twin.nfo"):
+        open(os.path.join(d2, n), "w").close()
+        os.utime(os.path.join(d2, n), (time.time() - 7200, time.time() - 7200))
+    moves, left = plan(d2)
+    assert moves == [("Twin", ["Twin.mkv", "Twin.nfo"])] and left == ["Twin.mp4"], (moves, left)
+    # an error half way: the undo line of the failed file is already there, the earlier ones too
+    os.remove(os.path.join(d2, "Twin.nfo"))
+    try:
+        apply(d2, moves)
+        assert False
+    except FileNotFoundError:
+        pass
+    u = open(os.path.join(d2, "undo-movie-folders.sh")).read()
+    assert "Twin.mkv" in u and "Twin.nfo" in u and u.splitlines()[-1].startswith("rmdir "), u
 
 
 if __name__ == "__main__":

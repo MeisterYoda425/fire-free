@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (server)
+
+- The server is one configurable package: every feature has its own switch (settings file or status page with password), folders can be chosen per area, and a "do not touch" list always wins. New installations start with harmless features only; everything that changes files needs a dry run first.
+- Runs on Synology (Container Manager), TrueNAS and any Docker host, amd64 and arm64: see `server/README-Server.md`. Not yet tried on a real Synology.
+- New: music videos named "Artist - Title" and found by artist, official videos in the best quality available, lossless VP9 mp4 to mkv, word-by-word lyrics, detection of mix folders, health watch.
+- Safer file changes: copies are verified before they replace anything, originals are kept.
+- `install-firetv.ps1` asks before waking a sleeping TV.
+
 ## 1.0.2
 
 - New quiet mode (Ruhemodus): slowly drifting light fields in the brand colours over black, big thin clock and date, and calm cards: weather (with max/min), "Als Nächstes" / "Läuft gerade", "Neu in deiner Bibliothek" and an optional server status card. Every card can be switched off; the whole layout drifts a little every minute against burn-in. Without cards the clock sits in the centre.

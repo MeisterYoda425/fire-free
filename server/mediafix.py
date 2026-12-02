@@ -7,21 +7,33 @@ Makes every video in the libraries uniform and direct-playable on all clients (F
              language) is added in front and made default: E-AC3 640k for multichannel, AAC 256k for stereo
   subtitles  copied; mov_text -> srt; PGS/VobSub stay as they are (some clients transcode them, see report)
   chapters / attachments (ASS fonts) / metadata are copied.
-The original moves to /data/Originale/<same path> (outside every library), the work file lives in /data/Originale/.work
-(same dataset, so the final swap is a rename). Called by trailers.py on every pass (replaces av1fix); a file is probed
+The original moves to `<library>/.originale/<same path>` (hidden, with .ignore), the work file lives in `<library>/.originale/.work`
+(same dataset, so the final swap is a rename). The film is never absent: the new file takes its place first (hard link
+for the backup / rename), only then the original goes aside. Called by trailers.py on every pass (replaces av1fix); a file is probed
 once (remembered by path + mtime). Music videos (/data/Musikvideos) belong to musicvideos.py and are never touched.
 """
+import contextlib
+import errno
+import hashlib
+import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
+import tempfile
+import threading
 import time
 
+import ffconfig  # next to this file
+
 DATA = "/data"
-LIBRARIES = [DATA + "/Filme", DATA + "/Serien"]  # not Musikvideos (musicvideos.py)
+LIBRARIES = [DATA + "/Filme", DATA + "/Serien", DATA + "/GFilme", DATA + "/GSerien"]  # not Musikvideos (musicvideos.py)
 BACKUP = DATA + "/Originale"
 VIDEO = (".mkv", ".mp4", ".m4v", ".webm", ".avi", ".mov", ".m2ts", ".ts", ".wmv", ".mpg", ".mpeg", ".flv", ".divx")
-MAX_PER_RUN = 3  # heavy jobs (re-encode / audio) per call; trailers.py joins this thread, so a long queue must not block it
+MAX_PER_RUN = 3  # heavy jobs (re-encode / new audio track; remuxes are free) per call
+MAX_HEAVY_SECONDS = 4 * 3600  # no new heavy job after this long in one call (trailers.py joins this thread)
 BACKUP_REMUX_ONLY = True  # keep the original after a lossless remux too (False: delete it, saves ~the whole library size)
 MIN_AGE = 3600  # seconds; younger files are probably still being downloaded / moved
 CRF, PRESET = "18", "slow"
@@ -32,6 +44,27 @@ SUB_TO_SRT = {"mov_text", "text", "microdvd", "subviewer", "subviewer1", "sami",
 SUB_DROP = {"eia_608", "dvb_teletext", "cc_dec", "arib_caption", "bin_data"}  # MKV cannot carry these
 IMAGE_SUBS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"}
 SEEN_KEY = "mediafix-v1"  # av1fix's old path->mtime entries sit in the same file; they are ignored
+
+# Night mode: re-encoding (the heavy part) only starts inside CONVERT_HOURS ("23-7", "8-17" or "immer"), local time (TZ).
+# A job that is still running when the window ends is paused (SIGSTOP) and goes on when it opens again (SIGCONT).
+DEFAULT_HOURS = (23, 7)
+PAUSE_FILE = None  # trailers.py sets a path: the file exists = "Umwandlung pausieren" was pressed on the status page
+WAKE = threading.Event()  # set by the status page / shutdown: do not wait out the 10 minutes
+HOLD = threading.Event()  # set: start no further file (the service wants to restart itself)
+WANT = {}  # step/restart name -> last asked (time): it waits for the running conversion, so NO new one starts meanwhile (no starving)
+WANT_TTL = 48 * 3600  # an entry nobody renews any more (thread gone) stops holding after this long
+BUSY = threading.Lock()  # held while one file is converted (also outside ffmpeg: probe, verify, swap); exclusive() takes it for moves
+CHILDREN = set()  # running ffmpeg processes (a service shutdown kills them, also a stopped one)
+QUEUE = []  # waiting files for the status page: [{"id", "name", "art"}] (no paths)
+PRIORITY = []  # ids picked with "Diese Datei zuerst", in click order
+KINDS = {"remux", "audio", "video"}  # what may be done (settings: umwandeln_umpacken / _ton / _video)
+DRY = [None]  # Probelauf: a path = only write the plan there, change nothing
+HOURS = [None]  # settings.ini umwandeln_zeit; CONVERT_HOURS (environment) wins
+GPU = [False]  # re-encode on the graphics unit
+GEN = [0]  # counted up when the settings change: run() stops between two files and is called again
+_LOG = [print]
+_SAID = set()
+_TZ = [None]
 
 STREAM_RE = re.compile(r"^\s*Stream #\d+:(\d+)(?:\[[^\]]*\])?(?:\(([^)]*)\))?: (\w+): (\S+)(.*)$")
 
@@ -61,6 +94,8 @@ def parse_probe(text):
             s["w"], s["h"] = (int(wh.group(1)), int(wh.group(2))) if wh else (0, 0)
             k = re.search(r"(\d+) kb/s", rest)
             s["kbps"] = int(k.group(1)) if k else 0
+            c = re.search(r"\((?:tv|pc)[^)]*?, ([a-z0-9]+)/([a-z0-9-]+)/([a-z0-9-]+)", rest)
+            s["color"] = c.groups() if c else ()  # (matrix, primaries, transfer)
             s["hdr"] = "smpte2084" in rest or "arib-std-b67" in rest
             s["interlaced"] = bool(re.search(r"(top|bottom)( coded)? first", rest))
         elif kind == "audio":
@@ -111,7 +146,7 @@ def decide(info, ext):
             else:
                 vids.append({"src": s["idx"], "type": "video", "act": "hevc", "hdr": s["hdr"], "codec": s["codec"],
                              "w": s["w"], "h": s["h"], "interlaced": s["interlaced"],
-                             "kbps": s["kbps"] or info.get("kbps", 0)})
+                             "kbps": s["kbps"] or info.get("kbps", 0), "color": s["color"]})
                 reasons.append(f"video {s['codec']} {s['pix_fmt']} -> hevc 10-bit")
         elif s["type"] == "audio":
             auds.append({"src": s["idx"], "type": "audio", "act": "copy", "codec": s["codec"], "ch": s["channels"],
@@ -167,21 +202,56 @@ def vbv(o):
     return f":vbv-maxrate={cap}:vbv-bufsize={2 * cap}"
 
 
+GPU_ENC = {"hevc_nvenc": ["-preset:{i}", "p6", "-rc:{i}", "vbr", "-cq:{i}", "22", "-b:{i}", "0", "-pix_fmt:{i}", "p010le"],
+           "hevc_qsv": ["-preset:{i}", "slow", "-global_quality:{i}", "21", "-pix_fmt:{i}", "p010le"],
+           "hevc_vaapi": ["-qp:{i}", "22"]}
+VAAPI = ["-vaapi_device", "/dev/dri/renderD128"]
+_GPU = {}
+
+
+def gpu_encoder(exe):
+    """The hardware HEVC encoder that really works here (a one-frame test, remembered), or ''."""
+    if exe not in _GPU:
+        _GPU[exe] = ""
+        for enc in GPU_ENC:
+            va = enc == "hevc_vaapi"
+            cmd = [exe, "-hide_banner", "-nostdin"] + (VAAPI if va else []) + ["-f", "lavfi", "-i", "color=black:s=256x256:d=0.2"] \
+                + (["-vf", "format=p010,hwupload"] if va else ["-pix_fmt", "p010le"]) + ["-c:v", enc, "-f", "null", "-"]
+            try:
+                if subprocess.run(cmd, capture_output=True, timeout=60).returncode == 0:
+                    _GPU[exe] = enc
+                    break
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        _say_once(f"Umwandlung: Grafikeinheit {_GPU[exe]}" if _GPU[exe] else
+                  "✗ Umwandlung: keine nutzbare Grafikeinheit im Container, es wird nicht neu kodiert (umwandeln_gpu = aus nimmt den Prozessor)")
+    return _GPU[exe]
+
+
 def build_cmd(exe, src, dst, plan):
-    cmd = [exe, "-hide_banner", "-y", "-fflags", "+genpts", "-i", src]
+    enc = gpu_encoder(exe) if GPU[0] and plan["kind"] == "video" else ""
+    cmd = [exe, "-hide_banner", "-y", "-fflags", "+genpts"] + (VAAPI if enc == "hevc_vaapi" else []) + ["-i", src]
     for o in plan["out"]:
         cmd += ["-map", f"0:{o['src']}"]
     cmd += ["-map_chapters", "0", "-map_metadata", "0"]
     for i, o in enumerate(plan["out"]):
         t, a = o["type"], o["act"]
         if a == "hevc":
-            cmd += [f"-c:{i}", "libx265", f"-preset:{i}", PRESET, f"-crf:{i}", CRF, f"-pix_fmt:{i}", "yuv420p10le",
-                    f"-x265-params:{i}", "log-level=error" + vbv(o)]
+            if enc:
+                cmd += [f"-c:{i}", enc] + [x.format(i=i) for x in GPU_ENC[enc]]
+            else:
+                cmd += [f"-c:{i}", "libx265", f"-preset:{i}", PRESET, f"-crf:{i}", CRF, f"-pix_fmt:{i}", "yuv420p10le",
+                        f"-x265-params:{i}", "log-level=error" + vbv(o)]
+            if o.get("color") and "unknown" not in o["color"]:  # keep HDR10 / HLG / BT.709 tags explicitly
+                cs, pr, tr = o["color"]
+                cmd += [f"-colorspace:{i}", cs, f"-color_primaries:{i}", pr, f"-color_trc:{i}", tr]
             vf = []
             if o.get("interlaced"):
                 vf.append("yadif=0:-1:1")
             if o["w"] % 2 or o["h"] % 2:
                 vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+            if enc == "hevc_vaapi":
+                vf += ["format=p010", "hwupload"]
             if vf:
                 cmd += [f"-filter:{i}", ",".join(vf)]
         elif a == "new":
@@ -193,7 +263,7 @@ def build_cmd(exe, src, dst, plan):
             cmd += [f"-c:{i}", "copy"]
             if t == "audio" and o.get("clear_default"):
                 cmd += [f"-disposition:{i}", "-default"]
-    return cmd + ["-f", "matroska", dst]
+    return cmd + ["-metadata", MARKER, "-f", "matroska", dst]
 
 
 def verify(info_in, plan, info_out):
@@ -216,6 +286,263 @@ def verify(info_in, plan, info_out):
     return ""
 
 
+# ---------- night window ----------
+
+def parse_hours(text):
+    """"23-7" -> (23, 7); "immer" (or start == end) -> None = any time. ValueError for anything else."""
+    t = (text or "").strip().lower()
+    if t in ("immer", "always", "24h", "24/7"):
+        return None
+    m = re.fullmatch(r"(\d{1,2})(?::00)?\s*-\s*(\d{1,2})(?::00)?", t)
+    if not m or int(m.group(1)) > 24 or int(m.group(2)) > 24:
+        raise ValueError(f"CONVERT_HOURS {text!r} nicht lesbar")
+    a, b = int(m.group(1)) % 24, int(m.group(2)) % 24
+    return None if a == b else (a, b)
+
+
+def in_window(hours, hour):
+    if hours is None:
+        return True
+    a, b = hours
+    return a <= hour < b if a < b else (hour >= a or hour < b)
+
+
+def _say_once(msg):
+    if msg not in _SAID:
+        _SAID.add(msg)
+        _LOG[0](msg)
+
+
+def local_hour(now=None):
+    """Hour of day in the TZ zone. python:3.12-slim may lack tzdata: then zoneinfo fails and UTC is used (logged once)."""
+    import datetime
+    if _TZ[0] is None:
+        name = os.environ.get("TZ", "").strip()
+        try:
+            from zoneinfo import ZoneInfo
+            _TZ[0] = ZoneInfo(name) if name else datetime.timezone.utc
+            if not name:
+                _say_once("Umwandlung: TZ nicht gesetzt, Nachtfenster in UTC")
+        except Exception:
+            _TZ[0] = datetime.timezone.utc
+            _say_once(f"✗ Umwandlung: Zeitzone {name!r} unbekannt (tzdata fehlt?), Nachtfenster in UTC")
+    return datetime.datetime.fromtimestamp(now or time.time(), _TZ[0]).hour
+
+
+def hours_setting():
+    text = os.environ.get("CONVERT_HOURS") or HOURS[0] or "23-7"
+    try:
+        return parse_hours(text)
+    except ValueError as e:
+        _say_once(f"✗ Umwandlung: {e}, nehme 23-7")
+        return DEFAULT_HOURS
+
+
+def window_open(now=None):
+    return in_window(hours_setting(), local_hour(now))
+
+
+def paused():
+    return bool(PAUSE_FILE) and os.path.exists(PAUSE_FILE)
+
+
+def kill_children():
+    for p in list(CHILDREN):
+        try:
+            p.kill()  # SIGKILL also ends a stopped process
+        except OSError:
+            pass
+
+
+def want(what):
+    """Remember that `what` waits for the running conversion. True the first time (the caller logs once)."""
+    first = what not in WANT
+    WANT[what] = time.time()
+    return first
+
+
+def unwant(what):
+    """`what` ran, raised, or is not wanted any more (its flag file is gone): new conversions may start again."""
+    if WANT.pop(what, None) is not None:
+        WAKE.set()
+
+
+def holding(now=None):
+    """True while no new conversion may start: restart attempt (HOLD) or a step waits for the running one (WANT)."""
+    now = now or time.time()
+    return HOLD.is_set() or any(now - t < WANT_TTL for t in list(WANT.values()))
+
+
+@contextlib.contextmanager
+def exclusive(what, log=None):
+    """For steps that move or rename library files (tidy, audit repair, playlist split, movie folders): yields True when
+    no conversion is running (and starts none meanwhile: HOLD + BUSY), False (one log line) when one is: the step then
+    waits for the next pass, so the film mediafix works on never changes its path under it. A waiting step stays in WANT:
+    the running conversion is the last one until the step has run (never interrupted, nothing new started)."""
+    was = HOLD.is_set()
+    HOLD.set()
+    got = False
+    try:
+        got = (not CHILDREN) and BUSY.acquire(blocking=False)
+        if not got:
+            if want(what):
+                (log or _LOG[0])(f"{what}: Umwandlung läuft, wartet auf den nächsten Durchlauf (danach startet keine neue)")
+        yield got
+    finally:
+        if got:
+            unwant(what)  # ran (also when the step raised): released
+            BUSY.release()
+        if not was:
+            HOLD.clear()
+        WAKE.set()
+
+
+def lib_of(path):
+    """The library folder a file belongs to (as before: the top folder below DATA when it is none of LIBRARIES)."""
+    hit = [x for x in LIBRARIES if ffconfig.below(path, x)]
+    return max(hit, key=len) if hit else os.path.join(DATA, os.path.relpath(path, DATA).split(os.sep)[0])
+
+
+def rel_of(path, data=None):
+    """Path below the originals folder: relative to DATA; a file on another mount keeps its whole path."""
+    data = data or DATA
+    return os.path.relpath(path, data) if ffconfig.below(path, data) else os.path.splitdrive(path)[1].lstrip("/\\")
+
+
+def clean_work(libs=None, now=None, log=None):
+    """Leftovers of a killed conversion: `<library>/.originale/.work/*.mediafix.mkv` older than an hour, while no ffmpeg
+    of ours runs, are deleted. Returns the names."""
+    gone = []
+    if CHILDREN:
+        return gone
+    for lib in (LIBRARIES if libs is None else libs):
+        work = os.path.join(lib, ".originale", ".work")
+        try:
+            names = os.listdir(work)
+        except OSError:
+            continue
+        for n in names:
+            f = os.path.join(work, n)
+            try:
+                if n.endswith(".mediafix.mkv") and (now or time.time()) - os.path.getmtime(f) > 3600:
+                    os.remove(f)
+                    gone.append(n)
+                    (log or _LOG[0])(f"Umwandlung: Rest einer abgebrochenen Umwandlung gelöscht: {n}")
+            except OSError:
+                pass
+    return gone
+
+
+def orphans(libs=None, data=None):
+    """Originals in `<library>/.originale/<same path>` whose folder in the library holds no video of that name any more
+    (the converted film is missing). Only reported, never moved. Returns the paths relative to the data folder."""
+    data = data or DATA
+    out = []
+    for lib in (LIBRARIES if libs is None else libs):
+        store = os.path.join(lib, ".originale")
+        for d, dirs, files in os.walk(store):
+            dirs[:] = sorted(x for x in dirs if x != ".work" and not ffconfig.skip_dir(x))
+            for f in sorted(files):
+                low = re.sub(r"\.\d+$", "", f.lower())
+                if not low.endswith(VIDEO):
+                    continue
+                lib_dir = os.path.join(data if ffconfig.below(lib, data) else os.sep, os.path.relpath(d, store))
+                stem = os.path.splitext(low)[0]
+                try:
+                    have = {os.path.splitext(n.lower())[0] for n in os.listdir(lib_dir) if n.lower().endswith(VIDEO)}
+                except OSError:
+                    have = set()
+                if stem not in have:
+                    out.append(os.path.relpath(os.path.join(d, f), data))
+    return out
+
+
+def job_id(path):
+    return hashlib.sha1(path.encode("utf-8", "replace")).hexdigest()[:10]
+
+
+def prioritize(jid):
+    """'Diese Datei zuerst': only ids of files that are in the queue right now are accepted. Returns the name or ''."""
+    for q in QUEUE:
+        if q["id"] == jid:
+            if jid not in PRIORITY:
+                PRIORITY.append(jid)
+            WAKE.set()
+            return q["name"]
+    return ""
+
+
+# ---------- source check (a truncated source must never be converted) ----------
+
+def source_problem(dur, reach, others):
+    """dur: container duration of the source (s). reach: where the end of the file can really be read (None = unknown,
+    0 = nothing readable there). others: {label: seconds} of references (a sibling original). '' = fine.
+    A reference only counts when it is LONGER than the source (a shorter one may be an old or other cut)."""
+    if not dur or dur < 120:
+        return ""
+    if reach is not None and reach < dur * 0.98:
+        return f"Ende der Datei nur bis {hm(reach)} lesbar, Kopfzeile sagt {hm(dur)}" if reach else f"Ende der Datei nicht lesbar (Kopfzeile sagt {hm(dur)})"
+    for label, d in others.items():
+        if d and d > dur * 1.02:
+            return f"{label} ist {hm(d)} lang, die Quelle nur {hm(dur)}"
+    return ""
+
+
+def tail_reach(exe, path, dur, window=60):
+    """Seek `window` s before the end the cheap way (no decode, stream copy to nowhere) and see how far it really goes.
+    Returns the reachable end in seconds, 0.0 when nothing could be read there, None when ffmpeg gave no verdict."""
+    try:
+        r = subprocess.run([exe, "-hide_banner", "-nostdin", "-sseof", f"-{window}", "-i", path, "-map", "0:v:0?", "-c", "copy", "-f", "null", "-"],
+                           capture_output=True, text=True, errors="replace", timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if re.search(r"time=-\d", r.stderr):
+        return None  # the seek landed far too early (seen on an intact film): says nothing about the end
+    t = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr)
+    tail = int(t[-1][0]) * 3600 + int(t[-1][1]) * 60 + float(t[-1][2]) if t else 0.0
+    return max(0.0, dur - window) + tail if tail >= 1.0 else 0.0
+
+
+def sibling_originals(path, backup=True):
+    """Stored originals of this file: `<library>/.originale/<same folder>/<same name>.<any ext>[.N]` and (backup=True)
+    the older `/data/Originale/...`. Read-only, creates nothing."""
+    parts = rel_of(path).split(os.sep)
+    stem = os.path.splitext(parts[-1])[0].lower()
+    dirs = [os.path.join(lib_of(path), ".originale", *parts[:-1])] + ([os.path.join(BACKUP, *parts[:-1])] if backup else [])
+    out = []
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for f in sorted(names):
+            low = re.sub(r"\.\d+$", "", f.lower())
+            full = os.path.join(d, f)
+            if os.path.splitext(low)[0] == stem and low.endswith(VIDEO) and full != path:
+                out.append(full)
+    return out[:4]
+
+
+class SourceIncomplete(RuntimeError):
+    pass
+
+
+def check_source(exe, path, info):
+    """Raises SourceIncomplete when the source looks cut off. Cheap: one seek near the end plus header probes."""
+    dur = info["duration"]
+    if not dur or dur < 120:
+        return
+    others = {}
+    for sib in sibling_originals(path):
+        try:
+            others["Original " + os.path.basename(sib)] = probe(exe, sib)["duration"]
+        except Exception:
+            pass
+    why = source_problem(dur, tail_reach(exe, path, dur), others)
+    if why:
+        raise SourceIncomplete(why)
+
+
 # ---------- running ----------
 
 def probe(exe, path):
@@ -223,121 +550,461 @@ def probe(exe, path):
     return parse_probe(r.stderr)
 
 
-def convert(exe, path, owner, plan, info):
-    """Run the plan; original goes to BACKUP, result takes its place (.mkv). Returns (final path, backup path or '')."""
+def store_for(path):
+    """Originals and work files of a library live inside that library (`<library>/.originale`): each library can be
+    its own dataset, and only a move within one dataset is a rename (across datasets it failed). A `.ignore` file keeps
+    Jellyfin out of it."""
+    store = os.path.join(lib_of(path), ".originale")
+    os.makedirs(store, exist_ok=True)
+    ign = os.path.join(store, ".ignore")
+    if not os.path.exists(ign):
+        open(ign, "w").close()
+    return store
+
+
+class Transient(RuntimeError):
+    """A failure that says nothing about the file (disk full, I/O error, timeout, killed, file gone): tried again later."""
+
+
+TRANSIENT_ERRNO = {errno.ENOSPC, errno.EIO, errno.EDQUOT, errno.ENOMEM, errno.EBUSY, errno.ENOENT}
+TRANSIENT_TEXT = re.compile(r"no space left|input/output error|disk quota|cannot allocate memory|stale file|timed? ?out", re.I)
+RETRY_AFTER, RETRY_MAX = 24 * 3600, 5  # a transient failure is retried after 24 h, 48 h, ... at most 5 times
+
+
+def is_transient(e):
+    return isinstance(e, (Transient, subprocess.TimeoutExpired)) or (isinstance(e, OSError) and e.errno in TRANSIENT_ERRNO)         or bool(TRANSIENT_TEXT.search(str(e)))
+
+
+def fail_entry(old, m, transient, now=None):
+    """What goes into fail[path]: the mtime (never retried until the file changes) or, for a transient error,
+    {"m", "n" (tries), "t" (last try)}."""
+    if not transient:
+        return m
+    n = (old.get("n", 1) if isinstance(old, dict) and old.get("m") == m else 0) + 1
+    return {"m": m, "n": n, "t": now or time.time()}
+
+
+def fail_blocks(v, m, now=None):
+    """True while a remembered failure keeps the file out: same mtime and (permanent, or retries used up / too soon)."""
+    if not isinstance(v, dict):
+        return v == m
+    if v.get("m") != m:
+        return False
+    n = v.get("n", 1)
+    return n >= RETRY_MAX or (now or time.time()) - v.get("t", 0) < RETRY_AFTER * n
+
+
+def run_ffmpeg(cmd, timeout, duration, tick=None, gate=None, note=None, poll=5):
+    """Run ffmpeg (started with -progress pipe:1); tick(fraction 0..1) follows out_time / duration. Raises RuntimeError
+    with the last stderr line when it fails or runs past the timeout. gate() -> False pauses the process (SIGSTOP) until
+    it is True again (SIGCONT); the time spent stopped does not count against `timeout`."""
+    with tempfile.TemporaryFile("w+", errors="replace") as errf:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, text=True, errors="replace")
+        CHILDREN.add(p)
+        late, done, said = [], threading.Event(), []
+
+        def safe(fn, *a):
+            """gate/note/tick come from outside: when one raises, say so once and carry on (never leave ffmpeg stopped)."""
+            try:
+                return fn(*a)
+            except Exception as e:
+                if not said:
+                    said.append(1)
+                    try:
+                        _LOG[0](f"✗ Umwandlung: Rückruf fehlgeschlagen ({type(e).__name__}), läuft ohne weiter")
+                    except Exception:
+                        pass
+                return None
+
+        def watch():
+            used, last, stopped = 0.0, time.time(), False
+            while not done.wait(poll):
+                now = time.time()
+                if not stopped:
+                    used += now - last
+                last = now
+                g = safe(gate) if gate and hasattr(signal, "SIGSTOP") else True
+                want = True if g is None else g  # a failing gate means "go": a stopped ffmpeg is resumed
+                try:
+                    if want and stopped:
+                        p.send_signal(signal.SIGCONT)
+                        stopped = False
+                        note and safe(note, "▶ Umwandlung läuft weiter")
+                    elif not want and not stopped:
+                        p.send_signal(signal.SIGSTOP)
+                        stopped = True
+                        note and safe(note, "⏸ Umwandlung angehalten")
+                except OSError:
+                    pass
+                if used > timeout:
+                    late.append(1)
+                    p.kill()
+                    return
+
+        threading.Thread(target=watch, daemon=True, name="ffmpeg-watch").start()
+        try:
+            for line in p.stdout:
+                if tick and duration and line.startswith(("out_time_us=", "out_time_ms=")):  # both are microseconds
+                    try:
+                        frac = min(int(line.split("=", 1)[1]) / 1e6 / duration, 1.0)
+                    except ValueError:  # "N/A" at the start
+                        continue
+                    safe(tick, frac)
+            p.wait()
+        finally:
+            done.set()
+            if p.poll() is None:
+                p.kill()
+            try:
+                p.wait(30)  # reap it: no zombie (also after a SIGKILL of a stopped process)
+            except subprocess.TimeoutExpired:
+                pass
+            CHILDREN.discard(p)
+        if p.returncode != 0:
+            errf.seek(0)
+            lines = errf.read().strip().splitlines()
+            msg = "Zeitüberschreitung" if late else (lines[-1] if lines else "ffmpeg failed")
+            if late or (p.returncode or 0) < 0:  # timeout / killed by a signal: not the file's fault, tried again later
+                raise Transient(msg)
+            raise RuntimeError(msg)
+
+
+def swap(tmp, path, final, backup):
+    """The new file `tmp` takes the place of `path` (as `final`), the original ends up as `backup`; the film is never
+    absent. Same path: the backup is a hard link made first, then one atomic replace (where links do not work: move,
+    replace, move back on failure). New name: tmp is renamed into place first, then the original goes aside; if that
+    second step fails nothing is removed (both files stay, logged) and False is returned. True otherwise."""
+    if final == path:
+        try:
+            os.link(path, backup)
+        except FileExistsError:
+            raise
+        except OSError:  # no hard links here: the old order
+            shutil.move(path, backup)
+            try:
+                os.replace(tmp, final)
+            except OSError:
+                shutil.move(backup, path)
+                raise
+            return True
+        try:
+            os.replace(tmp, final)
+        except OSError:
+            if os.path.samefile(backup, path):
+                os.remove(backup)  # only the extra name; the original stays
+            raise
+        return True
+    if os.path.lexists(final):
+        raise RuntimeError(f"{os.path.basename(final)} already exists")
+    os.rename(tmp, final)
+    try:
+        shutil.move(path, backup)  # same dataset: a rename, instant
+    except OSError as e:
+        _LOG[0](f"✗ Umwandlung: {os.path.basename(path)} liegt neben {os.path.basename(final)}, Original konnte nicht beiseite: {e}")
+        return False
+    return True
+
+
+def backup_name(store, path):
+    """Free name for the original inside `store`: the same relative path, `.N` appended when taken."""
+    backup = os.path.join(store, rel_of(path))
+    n = 0
+    while os.path.lexists(backup):
+        n += 1
+        backup = os.path.join(store, rel_of(path)) + f".{n}"
+    return backup
+
+
+MARKER = "FIREFREE_MEDIAFIX=1"  # global tag of every file we write: a leftover film.mkv next to film.mp4 can be recognised
+
+
+def finish_leftover(exe, path, final, info, pending, store):
+    """A swap killed between its two renames leaves film.mp4 AND film.mkv. When the mkv is a result of OUR conversion (the
+    state recorded it as pending, or it carries our marker) and verifies (duration within 1 s of the source, video and
+    audio present, last 30 s decode without error), the original goes aside as swap would have done: returns that
+    backup path. Anything else: False (both stay, the caller reports once). Nothing is ever deleted."""
+    try:
+        out = subprocess.run([exe, "-hide_banner", "-i", final], capture_output=True, text=True, errors="replace", timeout=300).stderr
+        got = parse_probe(out)
+        ours = pending.get(final) == path or MARKER.split("=")[0] in out
+        vs = [x for x in got["streams"] if x["type"] == "video" and not x["cover"]]
+        au = [x for x in got["streams"] if x["type"] == "audio"]
+        has_audio = any(x["type"] == "audio" for x in info["streams"])
+        if not (ours and vs and (au or not has_audio) and info["duration"] and got["duration"]
+                and abs(got["duration"] - info["duration"]) <= 1.0):
+            return False
+        r = subprocess.run([exe, "-v", "error", "-nostdin", "-sseof", "-30", "-i", final, "-f", "null", "-"],
+                           capture_output=True, text=True, errors="replace", timeout=900)
+        if r.returncode != 0 or r.stderr.strip():
+            return False
+        backup = backup_name(store, path)
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        shutil.move(path, backup)
+        return backup
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def convert(exe, path, owner, plan, info, tick=None, pending=None, intent=None):
+    """Run the plan; original goes to BACKUP, result takes its place (.mkv). Returns (final path, backup path or '').
+    pending: {final: source} the state remembers from a killed swap; intent(final, path) records one before the swap."""
     root, ext = os.path.splitext(path)
     final = root + ".mkv"
+    if not os.path.isfile(path):
+        raise Transient("Datei nicht mehr da (verschoben?)")
     if final != path and os.path.exists(final):
-        raise RuntimeError(f"{os.path.basename(final)} already exists")
-    work = os.path.join(BACKUP, ".work")
+        done = finish_leftover(exe, path, final, info, pending or {}, store_for(path))
+        if done:
+            _LOG[0](f"Umwandlung: {os.path.basename(final)} lag schon neben {os.path.basename(path)} (Tausch unterbrochen), Original beiseite: {os.path.relpath(done, DATA)}")
+            return final, done
+        raise RuntimeError(f"{os.path.basename(final)} already exists (nicht als unser fertiges Ergebnis bestätigt: beide Dateien bleiben)")
+    check_source(exe, path, info)  # before hours of encoding: a cut-off source gives a cut-off film
+    store = store_for(path)
+    work = os.path.join(store, ".work")
     os.makedirs(work, exist_ok=True)
     tmp = os.path.join(work, os.path.basename(root) + ".mediafix.mkv")
     before = os.path.getmtime(path)
     cmd = build_cmd(exe, path, tmp, plan)
+    cmd = cmd[:2] + ["-nostats", "-progress", "pipe:1"] + cmd[2:]  # progress lines on stdout, errors stay on stderr
     if shutil.which("nice"):
         cmd = ["nice", "-n", "10"] + cmd  # Jellyfin streams / library scans come first
     # worst case 4K at 0.1x realtime; plus an hour
     timeout = int((info["duration"] or 3 * 3600) * 12 + 3600) if plan["kind"] == "video" else 6 * 3600
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
-        if r.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) < 1024:
-            raise RuntimeError((r.stderr or "").strip().splitlines()[-1:] or "ffmpeg failed")
+        name = os.path.basename(path)
+        night = plan["kind"] == "video"  # re-encoding only in the night window, remux / audio any time
+        run_ffmpeg(cmd, timeout, info["duration"], tick, gate=lambda: not paused() and (not night or window_open()),
+                   note=lambda m: _LOG[0](f"{m}: {name}"))
+        if not os.path.isfile(tmp) or os.path.getsize(tmp) < 1024:
+            raise RuntimeError("ffmpeg wrote no usable file")
         bad = verify(info, plan, probe(exe, tmp))
         if bad:
             raise RuntimeError("verify: " + bad)
         if os.path.getmtime(path) != before:
             raise RuntimeError("source changed during conversion")
+        backup = backup_name(store, path)
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        if intent and final != path:
+            intent(final, path)  # saved BEFORE the renames: a kill between them is recognisable afterwards
+        if not swap(tmp, path, final, backup):
+            backup = ""  # the film is in place, the original could not be moved aside: it stays, nothing deleted
     except BaseException:
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
-    backup = os.path.join(BACKUP, os.path.relpath(path, DATA))
-    os.makedirs(os.path.dirname(backup), exist_ok=True)
-    n = 0
-    while os.path.exists(backup):
-        n += 1
-        backup = os.path.join(BACKUP, os.path.relpath(path, DATA)) + f".{n}"
-    shutil.move(path, backup)  # same dataset: a rename, instant
+    if final != path:  # new path = new item anyway: keep its date. Same path: leave the new mtime so Jellyfin re-probes it
+        try:
+            os.utime(final, (time.time(), before))
+        except OSError:
+            pass
     try:
-        os.replace(tmp, final)
-    except OSError:
-        shutil.move(backup, path)
-        raise
-    try:
-        os.utime(final, (time.time(), before))  # keep the original date ("recently added" order)
         os.chown(final, *owner)
     except OSError:
         pass
-    if plan["kind"] == "remux" and not BACKUP_REMUX_ONLY:
+    if backup and plan["kind"] == "remux" and not BACKUP_REMUX_ONLY:
         os.remove(backup)
         backup = ""
     return final, backup
 
 
+SAMPLE_RE = re.compile(r"(^|[-._ ])sample([-._ ]\d+)?\.[a-z0-9]+$")  # release samples: Jellyfin ignores them
 RANK = {"remux": 0, "audio": 1, "video": 2}
 
 
 def find_files():
     for lib in LIBRARIES:
         for d, dirs, files in os.walk(lib):
-            dirs[:] = sorted(x for x in dirs if x.lower() != "trailers" and "trickplay" not in x.lower())
+            # hidden folders hold our own originals and work files (.originale, .fft-work): never convert those again
+            dirs[:] = sorted(x for x in dirs if not x.startswith(".") and not ffconfig.skip_dir(x) and x.lower() not in ("trailers", "sample", "samples")
+                             and "trickplay" not in x.lower())
             for f in sorted(files):
                 low = f.lower()
-                if not low.endswith(VIDEO) or ".part" in low or ".mediafix." in low or "-trailer" in low or low.startswith("trailer."):
+                if low.startswith("._") or SAMPLE_RE.search(low) or not low.endswith(VIDEO) or ".part" in low or ".mediafix." in low or "-trailer" in low or low.startswith("trailer."):
                     continue
                 yield os.path.join(d, f)
 
 
-def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None):
-    """Probe new/changed videos, fix the ones that need it (cheap ones first). Returns how many were converted."""
+KIND_DE = {"remux": "umpacken", "audio": "Ton ergänzen", "video": "neu kodieren"}
+
+
+def hm(sec):
+    """'1 Std. 50 Min.' / '12 Min.' / '40 Sek.' (German, short)."""
+    sec = int(sec)
+    if sec < 60:
+        return f"{sec} Sek."
+    m = (sec + 30) // 60
+    h, m = divmod(m, 60)
+    return f"{m} Min." if not h else (f"{h} Std." if not m else f"{h} Std. {m} Min.")
+
+
+def size_de(n):
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
+def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress=None, count=None):
+    """Probe new/changed videos, fix the ones that need it (cheap ones first). Returns how many were converted.
+    progress (optional): trailers.Progress; count (optional): trailers.count(key, n) for the status page."""
     exe = ffmpeg[1] if len(ffmpeg) > 1 else "ffmpeg"
-    state = load_json(state_path, {})
-    mine = state.setdefault(SEEN_KEY, {"ok": {}, "fail": {}})
-    rel = lambda p: os.path.relpath(p, DATA)
-    jobs = []
+    _LOG[0] = log
+    try:
+        if not DRY[0]:
+            clean_work()
+        if time.time() - run.scanned > 3600:  # the originals tree is only listed once an hour
+            run.scanned = time.time()
+            for o in orphans()[:20]:
+                _say_once(f"✗ Umwandlung: Original ohne Film: {o}")
+    except Exception as e:
+        log(f"✗ Umwandlung: Aufräumen: {str(e).splitlines()[0][:120] if str(e) else type(e).__name__}")
+    changes = {"ok": {}, "fail": {}, "pend": {}}  # what THIS run learned; merged into the file's current content on every save
+
+    def load():
+        st = load_json(state_path, {})
+        mn = st.setdefault(SEEN_KEY, {})
+        mn.setdefault("ok", {})
+        mn.setdefault("fail", {})
+        if not isinstance(mn.get("pend"), dict):
+            mn["pend"] = {}  # {final: source} of a swap in progress
+        return st, mn
+
+    def commit():
+        """Reload first: tidy_once may have renamed keys of the file meanwhile; only our own entries are put on top."""
+        nonlocal state, mine
+        state, mine = load()
+        for k in ("ok", "fail", "pend"):
+            mine[k].update(changes[k])
+        for k in [k for k, v in mine["pend"].items() if v is None]:
+            del mine["pend"][k]  # swap finished (None = done)
+        save_json(state_path, state)
+
+    state, mine = load()
+    rel = lambda p: rel_of(p)
+    jobs, gen = [], GEN[0]
     for path in find_files():
         try:
             m = os.path.getmtime(path)
         except OSError:
             continue
-        if mine["ok"].get(path) == m or mine["fail"].get(path) == m or time.time() - m < MIN_AGE:
+        if mine["ok"].get(path) == m or fail_blocks(mine["fail"].get(path), m) or time.time() - m < MIN_AGE:
             continue
         try:
             info = probe(exe, path)
             plan = decide(info, os.path.splitext(path)[1].lower())
         except Exception as e:
-            log(f"fail probe {rel(path)}: {e}")
-            mine["fail"][path] = m
+            log(f"✗ Umwandlung: {os.path.basename(path)} nicht lesbar: {str(e).splitlines()[0][:120] if str(e) else type(e).__name__}")
+            changes["fail"][path] = fail_entry(mine["fail"].get(path), m, is_transient(e))
             continue
         if plan["kind"] == "none":
-            mine["ok"][path] = m
-        else:
+            changes["ok"][path] = m
+        elif plan["kind"] in KINDS:
             jobs.append((RANK[plan["kind"]], path, m, info, plan))
-    save_json(state_path, state)
-    jobs.sort(key=lambda j: (j[0], j[1]))
-    converted = 0
-    for _, path, m, info, plan in jobs:
-        if converted >= MAX_PER_RUN:
+    commit()
+    converted = heavy = failed = 0
+    start = time.time()
+    P = None
+    heavy_n = [j[0] for j in jobs].count(2)
+    sig = (len(jobs), heavy_n)
+    if jobs:
+        kinds = [j[4]["kind"] for j in jobs]
+        if run.last != sig:  # the same line every 10 minutes while files wait for the night would only be noise
+            run.last = sig
+            log(f"Umwandlung: {len(jobs)} Dateien offen ({kinds.count('remux')} umpacken, {kinds.count('audio')} Ton ergänzen, "
+                f"{kinds.count('video')} neu kodieren)" + ("" if window_open() else f" · Neu kodieren erst im Nachtfenster ({os.environ.get('CONVERT_HOURS', '23-7')})"))
+        P = progress("Umwandlung", len(jobs), every=0) if progress else None
+
+    def publish():
+        QUEUE[:] = [{"id": job_id(j[1]), "name": os.path.basename(j[1]), "art": KIND_DE[j[4]["kind"]]}
+                    for j in sorted(jobs, key=lambda j: (j[0], j[1]))[:60]]
+        PRIORITY[:] = [i for i in PRIORITY if any(q["id"] == i for q in QUEUE)]
+
+    def pick():
+        """Next job: files chosen on the status page first, then cheap before heavy; no re-encode outside the night window."""
+        for j in sorted(jobs, key=lambda j: (PRIORITY.index(job_id(j[1])) if job_id(j[1]) in PRIORITY else 99, j[0], j[1])):
+            if j[0] == 2 and (not window_open() or (GPU[0] and not gpu_encoder(exe))):
+                continue
+            if j[0] > 0 and (heavy >= MAX_PER_RUN or time.time() - start > MAX_HEAVY_SECONDS):
+                continue
+            return j
+
+    if DRY[0]:
+        publish()
+        if jobs:
+            with open(DRY[0], "w", encoding="utf-8") as f:
+                f.writelines(f"{KIND_DE[j[4]['kind']]}: {j[1]}\n" for j in sorted(jobs, key=lambda j: (j[0], j[1])))
+        log(f"Umwandlung (Probelauf): {len(jobs)} Dateien würden umgewandelt, nichts geändert" + (f" (Liste: {os.path.basename(DRY[0])})" if jobs else ""))
+        return 0
+    while jobs and not paused() and not holding() and gen == GEN[0]:
+        publish()
+        job = pick()
+        if not job:
             break
+        jobs.remove(job)
+        rank, path, m, info, plan = job
+        if job_id(path) in PRIORITY:
+            PRIORITY.remove(job_id(path))
         t0 = time.time()
+        name = os.path.basename(path)
+        size0 = os.path.getsize(path)
+        dur = info["duration"]
+        log(f"▶ Umwandlung: {name} ({KIND_DE[plan['kind']]}, {hm(dur) if dur else 'Länge unbekannt'})")
+        if P:
+            P.begin(name)
         try:
-            final, backup = convert(exe, path, owner, plan, info)
+            with BUSY:  # steps that move library files (exclusive()) wait for / skip this one
+                final, backup = convert(exe, path, owner, plan, info, tick=P.fraction if P else None, pending=mine["pend"],
+                                        intent=lambda fin, src: (changes["pend"].__setitem__(fin, src), commit()))
         except Exception as e:
-            log(f"fail {plan['kind']} {rel(path)}: {e}")
-            mine["fail"][path] = m
-            save_json(state_path, state)
+            tr = is_transient(e) and not isinstance(e, SourceIncomplete)
+            entry = fail_entry(mine["fail"].get(path), m, tr)
+            if isinstance(e, SourceIncomplete):
+                log(f"✗ Umwandlung: Quelle unvollständig: {name} ({e}) · nicht umgewandelt")
+            else:
+                log(f"✗ Umwandlung: {name}: {str(e).splitlines()[0][:150] if str(e) else type(e).__name__}"
+                    + ((f" · Versuch {entry['n']}/{RETRY_MAX}, nächster frühestens in {hm(RETRY_AFTER * entry['n'])}" if entry["n"] < RETRY_MAX
+                        else " · gibt auf (keine weiteren Versuche)") if tr else ""))
+            changes["fail"][path] = entry
+            commit()
+            failed += 1
+            if P:
+                P.step(name)
             continue
         converted += 1
-        mine["ok"][final] = os.path.getmtime(final)
-        save_json(state_path, state)
-        log(f"{plan['kind']} {rel(path)} -> {rel(final)} ({'; '.join(plan['reasons']) or 'remux'}; {int(time.time() - t0)} s"
-            + (f"; original: {rel(backup)})" if backup else ")"))
+        heavy += rank > 0
+        changes["ok"][final] = os.path.getmtime(final)
+        changes["pend"][final] = None
+        commit()
+        size1 = os.path.getsize(final)
+        log(f"✓ Umwandlung fertig: {os.path.basename(final)} ({size_de(size0)} → {size_de(size1)}, Dauer {hm(time.time() - t0)})"
+            + (f" · Original: {rel(backup)}" if backup else ""))
+        if count:
+            count("conv_" + plan["kind"])
+            count("bytes_before", size0)
+            count("bytes_after", size1)
+        if P:
+            P.step(name)
+    publish()
+    if P:
+        P.done(f"{converted} Dateien umgewandelt" + (f", {failed} fehlgeschlagen" if failed else "") if converted or failed else "wartet",
+               quiet=not (converted or failed))
     if converted and api:
         api("/Library/Refresh", "POST")
     return converted
 
 
+run.last = None
+run.scanned = 0.0
+
+
 def self_check():
+    assert hm(6600) == "1 Std. 50 Min." and hm(40) == "40 Sek." and hm(3600) == "1 Std." and size_de(2.5e9) == "2.5 GB" and size_de(5e8) == "500 MB"
+    ticks = []  # ffmpeg progress lines -> fractions (a fake "ffmpeg" that prints three progress lines)
+    run_ffmpeg([sys.executable, "-c", "print('out_time_us=N/A');print('out_time_us=2500000');print('out_time_ms=10000000')"], 20, 10.0, ticks.append)
+    assert ticks == [0.25, 1.0], ticks
+    try:
+        run_ffmpeg([sys.executable, "-c", "import sys;sys.stderr.write('boom');sys.exit(3)"], 20, 10.0)
+        assert False
+    except RuntimeError as e:
+        assert str(e) == "boom", e
+    assert SAMPLE_RE.search("unfired-rush-x265.mkv-sample.mp4") and SAMPLE_RE.search("movie-sample.mkv") and not SAMPLE_RE.search("samples of love.mkv")
     def d(*lines, ext=".mkv", dur="Duration: 01:00:00.00, start: 0.0"):
         text = "Input #0, x, from 'f':\n  " + dur + "\n" + "\n".join(f"  Stream #0:{i}: {l}" for i, l in enumerate(lines))
         return decide(parse_probe(text), ext)
@@ -378,3 +1045,243 @@ def self_check():
     assert parse_probe("  Stream #0:0[0x100]: Video: mpeg2video (Main), yuv420p(tv, top first), 720x576")["streams"][0]["interlaced"]
     assert verify({"duration": 100.0}, {"kind": "remux", "out": [{"type": "video", "act": "copy"}]},
                   {"duration": 100.4, "streams": [{"type": "video", "codec": "h264", "rest": ""}]}) == ""
+    # night window: "23-7" wraps midnight, "immer" and "5-5" are always open, junk is refused
+    assert parse_hours("23-7") == (23, 7) and parse_hours(" 8 - 17 ") == (8, 17) and parse_hours("immer") is None and parse_hours("5-5") is None
+    assert parse_hours("23:00-07:00") == (23, 7)
+    for bad in ("", "abc", "25-3", "7"):
+        try:
+            parse_hours(bad)
+            assert False, bad
+        except ValueError:
+            pass
+    assert [in_window((23, 7), h) for h in (22, 23, 0, 6, 7, 12)] == [False, True, True, True, False, False]
+    assert in_window((8, 17), 8) and not in_window((8, 17), 17) and in_window(None, 13)
+    # local hour: UTC noon is 13 or 14 in Berlin; an unknown zone falls back to UTC instead of failing
+    noon = 1767268800  # 2026-01-01 12:00:00 UTC
+    old_tz, _TZ[0], old_log = os.environ.get("TZ"), None, _LOG[0]
+    _LOG[0] = lambda m: None
+    try:
+        os.environ["TZ"] = "Nirgendwo/Unbekannt"
+        assert local_hour(noon) == 12 and _TZ[0] is not None
+        _TZ[0] = None
+        os.environ["TZ"] = "UTC"
+        assert local_hour(noon) == 12
+    finally:
+        _TZ[0], _LOG[0] = None, old_log
+        _SAID.clear()
+        os.environ.pop("TZ", None) if old_tz is None else os.environ.__setitem__("TZ", old_tz)
+    # truncated source: the Evangelion case (header 1:40:59, file ends at 0:49:44) is refused, healthy and short files pass
+    assert source_problem(6059, 0.0, {}) != "" and source_problem(6059, 2984.0, {}) != ""
+    assert source_problem(6059, 6055.0, {}) == "" and source_problem(6059, None, {}) == "" and source_problem(60, 0.0, {}) == ""
+    assert source_problem(2984, 2984.0, {"Original x.m2ts": 6059.0}) != "" and source_problem(2984, 2984.0, {"Jellyfin": 2990.0}) == ""
+    assert source_problem(6059, 6059.0, {"Original": 2984.0}) == ""  # a shorter reference proves nothing
+    # sibling originals: <lib>/.originale/<same folder>/<stem>.<ext>[.N]
+    import tempfile as _t
+    global DATA
+    old_data, DATA = DATA, _t.mkdtemp()
+    try:
+        os.makedirs(os.path.join(DATA, "Filme", "A (2000)"))
+        os.makedirs(os.path.join(DATA, "Filme", ".originale", "Filme", "A (2000)"))
+        for f in ("a (2000).m2ts", "A (2000).mp4.1", "A (2000).nfo", "B.mkv"):
+            open(os.path.join(DATA, "Filme", ".originale", "Filme", "A (2000)", f), "w").close()
+        got = sibling_originals(os.path.join(DATA, "Filme", "A (2000)", "A (2000).mkv"), backup=False)
+        assert sorted(os.path.basename(g) for g in got) == ["A (2000).mp4.1", "a (2000).m2ts"], got
+    finally:
+        DATA = old_data
+    # swap: the film is never absent; hard link where possible, the old order where not; a failure keeps the original
+    d = _t.mkdtemp()
+    try:
+        def mk(name, text):
+            f = os.path.join(d, name)
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            with open(f, "w") as fh:
+                fh.write(text)
+            return f
+        seen = []
+        real_replace = os.replace
+        for linkable in (True, False):
+            old_link = os.link
+            if not linkable:
+                def no_link(a, b):
+                    raise OSError(errno.EPERM, "no links")
+                os.link = no_link
+            try:
+                path, tmp = mk("l/a.mkv", "OLD"), mk("w/a.mediafix.mkv", "NEW")
+                backup = os.path.join(d, "o", "a%d.mkv" % linkable)
+                os.makedirs(os.path.dirname(backup), exist_ok=True)
+                assert swap(tmp, path, path, backup) is True
+                assert open(path).read() == "NEW" and open(backup).read() == "OLD" and not os.path.exists(tmp)
+                # replace fails: the original stays, no extra backup name is left behind
+                path, tmp = mk("l/b.mkv", "OLD"), mk("w/b.mediafix.mkv", "NEW")
+                backup = os.path.join(d, "o", "b%d.mkv" % linkable)
+                os.replace = lambda a, b: (_ for _ in ()).throw(OSError(errno.EIO, "boom"))
+                try:
+                    swap(tmp, path, path, backup)
+                    assert False
+                except OSError:
+                    pass
+                finally:
+                    os.replace = real_replace
+                assert open(path).read() == "OLD" and not os.path.exists(backup) and os.path.exists(tmp)
+            finally:
+                os.link = old_link
+        # new name: new file first, then the original aside; a failing second step removes nothing
+        path, tmp = mk("l/c.avi", "OLD"), mk("w/c.mediafix.mkv", "NEW")
+        final, backup = os.path.join(d, "l", "c.mkv"), os.path.join(d, "o", "c.avi")
+        assert swap(tmp, path, final, backup) is True and open(final).read() == "NEW" and open(backup).read() == "OLD" and not os.path.exists(path)
+        path, tmp = mk("l/e.avi", "OLD"), mk("w/e.mediafix.mkv", "NEW")
+        final, backup = os.path.join(d, "l", "e.mkv"), os.path.join(d, "o", "e.avi")
+        old_move, old_log, shutil.move = shutil.move, _LOG[0], lambda a, b: (_ for _ in ()).throw(OSError(errno.EIO, "boom"))
+        _LOG[0] = seen.append
+        try:
+            assert swap(tmp, path, final, backup) is False
+        finally:
+            shutil.move, _LOG[0] = old_move, old_log
+        assert open(path).read() == "OLD" and open(final).read() == "NEW" and seen and "Original konnte nicht beiseite" in seen[0]
+        path, tmp = mk("l/f.avi", "OLD"), mk("w/f.mediafix.mkv", "NEW")
+        mk("l/f.mkv", "OTHER")
+        try:
+            swap(tmp, path, os.path.join(d, "l", "f.mkv"), os.path.join(d, "o", "f.avi"))
+            assert False
+        except RuntimeError:
+            pass
+        assert open(os.path.join(d, "l", "f.mkv")).read() == "OTHER" and open(path).read() == "OLD"
+        # leftovers of a killed conversion: only .mediafix.mkv older than an hour
+        lib = os.path.join(d, "Lib")
+        old, young, other = (mk("Lib/.originale/.work/" + n, "x") for n in ("a.mediafix.mkv", "b.mediafix.mkv", "c.txt"))
+        os.utime(old, (time.time() - 7200,) * 2)
+        os.utime(other, (time.time() - 7200,) * 2)
+        quiet = lambda m: None
+        assert clean_work([lib], log=quiet) == ["a.mediafix.mkv"] and os.path.exists(young) and os.path.exists(other)
+        # original without film: reported, nothing moved
+        mk("Lib/.originale/Lib/X (2000)/X (2000).mp4", "o")
+        mk("Lib/.originale/Lib/Y (2001)/Y (2001).avi.1", "o")
+        mk("Lib/Y (2001)/y (2001).mkv", "film")
+        mk("Lib/.originale/Lib/Y (2001)/Y (2001).nfo", "o")
+        assert orphans([lib], data=d) == [os.path.relpath(os.path.join(lib, ".originale", "Lib", "X (2000)", "X (2000).mp4"), d)], orphans([lib], data=d)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    # exclusive(): a running conversion keeps the other steps out (one log line), flags are not consumed by the caller
+    lines = []
+    with exclusive("Test", lines.append) as ok:
+        assert ok and HOLD.is_set() and not BUSY.acquire(blocking=False)
+    assert not HOLD.is_set() and BUSY.acquire(blocking=False)
+    BUSY.release()
+    with BUSY:
+        with exclusive("Test", lines.append) as ok:
+            assert not ok and HOLD.is_set()
+    assert not HOLD.is_set() and len(lines) == 1 and "Umwandlung läuft" in lines[0]
+    # a waiting step stays wanted: no NEW conversion starts after the running one (no starving), logged once; released when
+    # it ran, when it raised, or when nobody renews it any more
+    assert "Test" in WANT and holding()
+    with BUSY:
+        with exclusive("Test", lines.append) as ok:
+            assert not ok
+    assert len(lines) == 1, lines  # second pass: no second line
+    with exclusive("Test", lines.append) as ok:
+        assert ok
+    assert not WANT and not holding()
+    try:
+        with BUSY:
+            with exclusive("T2", lines.append) as ok:
+                assert not ok
+        with exclusive("T2", lines.append) as ok:
+            raise ValueError("step failed")
+    except ValueError:
+        pass
+    assert not WANT and not HOLD.is_set() and BUSY.acquire(blocking=False)
+    BUSY.release()
+    WANT["T3"] = time.time() - WANT_TTL - 1
+    assert not holding()  # nobody renews it: no deadlock
+    unwant("T3")
+    WAKE.clear()
+    # transient failures are retried later (24 h, 48 h, ..., at most RETRY_MAX), permanent ones stay remembered
+    t_ = 1e9
+    e1 = fail_entry(None, 5.0, True, t_)
+    assert e1 == {"m": 5.0, "n": 1, "t": t_} and fail_blocks(e1, 5.0, t_ + 3600) and not fail_blocks(e1, 5.0, t_ + RETRY_AFTER + 1)
+    assert not fail_blocks(e1, 6.0, t_) and fail_entry(e1, 5.0, True, t_ + 1)["n"] == 2 and fail_entry(e1, 6.0, True)["n"] == 1
+    assert fail_blocks({"m": 5.0, "n": RETRY_MAX, "t": t_}, 5.0, t_ + 10 ** 9) and fail_blocks(5.0, 5.0) and not fail_blocks(5.0, 6.0)
+    assert fail_entry(e1, 5.0, False) == 5.0
+    assert is_transient(OSError(errno.ENOSPC, "x")) and is_transient(Transient("x")) and is_transient(RuntimeError("av: No space left on device"))
+    assert not is_transient(RuntimeError("verify: duration 5 vs 10")) and not is_transient(OSError(errno.EACCES, "x"))
+    quiet_, _LOG[0] = _LOG[0], (lambda m: None)  # the callbacks below fail on purpose
+    try:
+        run_ffmpeg([sys.executable, "-c", "import time;time.sleep(30)"], 1, 1.0, gate=lambda: 1 / 0, note=lambda m: 1 / 0, poll=0.2)
+        assert False
+    except Transient as e:  # timeout keeps working although gate/note raise; the process is gone (reaped), not left in CHILDREN
+        assert "Zeitüberschreitung" in str(e) and not CHILDREN
+    run_ffmpeg([sys.executable, "-c", "print('out_time_us=2500000')"], 20, 10.0, tick=lambda f: 1 / 0)  # tick raising does not fail the job
+    assert not CHILDREN
+    _LOG[0] = quiet_
+    if hasattr(signal, "SIGKILL"):
+        try:
+            run_ffmpeg([sys.executable, "-c", "import os,signal;os.kill(os.getpid(),signal.SIGKILL)"], 20, 1.0)
+            assert False
+        except Transient:
+            pass  # killed by a signal: not the file's fault
+    # a swap killed between its two renames (film.mp4 + film.mkv): only a verified result of ours lets the original go aside
+    exe_ = shutil.which("ffmpeg")
+    if not exe_:
+        try:
+            import imageio_ffmpeg
+            exe_ = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            exe_ = None
+    if exe_:
+        d = _t.mkdtemp()
+        try:
+            def make(name, secs, marker):
+                out = os.path.join(d, name)
+                subprocess.run([exe_, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"testsrc=d={secs}:s=64x64:r=10", "-f", "lavfi", "-i",
+                                f"sine=d={secs}", "-c:v", "mpeg4", "-c:a", "aac"] + (["-metadata", MARKER] if marker else []) + [out], check=True, timeout=120)
+                return out
+            store = os.path.join(d, "store")
+            src = make("film.mp4", 3, False)
+            inf = probe(exe_, src)
+            mkv = make("film.mkv", 3, True)
+            bk = finish_leftover(exe_, src, mkv, inf, {}, store)
+            assert bk and not os.path.exists(src) and os.path.exists(bk) and os.path.exists(mkv), bk  # marker + verifies: original aside
+            src = make("film.mp4", 3, False)
+            plain, short = make("film.mkv", 3, False), None
+            assert finish_leftover(exe_, src, plain, inf, {}, store) is False and os.path.exists(src)  # nothing says it is ours: both stay
+            assert finish_leftover(exe_, src, plain, inf, {plain: src}, store) and not os.path.exists(src)  # the state says so
+            src = make("film.mp4", 3, False)
+            short = make("film.mkv", 1, True)
+            assert finish_leftover(exe_, src, short, inf, {short: src}, store) is False and os.path.exists(src) and os.path.exists(short)  # cut short
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+    else:
+        print("mediafix.self_check: leftover-swap test skipped (no ffmpeg)")
+    # state: a key renamed by tidy_once while we work survives; our own entries are added to the file's current content
+    d = _t.mkdtemp()
+    old_libs, LIBRARIES[:] = list(LIBRARIES), [os.path.join(d, "Lib")]
+    try:
+        f = os.path.join(d, "Lib", "x.avi")
+        os.makedirs(os.path.dirname(f))
+        open(f, "wb").write(b"x")
+        os.utime(f, (time.time() - 7200,) * 2)
+        disk, calls = [{"other": 1, SEEN_KEY: {"ok": {"/old/a.mkv": 1.0}, "fail": {}}}], [0]
+        def lj(p, default):
+            calls[0] += 1
+            if calls[0] == 2:  # tidy_once renamed the key between our load and our save
+                disk[0] = {"other": 1, SEEN_KEY: {"ok": {"/new/a.mkv": 1.0}, "fail": {}}}
+            return json.loads(json.dumps(disk[0]))
+        def sj(p, o):
+            disk[0] = o
+        run.scanned = time.time()
+        run(lambda m: None, "state", lj, sj, [sys.executable, sys.executable], (-1, -1))
+        mine = disk[0][SEEN_KEY]
+        assert "/new/a.mkv" in mine["ok"] and "/old/a.mkv" not in mine["ok"] and disk[0]["other"] == 1, disk[0]
+        assert f in mine["ok"] or f in mine["fail"], mine
+    finally:
+        LIBRARIES[:] = old_libs
+        shutil.rmtree(d, ignore_errors=True)
+    # stopping and resuming a running process (POSIX only): the stopped time does not count against the timeout
+    if hasattr(signal, "SIGSTOP"):
+        flips, gate_open = [], [True]
+        gate = lambda: gate_open[0]
+        t0 = time.time()
+        threading.Timer(0.5, lambda: gate_open.__setitem__(0, False)).start()
+        threading.Timer(2.5, lambda: gate_open.__setitem__(0, True)).start()
+        run_ffmpeg([sys.executable, "-c", "import time;e=time.process_time()+1.0;exec('while time.process_time()<e: pass')"], 3, 1.0, gate=gate, note=flips.append, poll=0.2)
+        assert time.time() - t0 > 2.8 and len(flips) == 2, (time.time() - t0, flips)  # 1 s of CPU work took >2.8 s (stopped in between), timeout 3 s not hit
