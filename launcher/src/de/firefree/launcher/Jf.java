@@ -29,12 +29,12 @@ final class Jf {
     Jf(Context c) {
         ctx = c.getApplicationContext();
         prefs = ctx.getSharedPreferences("jf", Context.MODE_PRIVATE);
-        base = prefs.getString("server", "");
+        base = prefs.getString("server", Local.DEFAULT_SERVER);
         deviceId = "firefree-" + Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.ANDROID_ID);
     }
 
-    /** Server address typed in the connect dialog, e.g. http://192.168.1.20:8096 (empty until set). */
-    static volatile String base = ""; // image URLs are built in static helpers
+    /** Server address: typed in "Jellyfin verbinden", else the optional build-time default (launcher\jellyfin.local). */
+    static volatile String base = Local.DEFAULT_SERVER; // image URLs are built in static helpers
     String server() { return base; }
     void setServer(String url) {
         String u = url.trim();
@@ -43,10 +43,15 @@ final class Jf {
         base = u;
         prefs.edit().putString("server", u).apply();
     }
+    void resetServer() { base = Local.DEFAULT_SERVER; prefs.edit().remove("server").apply(); }
+    /** Throws unless the current address answers like a Jellyfin server. */
+    void checkServer() throws Exception {
+        if (!new JSONObject(http("GET", "/System/Info/Public", null)).has("Version")) throw new Exception("not jellyfin");
+    }
 
     boolean connected() { return prefs.getString("token", null) != null; }
     String user() { return prefs.getString("user", ""); }
-    void logout() { base = ""; prefs.edit().clear().apply(); }
+    void logout() { prefs.edit().clear().apply(); base = Local.DEFAULT_SERVER; }
 
     String auth() {
         String t = prefs.getString("token", null);

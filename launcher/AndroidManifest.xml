@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="de.firefree.launcher"
-    android:versionCode="10000"
-    android:versionName="1.0.0">
+    android:versionCode="10001"
+    android:versionName="1.0.1">
 
     <!-- targetSdk 28: no package-visibility rules, so the app list works without QUERY_ALL_PACKAGES -->
     <uses-sdk android:minSdkVersion="25" android:targetSdkVersion="28" />
-    <!-- INTERNET + cleartext: only used to talk to your own Jellyfin server on the local network (http://...) -->
+    <!-- INTERNET + cleartext: only used to talk to your own Jellyfin server (often plain http on the local network) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <!-- granted once via adb (pm grant): lets Fire Free re-enable its Home service after updates -->

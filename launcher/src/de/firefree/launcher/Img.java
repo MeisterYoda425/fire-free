@@ -52,8 +52,16 @@ final class Img {
         g.setShader(new android.graphics.LinearGradient(0, h, 0, h * .38f, new int[] {0xFF000000, 0xE0000000, 0x00000000}, null,
                 android.graphics.Shader.TileMode.CLAMP));
         c.drawRect(0, h * .38f, w, h, g);
+        // deep black shade under the top bar (menu, weather, clock), same curve as the trailer's top shade
+        float th = h * TOP_SHADE_DP / 540f;
+        g.setShader(new android.graphics.LinearGradient(0, 0, 0, th, TOP_SHADE, null, android.graphics.Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, w, th, g);
         return out;
     }
+
+    /** Top-bar shade: ~70 % black on the icons' centre line (≈37 dp), gone by 160 dp; evenly spaced, eased stops. */
+    static final int TOP_SHADE_DP = 160;
+    static final int[] TOP_SHADE = {0xE0000000, 0xB0000000, 0x6A000000, 0x28000000, 0x00000000};
 
     /**
      * The picture without black bars: edge rows/columns are cut while every sampled pixel in them is near black.

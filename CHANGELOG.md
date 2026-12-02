@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.1
+
+- New top bar: line icons, focus disc with a soft sheen, underline marker, centred status row (network rate, weather, clock), readable on bright images.
+- Weather in the bar with an animated line-style icon and a temperature tint.
+- All menus are right-side panels (card menu, quick menu, pickers); settings are a grouped list.
+- New search field with genre chips.
+- Trailer big mode: new layout (logo, meta line and progress as one block) and the video now runs full width, edge to edge, with a soft dark gradient behind the text.
+- Position dashes under the title: one dash per title (wheel dots fix).
+- "Jellyfin verbinden" is a panel: enter the server address, it is checked (`/System/Info/Public`) before Quick Connect starts. Reachable from the home card and from Settings > Fire Free; "Jellyfin abmelden" forgets the address.
+- Home key always shows the start view (closes pages and panels, scrolls to the top, folds a running trailer).
+- Cleartext http to local servers allowed (`usesCleartextTraffic`).
+- Release build: the working launcher is the release; the patch step in `scripts\make-release.ps1` is gone.
+
 ## 1.0.0 - first public release
 
 - Ad-free home screen for the Fire TV 4K Max: apps, favourites, all-apps page, search, Fire TV settings shortcuts, glass look.

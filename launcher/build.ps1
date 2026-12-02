@@ -9,6 +9,18 @@ $jar = (Get-ChildItem "$sdk\platforms" | Sort-Object Name | Select-Object -Last 
 Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force build\classes, build\dex, build\gen | Out-Null
 
+# Optional build-time default Jellyfin address: launcher\jellyfin.local (one line, untracked). Absent = empty = the app asks.
+$def = ''
+if (Test-Path "$PSScriptRoot\jellyfin.local") {
+    $line = Get-Content "$PSScriptRoot\jellyfin.local" | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') } | Select-Object -First 1
+    if ($line) { $def = $line.Trim().TrimEnd('/') }
+}
+New-Item -ItemType Directory -Force "build\gen\de\firefree\launcher" | Out-Null
+$esc = $def.Replace('\', '\').Replace('"', '\"')
+[IO.File]::WriteAllText("$PSScriptRoot\build\gen\de\firefree\launcher\Local.java",
+    "package de.firefree.launcher;`nfinal class Local { static final String DEFAULT_SERVER = `"$esc`"; }`n",
+    (New-Object System.Text.UTF8Encoding($false)))
+
 & "$bt\aapt2.exe" compile --dir res -o build\res.zip
 if ($LASTEXITCODE) { throw "aapt2 compile failed (see the resource error above)" }
 & "$bt\aapt2.exe" link -o build\base.apk -I $jar --manifest AndroidManifest.xml --java build\gen build\res.zip

@@ -26,10 +26,26 @@ final class Weather {
         return new String[] {r.optString("name"), String.valueOf(r.optDouble("latitude")), String.valueOf(r.optDouble("longitude"))};
     }
 
-    /** "12° · Regen" for the given place. */
-    static String now(String lat, String lon) throws Exception {
-        JSONObject c = new JSONObject(get("https://api.open-meteo.com/v1/forecast?current=temperature_2m,weather_code&latitude=" + lat + "&longitude=" + lon)).getJSONObject("current");
-        return Math.round(c.getDouble("temperature_2m")) + "° · " + word(c.getInt("weather_code"));
+    /** {"12°", wmo code, "1" day / "0" night, temperature} for the given place. */
+    static String[] now(String lat, String lon) throws Exception {
+        JSONObject c = new JSONObject(get("https://api.open-meteo.com/v1/forecast?current=temperature_2m,weather_code,is_day&latitude=" + lat + "&longitude=" + lon)).getJSONObject("current");
+        double t = c.getDouble("temperature_2m");
+        return new String[] {Math.round(t) + "°", String.valueOf(c.getInt("weather_code")), String.valueOf(c.optInt("is_day", 1)), String.valueOf(t)};
+    }
+
+    private static final double[] STOP_T = {0, 10, 18, 25, 30};
+    private static final int[] STOP_C = {0xFF8FB8E8, 0xFF86C2CC, 0xFFE6E6EA, 0xFFE6B86A, 0xFFE8895F}; // icy, cool, neutral, warm, hot: muted
+
+    /** Soft colour for a temperature in degrees C, interpolated between the stops. */
+    static int tint(double t) {
+        if (t <= STOP_T[0]) return STOP_C[0];
+        for (int i = 1; i < STOP_T.length; i++) if (t <= STOP_T[i]) {
+            float f = (float) ((t - STOP_T[i - 1]) / (STOP_T[i] - STOP_T[i - 1]));
+            int a = STOP_C[i - 1], b = STOP_C[i], o = 0xFF000000;
+            for (int s = 16; s >= 0; s -= 8) o |= Math.round(((a >> s) & 255) * (1 - f) + ((b >> s) & 255) * f) << s;
+            return o;
+        }
+        return STOP_C[STOP_C.length - 1];
     }
 
     static String word(int c) {

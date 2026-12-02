@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-  Builds a Fire Free release: sync launcher sources, apply release-only patch, check for personal data, build, package, checksums.
+  Builds a Fire Free release: sync launcher sources, check for personal data, build, package, checksums.
 .DESCRIPTION
   1. Mirrors ..\..\launcher\{src,res,AndroidManifest.xml} (the working project) into launcher\ of this repo (LF line endings).
-  2. Removes the hard-coded server line from Jf.java and applies scripts\release-only.patch (server-address dialog, cleartext flag).
-     If the patch no longer applies, the working sources changed near those spots: regenerate the patch.
+  2. No patch step: the working launcher already behaves like the release (server address is asked on the device; the optional
+     private default lives in the untracked launcher\jellyfin.local, which is never copied here, and the build refuses to run if one shows up).
   3. Sets versionName / versionCode in the manifest.
   4. Scans the release tree (and later the APK) for personal data and fails if anything is found.
   5. Builds with launcher\build.ps1. Release key: %USERPROFILE%\.firefree\fire-free-release.jks (or $env:FIREFREE_KEYSTORE),
@@ -54,22 +54,10 @@ Get-ChildItem "$Source\src", "$Source\res" -Recurse -File | ForEach-Object {
 }
 Write-Lf "$launcher\AndroidManifest.xml" ([IO.File]::ReadAllText("$Source\AndroidManifest.xml"))
 
-# --- 2. release-only changes -------------------------------------------------------------------------------------------
-$jf = Join-Path $launcher 'src\de\firefree\launcher\Jf.java'
-$jfText = [IO.File]::ReadAllText($jf)
-$stripped = [regex]::Replace($jfText, '(?m)^[ \t]*static final String SERVER = "[^"]*";\n', '')
-if ($stripped -eq $jfText) { Write-Warning 'No hard-coded SERVER line found in Jf.java (expected one in the working copy).' }
-Write-Lf $jf $stripped
-
-$patchTmp = Join-Path ([IO.Path]::GetTempPath()) ('release-only-' + [guid]::NewGuid().ToString('N') + '.patch')
-Write-Lf $patchTmp ([IO.File]::ReadAllText("$PSScriptRoot\release-only.patch"))
-try {
-    & git -C $repo apply --check --whitespace=nowarn $patchTmp
-    if ($LASTEXITCODE) { throw 'scripts\release-only.patch does not apply to the synced sources. The working launcher changed around the release-only spots (Jf.java server handling, MainActivity.quickConnect, manifest). Regenerate the patch.' }
-    & git -C $repo apply --whitespace=nowarn $patchTmp
-    if ($LASTEXITCODE) { throw 'git apply failed.' }
-} finally { Remove-Item $patchTmp -ErrorAction SilentlyContinue }
-Write-Host 'release-only.patch applied.'
+# --- 2. no release-only changes ----------------------------------------------------------------------------------------
+# The working launcher is the release: its server default comes from the untracked launcher\jellyfin.local, which only the
+# working project has. Make sure none slipped into this public tree (the build would bake its address into the APK).
+if (Test-Path "$launcher\jellyfin.local") { throw 'launcher\jellyfin.local must not exist in the release repo (it holds a private server address). Delete it.' }
 
 # --- 3. version ----------------------------------------------------------------------------------------------------------
 $mf = "$launcher\AndroidManifest.xml"
