@@ -70,6 +70,10 @@ final class Jf {
                                 + "&SortBy=DateCreated&SortOrder=Descending&Limit=20" + FIELDS;
             case "upcoming": return "/Shows/Upcoming?" + u + "&Limit=24" + FIELDS;
             case "music":  return "/Items?" + u + "&IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=Random&Limit=16" + FIELDS;
+            // wheel: a fresh random draw from the whole library on every refresh (no visible row), so the wheel
+            // doesn't keep cycling the same newest/suggested titles
+            case "wheel":  return "/Items?" + u + "&IncludeItemTypes=Movie,Series&Recursive=true&SortBy=Random"
+                                + "&ImageTypes=Backdrop&Limit=40" + FIELDS;
             case "ambient": return "/Items?" + u + "&IncludeItemTypes=Movie,Series&Recursive=true&SortBy=Random&ImageTypes=Backdrop&Limit=30"; // idle screen, no row
             default:       return "/Items?" + u + "&IncludeItemTypes=Movie,Series&Recursive=true&SortBy=Random"
                                 + "&Filters=IsUnplayed&Limit=16" + FIELDS;

@@ -17,8 +17,14 @@ if (Test-Path "$PSScriptRoot\jellyfin.local") {
 }
 New-Item -ItemType Directory -Force "build\gen\de\firefree\launcher" | Out-Null
 $esc = $def.Replace('\', '\').Replace('"', '\"')
+# Optional server status page for the quiet screen: launcher\status.local (one line, untracked). Absent = empty = no status card.
+$stat = ''
+if (Test-Path "$PSScriptRoot\status.local") {
+    $line = Get-Content "$PSScriptRoot\status.local" | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') } | Select-Object -First 1
+    if ($line) { $stat = $line.Trim().Replace('"', '\"') }
+}
 [IO.File]::WriteAllText("$PSScriptRoot\build\gen\de\firefree\launcher\Local.java",
-    "package de.firefree.launcher;`nfinal class Local { static final String DEFAULT_SERVER = `"$esc`"; }`n",
+    "package de.firefree.launcher;`nfinal class Local { static final String DEFAULT_SERVER = `"$esc`", STATUS_URL = `"$stat`"; }`n",
     (New-Object System.Text.UTF8Encoding($false)))
 
 & "$bt\aapt2.exe" compile --dir res -o build\res.zip

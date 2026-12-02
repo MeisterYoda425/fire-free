@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.2
+
+- New quiet mode (Ruhemodus): slowly drifting light fields in the brand colours over black, big thin clock and date, and calm cards: weather (with max/min), "Als Nächstes" / "Läuft gerade", "Neu in deiner Bibliothek" and an optional server status card. Every card can be switched off; the whole layout drifts a little every minute against burn-in. Without cards the clock sits in the centre.
+- Clock, date and accent line share one optical left edge.
+- The suggestion wheel mixes better: every refresh adds a fresh random draw from the whole library, and titles shown lately go to the back.
+- Trailer big mode: the bottom shade is shorter and no longer ends in solid black, so the video runs down to the apps row without a black band.
+
 ## 1.0.1
 
 - New top bar: line icons, focus disc with a soft sheen, underline marker, centred status row (network rate, weather, clock), readable on bright images.

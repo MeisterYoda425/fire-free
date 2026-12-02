@@ -58,6 +58,7 @@ Write-Lf "$launcher\AndroidManifest.xml" ([IO.File]::ReadAllText("$Source\Androi
 # The working launcher is the release: its server default comes from the untracked launcher\jellyfin.local, which only the
 # working project has. Make sure none slipped into this public tree (the build would bake its address into the APK).
 if (Test-Path "$launcher\jellyfin.local") { throw 'launcher\jellyfin.local must not exist in the release repo (it holds a private server address). Delete it.' }
+if (Test-Path "$launcher\status.local") { throw 'launcher\status.local must not exist in the release repo (it holds a private address). Delete it.' }
 
 # --- 3. version ----------------------------------------------------------------------------------------------------------
 $mf = "$launcher\AndroidManifest.xml"

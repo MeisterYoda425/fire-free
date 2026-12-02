@@ -70,13 +70,12 @@ public class MainActivity extends Activity {
         // reachable through the full settings menu instead (ACTION_SETTINGS tile).
         {"Alle Einstellungen", "Bild, Ton, Konto", null},
     };
-    static final String[] JF_ROWS = {"resume", "next", "latest", "suggest", "fav", "musicRecent", "musicTop", "music", "upcoming"};
+    static final String[] JF_ROWS = {"resume", "next", "latest", "suggest", "wheel", "fav", "musicRecent", "musicTop", "music", "upcoming"};
     static final String[] POSTER_ROWS = {"latest", "upcoming", "suggest", "fav", "musicRecent", "musicTop", "music"};
     // choices of the "Startseite" settings; the pref stores the index, the defaults are the old fixed values
     static final int[] WHEEL_N = {4, 8, 12}, ROTATE_S = {5, 8, 12, 20}, TRAILER_S = {3, 5, 6, 8}, SHUFFLE_MIN = {15, 30, 60, 0};
-    static final int[] AMBIENT_MIN = {0, 2, 5, 10, 30}, AMBIENT_SEC = {10, 20, 40}, SLEEP_MIN = {0, 15, 30, 45, 60, 90};
+    static final int[] AMBIENT_MIN = {0, 2, 5, 10, 30}, SLEEP_MIN = {0, 15, 30, 45, 60, 90};
     static final String[] GOTO_APPS = {null, MAIN_APP, "org.smarttube.stable", "last"}; // "Nach dem Einschalten": index = pref "bootApp"
-    static final float[] AMBIENT_DIM = {.4f, .6f, .8f};
     static final float[] TRAILER_VOL = {0f, .3f, .6f}, THEME_VOL = {.2f, .35f, .6f};
     static final DecelerateInterpolator EASE = new DecelerateInterpolator(1.6f);
     static final float APPS_SMALL = .8f; // apps row while a trailer plays
@@ -131,7 +130,6 @@ public class MainActivity extends Activity {
         buildUi();
         bootPending = SystemClock.elapsedRealtime() < 180_000; // the TV was just switched on: "Nach dem Einschalten" may open an app
         if (jf.connected()) for (String k : JF_ROWS) rowJson.put(k, jf.cachedRow(k));
-        if (jf.connected()) ambJson = jf.cachedRow("ambient");
         applyJellyfin();
         // screen off (sleep, TV off): waking up starts at the top of the home screen, like the Fire TV home
         registerReceiver(new android.content.BroadcastReceiver() {
@@ -347,8 +345,9 @@ public class MainActivity extends Activity {
         tt.setBackground(tg);
         trailerBox.addView(tt, new FrameLayout.LayoutParams(-1, dp(Img.TOP_SHADE_DP), Gravity.TOP));
         View tb = new View(this);
-        tb.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xFF000000, 0xD0000000, 0x60000000, 0x00000000}));
-        trailerBox.addView(tb, new FrameLayout.LayoutParams(-1, (int) (th * .48f), Gravity.BOTTOM));
+        // short and never fully black: a tall shade ending in solid black read as a black bar under the video
+        tb.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xB0000000, 0x70000000, 0x20000000, 0x00000000}));
+        trailerBox.addView(tb, new FrameLayout.LayoutParams(-1, (int) (th * .28f), Gravity.BOTTOM));
         root.addView(trailerBox, new FrameLayout.LayoutParams(tw, th, Gravity.TOP | Gravity.END));
         root.addView(scroller, new FrameLayout.LayoutParams(-1, -1));
 
@@ -1245,7 +1244,7 @@ public class MainActivity extends Activity {
         public void run() {
             if (!rotating || featured.isEmpty() || !autoRotate()) return;
             // wheel selected: you browse with left/right and its theme song plays on; it only moves on by itself again once you leave
-            if (heroSpace.isFocused()) { ui.postDelayed(this, rotateMs()); return; }
+            if (heroSpace.isFocused() || ambientOn) { ui.postDelayed(this, rotateMs()); return; } // nothing changes under the quiet screen
             featuredIndex = (featuredIndex + 1) % featured.size();
             showFeatured();
             ui.postDelayed(this, rotateMs());
@@ -1266,7 +1265,14 @@ public class MainActivity extends Activity {
         updateDots(-1);
     }
 
+    /** Ids the wheel showed lately (newest last, at most 36): they are drawn last when the wheel is mixed again. */
+    final java.util.LinkedHashSet<String> recentShown = new java.util.LinkedHashSet<>();
+
     void showFeatured() {
+        String sid = featured.get(featuredIndex % featured.size()).id;
+        recentShown.remove(sid);
+        recentShown.add(sid);
+        while (recentShown.size() > 36) recentShown.remove(recentShown.iterator().next());
         heroItem(featured.get(featuredIndex % featured.size()));
         updateDots(featuredIndex % featured.size());
         Img.prefetch(this, Jf.backdrop(featured.get((featuredIndex + 1) % featured.size()), 1280).url); // next one is ready in time
@@ -1301,9 +1307,6 @@ public class MainActivity extends Activity {
     void refreshJellyfin() {
         boolean first = lastRefresh == 0;
         lastRefresh = System.currentTimeMillis();
-        if (lastRefresh - jf.cacheFile("ambient").lastModified() > 6 * 3600_000L) net.execute(() -> { // idle-screen pictures: every 6 h at most
-            try { String j = jf.fetchRow("ambient"); ui.post(() -> ambJson = j); } catch (Exception ignored) {}
-        });
         if (jf.prefs.getString("sid", "").isEmpty()) net.execute(() -> { // server id for Moonfin links, fetched once
             try { jf.prefs.edit().putString("sid", new JSONObject(jf.http("GET", "/System/Info/Public", null)).optString("Id")).apply(); }
             catch (Exception ignored) {}
@@ -1388,7 +1391,7 @@ public class MainActivity extends Activity {
             }
         }
         // Card mix (source per setting): continue + new + suggestions, shuffled once per start, so every start shows something else.
-        for (String k : new String[] {"latest", "suggest"})
+        for (String k : new String[] {"latest", "suggest", "wheel"})
             for (Jf.Item it : Jf.parse(rowJson.get(k))) if (seen.add(it.id) && it.backdropTag != null && !isBlocked(it, nope)) fresh.add(it);
         int src = pref("wheelSource", 0);
         for (int i = 0; i < 2 && featured.isEmpty(); i++) { // second pass: the chosen source is empty, fall back to everything
@@ -1397,6 +1400,8 @@ public class MainActivity extends Activity {
             if (src == 3 && i == 0) for (Jf.Item it : fresh) if ("Movie".equals(it.type) && !it.isPlayed) featured.add(it);
         }
         Collections.shuffle(featured, new java.util.Random(shuffleSeed));
+        // titles shown in the last turns go to the back (stable sort keeps the shuffle otherwise)
+        Collections.sort(featured, (a, b) -> Boolean.compare(recentShown.contains(a.id), recentShown.contains(b.id)));
         int max = WHEEL_N[pref("wheelSize", 2)];
         if (featured.size() > max) featured.subList(max, featured.size()).clear();
         // keep showing the same title after a refresh (the list may have changed under the index)
@@ -1914,9 +1919,12 @@ public class MainActivity extends Activity {
         out.add(choiceCard("Datenrate", "showRate", onOff, 0));
         out.add(groupLabel("Ruhemodus"));
         out.add(choiceCard("Startet nach", "ambientMin", new String[] {"Aus", "2 Min", "5 Min", "10 Min", "30 Min"}, 2));
-        out.add(choiceCard("Zeigt", "ambientMode", new String[] {"Bilder + Uhr", "Nur Uhr"}, 0));
-        out.add(choiceCard("Abdunkeln", "ambientDim", new String[] {"40 %", "60 %", "80 %"}, 1));
-        out.add(choiceCard("Bildwechsel", "ambientSec", new String[] {"10 s", "20 s", "40 s"}, 1));
+        out.add(choiceCard("Zeigt", "ambientMode", new String[] {"Uhr + Karten", "Nur Uhr"}, 0));
+        out.add(choiceCard("Wetter", "amb_wx", onOff, 0));
+        out.add(choiceCard("Läuft gerade", "amb_now", onOff, 0));
+        out.add(choiceCard("Als Nächstes", "amb_next", onOff, 0));
+        out.add(choiceCard("Neu in deiner Bibliothek", "amb_new", onOff, 0));
+        if (!Local.STATUS_URL.isEmpty()) out.add(choiceCard("Server-Status", "amb_stats", onOff, 0));
         out.add(setRow("Jetzt starten", null, null, () -> showAmbient(false)));
         int n = blocked().size();
         if (n > 0) out.add(setRow("Gesperrte Titel", n + " wieder zulassen", "Zeigt alle mit „Nicht mehr vorschlagen“ gesperrten Titel wieder an.", () -> {
@@ -1949,16 +1957,26 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ idle screen (Ruhemodus) and quick menu
 
-    String ambJson;
     long lastInput, ambientClosed;
-    boolean ambientOn, sleepAmbient, ambientBlack;
+    boolean ambientOn, sleepAmbient, ambientBlack, ambLoop;
     FrameLayout ambient;
-    ImageView[] amb = new ImageView[2];
-    View ambDim, ambBox;
-    TextView ambTime, ambDate;
-    int ambFront, ambIdx;
-    long ambMinute;
-    List<Jf.Item> ambItems = new ArrayList<>();
+    View ambBox, ambLine;
+    Aurora aurora;
+    LinearLayout ambLeft, ambCol, ambWxCard, ambNowCard, ambNewCard, ambStatCard;
+    TextView ambTime, ambDate, ambTemp, ambWxWord, ambWxRange, ambNowLabel, ambNowTitle, ambNowSub, ambStatRun, ambStatSum;
+    WeatherIcon ambWx;
+    RoundImage ambNowThumb;
+    RoundImage[] ambPosters = new RoundImage[3];
+    Card.Bar ambNowBar, ambStatBar;
+    long ambMinute, ambStart, ambDriftAt;
+    float ambFromX, ambFromY, ambToX, ambToY;
+    JSONObject ambPlaying; // this user's session somewhere, or null
+    String[] ambStatus;    // Weather.status(): running stages, fraction, done counts
+    static final long AMB_FRAME = 100; // one clock for all quiet-screen motion: 10 fps, every step is about a pixel
+
+    boolean ambWidget(String k) { return pref("amb_" + k, 0) == 0; }
+    boolean statusOn() { return !Local.STATUS_URL.isEmpty() && ambWidget("stats"); }
+    View homeRoot() { return ((ViewGroup) findViewById(android.R.id.content)).getChildAt(0); }
 
     final Runnable ambientCheck = new Runnable() {
         @Override public void run() {
@@ -1968,111 +1986,354 @@ public class MainActivity extends Activity {
         }
     };
 
-    /** black: only the clock (sleep timer, or the "Nur Uhr" setting). */
+    /**
+     * Quiet screen (Ruhemodus): slow light fields in the brand colours, the clock as the
+     * anchor on the left, a calm column of cards on the right. Everything that moves runs on one 10 fps clock (ambFrame).
+     */
+    void buildAmbient() {
+        ambient = new FrameLayout(this);
+        ambient.setBackgroundColor(BG);
+        aurora = new Aurora(this);
+        aurora.setOutlineProvider(null);
+        ambient.addView(aurora, new FrameLayout.LayoutParams(-1, -1));
+
+        FrameLayout box = new FrameLayout(this); // drifts as a whole (burn-in)
+        box.setTranslationZ(3);
+        box.setOutlineProvider(null);
+        ambBox = box;
+
+        ambLeft = new LinearLayout(this);
+        ambLeft.setOrientation(LinearLayout.VERTICAL);
+        ambTime = text(112, INK, false);
+        ambTime.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
+        ambTime.setIncludeFontPadding(false);
+        ambTime.setFontFeatureSettings("tnum");
+        ambTime.setLetterSpacing(-.01f);
+        ambDate = text(22, INK2, false);
+        ambDate.setPadding(dp(4), dp(4), 0, 0);
+        ambLeft.addView(ambTime, new LinearLayout.LayoutParams(-2, -2)); // not the vertical default (match_parent): that clips to the card's width
+        ambLeft.addView(ambDate, new LinearLayout.LayoutParams(-2, -2));
+        ambLine = new View(this); // the accent, once: a short light line under the date
+        GradientDrawable acc = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[] {0xFF7FB4F5, 0xFF6FE0CF});
+        acc.setCornerRadius(dp(1));
+        ambLine.setBackground(acc);
+        LinearLayout.LayoutParams ll = new LinearLayout.LayoutParams(dp(44), dp(2));
+        ll.setMargins(dp(6), dp(20), 0, 0);
+        ambLeft.addView(ambLine, ll);
+
+        ambWxCard = new LinearLayout(this);
+        ambWxCard.setGravity(Gravity.CENTER_VERTICAL);
+        ambWxCard.setBackground(new Card(dp(14), 1));
+        ambWxCard.setPadding(dp(14), dp(12), dp(22), dp(12));
+        ambWx = new WeatherIcon(this).sized(30, 40);
+        ambWxCard.addView(ambWx);
+        ambTemp = text(30, INK, false);
+        ambTemp.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        ambTemp.setIncludeFontPadding(false);
+        ambTemp.setFontFeatureSettings("tnum");
+        ambTemp.setPadding(dp(10), 0, dp(18), 0);
+        ambWxCard.addView(ambTemp);
+        LinearLayout wc = new LinearLayout(this);
+        wc.setOrientation(LinearLayout.VERTICAL);
+        ambWxWord = text(15, INK, false);
+        ambWxRange = text(13, INK2, false);
+        ambWxRange.setFontFeatureSettings("tnum");
+        wc.addView(ambWxWord);
+        wc.addView(ambWxRange);
+        ambWxCard.addView(wc);
+        LinearLayout.LayoutParams lw = new LinearLayout.LayoutParams(-2, -2);
+        lw.topMargin = dp(30);
+        ambLeft.addView(ambWxCard, lw);
+        box.addView(ambLeft, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+
+        ambCol = new LinearLayout(this);
+        ambCol.setOrientation(LinearLayout.VERTICAL);
+        ambNowCard = ambCard("Als Nächstes");
+        ambNowLabel = (TextView) ambNowCard.getChildAt(0);
+        LinearLayout nr = new LinearLayout(this);
+        nr.setGravity(Gravity.CENTER_VERTICAL);
+        ambNowThumb = new RoundImage(this, dp(6));
+        nr.addView(ambNowThumb, new LinearLayout.LayoutParams(dp(96), dp(54)));
+        LinearLayout nc = new LinearLayout(this);
+        nc.setOrientation(LinearLayout.VERTICAL);
+        nc.setPadding(dp(14), 0, 0, 0);
+        ambNowTitle = text(15, INK, true);
+        ambNowSub = text(13, INK2, false);
+        for (TextView t : new TextView[] {ambNowTitle, ambNowSub}) { t.setSingleLine(true); t.setEllipsize(TextUtils.TruncateAt.END); nc.addView(t); }
+        nr.addView(nc, new LinearLayout.LayoutParams(0, -2, 1));
+        ambNowCard.addView(nr, cardRow(10));
+        ambNowBar = new Card.Bar(this);
+        LinearLayout.LayoutParams lb = new LinearLayout.LayoutParams(-1, dp(2));
+        lb.topMargin = dp(12);
+        ambNowCard.addView(ambNowBar, lb);
+
+        ambNewCard = ambCard("Neu in deiner Bibliothek");
+        LinearLayout pr = new LinearLayout(this);
+        for (int i = 0; i < 3; i++) {
+            ambPosters[i] = new RoundImage(this, dp(6));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(62), dp(93));
+            if (i > 0) lp.leftMargin = dp(12);
+            pr.addView(ambPosters[i], lp);
+        }
+        ambNewCard.addView(pr, cardRow(12));
+
+        ambStatCard = ambCard("Server");
+        ambStatRun = text(15, INK, false);
+        ambStatRun.setSingleLine(true);
+        ambStatRun.setEllipsize(TextUtils.TruncateAt.END);
+        ambStatCard.addView(ambStatRun, cardRow(8));
+        ambStatBar = new Card.Bar(this);
+        LinearLayout.LayoutParams ls = new LinearLayout.LayoutParams(-1, dp(2));
+        ls.topMargin = dp(10);
+        ambStatCard.addView(ambStatBar, ls);
+        ambStatSum = text(13, INK2, false);
+        ambStatSum.setMaxLines(2);
+        ambStatSum.setEllipsize(TextUtils.TruncateAt.END);
+        ambStatSum.setLineSpacing(dp(2), 1f);
+        ambStatCard.addView(ambStatSum, cardRow(10));
+
+        for (View c : new View[] {ambNowCard, ambNewCard, ambStatCard}) {
+            LinearLayout.LayoutParams lc = new LinearLayout.LayoutParams(-1, -2);
+            if (ambCol.getChildCount() > 0) lc.topMargin = dp(14);
+            ambCol.addView(c, lc);
+        }
+        FrameLayout.LayoutParams lcol = new FrameLayout.LayoutParams(dp(300), -2, Gravity.END | Gravity.CENTER_VERTICAL);
+        lcol.setMarginEnd(dp(76));
+        box.addView(ambCol, lcol);
+        ambient.addView(box, new FrameLayout.LayoutParams(-1, -1));
+        ((ViewGroup) findViewById(android.R.id.content)).addView(ambient, new FrameLayout.LayoutParams(-1, -1));
+    }
+
+    LinearLayout ambCard(String label) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(new Card(dp(14), 1));
+        c.setPadding(dp(18), dp(14), dp(18), dp(16));
+        TextView l = text(13, INK2, false);
+        l.setLetterSpacing(.04f);
+        l.setText(label);
+        c.addView(l);
+        return c;
+    }
+
+    LinearLayout.LayoutParams cardRow(int topDp) {
+        LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(-1, -2);
+        l.topMargin = dp(topDp);
+        return l;
+    }
+
+    static void setT(TextView t, String s) { if (!s.contentEquals(t.getText())) t.setText(s); } // same text: no re-layout
+    static void show(View v, boolean on) { int vis = on ? View.VISIBLE : View.GONE; if (v.getVisibility() != vis) v.setVisibility(vis); }
+
+    /** black: only a dim clock on black (sleep timer, or the "Nur Uhr" setting). */
     void showAmbient(boolean black) {
         if (ambientOn || !resumed) return;
-        if (ambient == null) {
-            ambient = new FrameLayout(this);
-            ambient.setBackgroundColor(BG);
-            for (int i = 0; i < 2; i++) {
-                amb[i] = new ImageView(this);
-                amb[i].setScaleType(ImageView.ScaleType.CENTER_CROP);
-                amb[i].setOutlineProvider(null);
-                ambient.addView(amb[i], new FrameLayout.LayoutParams(-1, -1));
-            }
-            ambDim = new View(this);
-            ambDim.setBackgroundColor(BG);
-            ambDim.setTranslationZ(2);
-            ambDim.setOutlineProvider(null);
-            ambient.addView(ambDim, new FrameLayout.LayoutParams(-1, -1));
-            LinearLayout col = new LinearLayout(this);
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setGravity(Gravity.CENTER_HORIZONTAL);
-            ambTime = text(120, INK, false);
-            ambTime.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
-            ambTime.setIncludeFontPadding(false);
-            ambDate = text(24, INK2, false);
-            col.addView(ambTime);
-            col.addView(ambDate);
-            col.setTranslationZ(3);
-            ambBox = col;
-            ambient.addView(col, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
-            ((ViewGroup) findViewById(android.R.id.content)).addView(ambient, new FrameLayout.LayoutParams(-1, -1));
-        }
+        if (ambient == null) buildAmbient();
         stopTrailer();
         stopTheme();
         ambientOn = true;
         wxAnim();
         ambientBlack = black || pref("ambientMode", 0) == 1;
-        ambItems = ambientBlack ? new ArrayList<>() : Jf.parse(ambJson);
-        Collections.shuffle(ambItems);
-        ambDim.setAlpha(ambientBlack ? 0f : AMBIENT_DIM[pref("ambientDim", 1)]);
-        ambTime.setAlpha(ambientBlack ? .6f : 1f);
-        for (ImageView v : amb) { v.setImageDrawable(null); v.setAlpha(0f); }
+        ambLoop = !ambientBlack && motionAllowed();
+        show(aurora, !ambientBlack);
+        ambTime.setAlpha(ambientBlack ? .6f : .94f);
+        show(ambLine, !ambientBlack);
+        show(ambCol, !ambientBlack);
+        show(ambWxCard, false);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) ambLeft.getLayoutParams();
+        lp.gravity = ambientBlack ? Gravity.CENTER : Gravity.START | Gravity.CENTER_VERTICAL;
+        lp.setMarginStart(ambientBlack ? 0 : dp(84));
+        ambLeft.setLayoutParams(lp);
+        ambLeft.setGravity(ambientBlack ? Gravity.CENTER_HORIZONTAL : Gravity.START);
         ambMinute = 0;
+        ambStart = SystemClock.uptimeMillis() - new java.util.Random().nextInt(600_000); // a different picture each time
+        ambWx.setActive(ambLoop);
         ui.removeCallbacks(tick);
-        tick.run();
+        tick.run(); // clock text and the first drift position
+        ambCards();
+        ambBox.animate().cancel();
         ambient.animate().cancel();
         ambient.setAlpha(motionAllowed() ? 0f : 1f);
         ambient.setVisibility(View.VISIBLE);
-        if (motionAllowed()) ambient.animate().alpha(1f).setDuration(1500).start();
-        ambientNext.run();
+        Runnable covered = () -> { if (ambientOn) homeRoot().setAlpha(0f); }; // nothing under the cover is drawn any more
+        if (motionAllowed()) ambient.animate().alpha(1f).setDuration(1500).withEndAction(covered).start(); else covered.run();
+        int i = 0;
+        for (View v : new View[] {ambWxCard, ambNowCard, ambNewCard, ambStatCard}) { // cards arrive one after the other, once
+            v.animate().cancel();
+            v.setAlpha(ambLoop ? 0f : 1f);
+            v.setTranslationY(ambLoop ? dp(10) : 0);
+            if (ambLoop) v.animate().alpha(1f).translationY(0).setStartDelay(700 + 140L * i++).setDuration(900).setInterpolator(EASE).start();
+        }
+        ui.removeCallbacks(ambFrame);
+        if (ambLoop) ambFrame.run(); else { aurora.setTime(ambStart); aurora.invalidate(); }
+        ui.removeCallbacks(ambFetch);
+        ambFetch.run();
+        ui.removeCallbacks(netTick); // the rate under the cover would cost a frame every second
     }
 
     void hideAmbient() {
         if (!ambientOn) return;
         ambientOn = false;
+        homeRoot().setAlpha(1f);
         wxAnim();
         ambientClosed = SystemClock.elapsedRealtime();
-        ui.removeCallbacks(ambientNext);
+        ui.removeCallbacks(ambFrame);
+        ui.removeCallbacks(ambFetch);
+        ambWx.setActive(false);
         ambient.animate().cancel();
-        Runnable done = () -> { if (!ambientOn) { ambient.setVisibility(View.GONE); for (ImageView v : amb) v.setImageDrawable(null); } }; // free the bitmaps
+        Runnable done = () -> {
+            if (ambientOn) return;
+            ambient.setVisibility(View.GONE);
+            for (RoundImage r : new RoundImage[] {ambNowThumb, ambPosters[0], ambPosters[1], ambPosters[2]}) { r.set(null, false); r.setTag(null); } // free the bitmaps
+        };
         if (motionAllowed()) ambient.animate().alpha(0f).setDuration(400).withEndAction(done).start();
         else done.run();
+        if (resumed) { lastRx = -1; netTick.run(); }
     }
 
-    /** Next backdrop fades in over the current one (and drifts slowly outward); the old one goes dark behind it. */
-    final Runnable ambientNext = new Runnable() {
+    /** The one quiet-screen clock: light fields, burn-in drift, weather glyph. Only while shown. */
+    final Runnable ambFrame = new Runnable() {
         @Override public void run() {
-            if (!ambientOn || ambItems.isEmpty()) return;
-            long every = AMBIENT_SEC[pref("ambientSec", 1)] * 1000L;
-            Jf.Item it = ambItems.get(ambIdx++ % ambItems.size());
-            Img.get(MainActivity.this, Jf.backdrop(it, 1280).url, b -> {
-                if (!ambientOn) return;
-                if (b != null) {
-                    ImageView in = amb[1 - ambFront], out = amb[ambFront];
-                    ambFront = 1 - ambFront;
-                    in.setImageBitmap(b);
-                    in.setTranslationZ(1);
-                    out.setTranslationZ(0);
-                    in.animate().cancel();
-                    out.animate().cancel();
-                    in.setScaleX(1f);
-                    in.setScaleY(1f);
-                    if (motionAllowed()) {
-                        in.setAlpha(0f);
-                        in.animate().alpha(1f).setDuration(2500).withEndAction(() -> { if (out != amb[ambFront]) { out.setAlpha(0f); out.setImageDrawable(null); } }).start();
-                        in.animate().scaleX(1.08f).scaleY(1.08f).setDuration(every + 5000).setInterpolator(new android.view.animation.LinearInterpolator()).start();
-                    } else {
-                        in.setAlpha(1f);
-                        out.setAlpha(0f);
-                        out.setImageDrawable(null);
-                    }
-                }
-                ui.postDelayed(this, b == null ? 3000 : every);
-            });
+            if (!ambientOn || !ambLoop) return;
+            long now = SystemClock.uptimeMillis();
+            aurora.setTime(now - ambStart);
+            aurora.invalidate();
+            float k = Math.min(1f, (now - ambDriftAt) / 3000f), e = k * k * (3 - 2 * k);
+            ambBox.setTranslationX(ambFromX + (ambToX - ambFromX) * e);
+            ambBox.setTranslationY(ambFromY + (ambToY - ambFromY) * e);
+            if (ambWxCard.getVisibility() == View.VISIBLE) ambWx.invalidate();
+            ui.postDelayed(this, AMB_FRAME);
         }
     };
 
-    /** Big clock and date; once a minute it moves a few dp so the picture does not burn in. */
+    /** Session and server status, once a minute while the cards show (weather comes from wxTick). */
+    final Runnable ambFetch = new Runnable() {
+        @Override public void run() {
+            ui.removeCallbacks(this);
+            if (!ambientOn || ambientBlack) return;
+            boolean now = ambWidget("now") && jf.connected() && !serverDown, st = statusOn();
+            if (now || st) net.execute(() -> {
+                JSONObject p = null;
+                String[] s = null;
+                boolean pOk = false, sOk = false;
+                if (now) try { List<JSONObject> l = jf.playing(); p = l.isEmpty() ? null : l.get(0); pOk = true; } catch (Exception ignored) {}
+                if (st) try { s = Weather.status(Local.STATUS_URL); sOk = true; } catch (Exception e) { android.util.Log.w("FireFree", "status: " + e); }
+                JSONObject fp = p;
+                String[] fs = s;
+                boolean fpOk = pOk, fsOk = sOk;
+                ui.post(() -> { if (fpOk) ambPlaying = fp; if (fsOk) ambStatus = fs; ambCards(); });
+            });
+            ui.postDelayed(this, 60_000);
+        }
+    };
+
+    /** Fills the cards from what is known; a card without content (or switched off) is not shown. */
+    void ambCards() {
+        if (ambient == null || !ambientOn || ambientBlack) return;
+        int code = prefs.getInt("wxCode", -1);
+        boolean wx = ambWidget("wx") && wxOn() && code >= 0;
+        show(ambWxCard, wx);
+        if (wx) {
+            ambWx.set(code, prefs.getBoolean("wxDay", true));
+            setT(ambTemp, prefs.getString("wxText", ""));
+            ambTemp.setTextColor(BarItem.mix(Weather.tint(prefs.getFloat("wxTemp", 18f)), INK, .55f));
+            setT(ambWxWord, Weather.word(code));
+            String mx = prefs.getString("wxMax", ""), mn = prefs.getString("wxMin", "");
+            setT(ambWxRange, mx.isEmpty() ? prefs.getString("wxCity", "") : "max " + mx + "  ·  min " + mn);
+        }
+
+        Jf.Item it = null;
+        String label = "Als Nächstes", where = "";
+        float prog = -1;
+        if (ambWidget("now") && ambPlaying != null && ambPlaying.optJSONObject("NowPlayingItem") != null) {
+            it = Jf.item(ambPlaying.optJSONObject("NowPlayingItem"));
+            label = "Läuft gerade";
+            JSONObject ps = ambPlaying.optJSONObject("PlayState");
+            if (ps != null && it.runTicks > 0) prog = ps.optLong("PositionTicks") / (float) it.runTicks;
+            where = ambPlaying.optString("DeviceName", "");
+        }
+        if (it == null && ambWidget("next")) {
+            List<Jf.Item> l = rowJson.get("resume") == null ? new ArrayList<>() : Jf.parse(rowJson.get("resume"));
+            if (l.isEmpty() && rowJson.get("next") != null) l = Jf.parse(rowJson.get("next"));
+            if (!l.isEmpty()) { it = l.get(0); prog = it.played > 0 ? (float) (it.played / 100) : -1; }
+        }
+        show(ambNowCard, it != null);
+        if (it != null) {
+            setT(ambNowLabel, label);
+            String top = it.isEpisode() && it.series != null ? it.series : it.name;
+            String sub = it.isEpisode() ? it.episodeLabel(" · ") + " · " + it.name : it.year > 0 ? String.valueOf(it.year) : "";
+            if (!where.isEmpty()) sub = sub.isEmpty() ? where : sub + " · " + where;
+            setT(ambNowTitle, top == null ? "" : top);
+            setT(ambNowSub, sub);
+            Jf.Pic pic = Jf.landscape(it, 320);
+            if (pic != null && !pic.url.equals(ambNowThumb.getTag())) Img.into(ambNowThumb, pic);
+            show(ambNowBar, prog > 0);
+            ambNowBar.set(prog);
+        }
+
+        List<Jf.Item> nl = ambWidget("new") && rowJson.get("latest") != null ? Jf.parse(rowJson.get("latest")) : new ArrayList<>();
+        show(ambNewCard, nl.size() >= 2);
+        for (int i = 0; i < 3; i++) {
+            RoundImage p = ambPosters[i];
+            show(p, i < nl.size());
+            if (i >= nl.size()) continue;
+            Jf.Pic pic = Jf.poster(nl.get(i), 300);
+            if (pic != null && !pic.url.equals(p.getTag())) Img.into(p, pic);
+        }
+
+        boolean st = statusOn() && ambStatus != null;
+        show(ambStatCard, st);
+        if (st) {
+            setT(ambStatRun, ambStatus[0].isEmpty() ? "Alles erledigt" : ambStatus[0]);
+            float f = Float.parseFloat(ambStatus[1]);
+            show(ambStatBar, f >= 0);
+            ambStatBar.set(f);
+            show(ambStatSum, !ambStatus[2].isEmpty());
+            setT(ambStatSum, "Geschafft: " + ambStatus[2]);
+        }
+        // no card on the right (switched off, nothing to show, not loaded yet): clock and date move to the centre,
+        // otherwise the screen looks lopsided with an empty right half
+        boolean right = ambNowCard.getVisibility() == View.VISIBLE || ambNewCard.getVisibility() == View.VISIBLE
+                || ambStatCard.getVisibility() == View.VISIBLE;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) ambLeft.getLayoutParams();
+        int g = right ? Gravity.START | Gravity.CENTER_VERTICAL : Gravity.CENTER;
+        if (lp.gravity != g) {
+            lp.gravity = g;
+            lp.setMarginStart(right ? dp(84) : 0);
+            ambLeft.setLayoutParams(lp);
+            ambLeft.setGravity(right ? Gravity.START : Gravity.CENTER_HORIZONTAL);
+        }
+    }
+
+    /** Big clock and date; once a minute the whole layout moves a few dp so nothing burns in. */
     void ambientClock(CharSequence now) {
-        ambTime.setText(now);
-        ambDate.setText(new java.text.SimpleDateFormat("EEEE, d. MMMM", Locale.GERMANY).format(new java.util.Date()));
+        setT(ambTime, now.toString());
+        setT(ambDate, new java.text.SimpleDateFormat("EEEE, d. MMMM", Locale.GERMANY).format(new java.util.Date()));
+        // optical left edge: the thin digits carry side bearing (a lot before a "1"), so date and accent line start
+        // where the ink of the first digit starts, not where the text box starts
+        android.graphics.Rect ink = new android.graphics.Rect(), dInk = new android.graphics.Rect();
+        String t = now.toString(), d = ambDate.getText().toString();
+        ambTime.getPaint().getTextBounds(t, 0, Math.min(1, t.length()), ink);
+        ambDate.getPaint().getTextBounds(d, 0, Math.min(1, d.length()), dInk);
+        int pad = Math.max(0, ink.left - dInk.left);
+        if (ambDate.getPaddingLeft() != pad) {
+            ambDate.setPadding(pad, ambDate.getPaddingTop(), 0, 0);
+            ((LinearLayout.LayoutParams) ambLine.getLayoutParams()).setMarginStart(pad + Math.max(0, dInk.left));
+            ambLine.requestLayout();
+        }
         long m = System.currentTimeMillis() / 60_000;
         if (m == ambMinute) return;
+        boolean first = ambMinute == 0;
         ambMinute = m;
         java.util.Random r = new java.util.Random(m);
-        ambBox.animate().translationX(dp(r.nextInt(81) - 40)).translationY(dp(r.nextInt(61) - 30)).setDuration(motionAllowed() ? 1500 : 0).start();
+        float x = ambientBlack ? dp(r.nextInt(81) - 40) : dp(r.nextInt(29) - 14), y = ambientBlack ? dp(r.nextInt(61) - 30) : dp(r.nextInt(21) - 10);
+        if (ambLoop) { // the frame clock eases it over 3 s
+            ambFromX = first ? x : ambBox.getTranslationX();
+            ambFromY = first ? y : ambBox.getTranslationY();
+            ambToX = x;
+            ambToY = y;
+            ambDriftAt = SystemClock.uptimeMillis();
+        } else ambBox.animate().translationX(x).translationY(y).setDuration(first || !motionAllowed() ? 0 : 1500).start();
     }
 
     void toggleAuto(String key) {
@@ -2452,9 +2713,10 @@ public class MainActivity extends Activity {
                 try {
                     String[] w = Weather.now(prefs.getString("wxLat", ""), prefs.getString("wxLon", ""));
                     prefs.edit().putString("wxText", w[0]).putInt("wxCode", Integer.parseInt(w[1])).putBoolean("wxDay", w[2].equals("1"))
-                            .putFloat("wxTemp", Float.parseFloat(w[3])).putLong("wxAt", System.currentTimeMillis()).apply();
+                            .putFloat("wxTemp", Float.parseFloat(w[3])).putString("wxMax", w[4]).putString("wxMin", w[5])
+                            .putLong("wxAt", System.currentTimeMillis()).apply();
                 } catch (Exception e) { android.util.Log.w("FireFree", "weather: " + e); } // the old reading stays
-                ui.post(() -> { wxShow(); ui.removeCallbacks(this); ui.postDelayed(this, 30 * 60_000L); });
+                ui.post(() -> { wxShow(); ambCards(); ui.removeCallbacks(this); ui.postDelayed(this, 30 * 60_000L); });
             });
         }
     };
@@ -3104,7 +3366,7 @@ public class MainActivity extends Activity {
             }
             lastRx = rx;
             lastRxAt = at;
-            if (resumed) ui.postDelayed(this, 1000);
+            if (resumed && !ambientOn) ui.postDelayed(this, 1000); // restarted by hideAmbient
         }
     };
 

@@ -18,11 +18,11 @@ import android.view.View;
 final class WeatherIcon extends View {
     static final int CLEAR = 0, PARTLY = 1, CLOUDY = 2, FOG = 3, DRIZZLE = 4, RAIN = 5, SNOW = 6, STORM = 7;
     private static final long FRAME_MS = 100, LOOP_MS = 8000;
-    private static final float GLYPH_DP = 24f, BOX_DP = 30f;
+    private float glyphDp = 24f, boxDp = 30f;
     private static final int INK = 0xFFC8C8CF; // between an unfocused nav glyph and the selected one
 
     private int kind = CLOUDY, centreShift = -1;
-    private boolean night, active;
+    private boolean night, active, driven; // driven: someone else's frame clock calls invalidate() (quiet screen)
     private final float d;
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path cloud = new Path(), gap = new Path(), moon = new Path(), bolt = new Path();
@@ -83,6 +83,9 @@ final class WeatherIcon extends View {
 
     @Override public int getBaseline() { return centreShift >= 0 ? getMeasuredHeight() / 2 + centreShift : super.getBaseline(); }
 
+    /** Bigger glyph (same stroke width) whose loop is advanced by the caller's own frame clock. */
+    WeatherIcon sized(float glyph, float box) { glyphDp = glyph; boxDp = box; driven = true; requestLayout(); return this; }
+
     void setActive(boolean on) {
         if (on == active) return;
         active = on;
@@ -93,7 +96,7 @@ final class WeatherIcon extends View {
 
     private void schedule() {
         removeCallbacks(frame);
-        if (active && isAttachedToWindow() && isShown()) postDelayed(frame, FRAME_MS);
+        if (active && !driven && isAttachedToWindow() && isShown()) postDelayed(frame, FRAME_MS);
     }
 
     @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); schedule(); }
@@ -103,7 +106,7 @@ final class WeatherIcon extends View {
     @Override protected void onVisibilityChanged(View v, int vis) { super.onVisibilityChanged(v, vis); if (vis == VISIBLE) schedule(); else removeCallbacks(frame); }
 
     @Override protected void onMeasure(int w, int h) {
-        int s = Math.round(BOX_DP * d);
+        int s = Math.round(boxDp * d);
         setMeasuredDimension(s, s);
     }
 
@@ -111,7 +114,7 @@ final class WeatherIcon extends View {
 
     @Override protected void onDraw(Canvas cv) {
         float t = active ? (SystemClock.uptimeMillis() % LOOP_MS) / (float) LOOP_MS : 0.3f;
-        float s = GLYPH_DP * d / 24f;
+        float s = glyphDp * d / 24f;
         unitStroke = BarItem.STROKE_DP * d / s;
         cv.save();
         cv.translate((getWidth() - 24 * s) / 2f, (getHeight() - 24 * s) / 2f);
