@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.5
+
+- Music video channel: the picture goes straight to the display hardware, so 4K videos no longer pass through the GPU.
+
 ## Unreleased (server)
 
 - Ready-made image `ghcr.io/meisteryoda425/fire-free-server` (amd64, arm64, rebuilt weekly): paste one compose file, no copying of scripts.

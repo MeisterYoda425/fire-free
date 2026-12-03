@@ -3,7 +3,6 @@ package de.firefree.launcher;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.graphics.Matrix;
-import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
@@ -14,8 +13,8 @@ import android.os.Handler;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
-import android.view.Surface;
-import android.view.TextureView;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -36,7 +35,7 @@ public class MusicVideoActivity extends Activity {
     final Handler ui = new Handler();
     Jf jf;
     FrameLayout root;
-    TextureView view;
+    SurfaceView view; // straight to the display hardware: a TextureView goes through the GPU and stutters at 4K
     View black, shade;
     LinearLayout caption;
     TextView title, sub, note;
@@ -53,14 +52,18 @@ public class MusicVideoActivity extends Activity {
         jf = new Jf(this);
         root = new FrameLayout(this);
         root.setBackgroundColor(0xFF000000);
-        view = new TextureView(this);
-        view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-            @Override public void onSurfaceTextureAvailable(SurfaceTexture s, int w, int h) { surfaceReady = true; begin(); }
-            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s, int w, int h) { fit(); }
-            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture s) { surfaceReady = false; return true; }
-            @Override public void onSurfaceTextureUpdated(SurfaceTexture s) {}
+        view = new SurfaceView(this);
+        view.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder h) { surfaceReady = true; begin(); }
+            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {}
+            @Override public void surfaceDestroyed(SurfaceHolder h) {
+                surfaceReady = false;
+                MediaPlayer p = player;
+                if (p != null) try { p.setDisplay(null); } catch (Exception ignored) {}
+            }
         });
-        root.addView(view, new FrameLayout.LayoutParams(-1, -1));
+        root.addOnLayoutChangeListener((v, l, t, r, b2, ol, ot, or, ob) -> { if (r - l != or - ol || b2 - t != ob - ot) fit(); });
+        root.addView(view, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         shade = new View(this);
         shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xC0000000, 0x70000000, 0x00000000}));
         shade.setAlpha(0f);
@@ -145,13 +148,12 @@ public class MusicVideoActivity extends Activity {
     void net(Runnable r) { new Thread(r).start(); }
 
     void start(String id, Jf.Item it) {
-        SurfaceTexture st = view.getSurfaceTexture();
-        if (st == null) { fail(id, "keine Fläche"); return; }
+        if (!surfaceReady) { fail(id, "keine Fläche"); return; }
         try {
             MediaPlayer p = new MediaPlayer();
             player = p;
             p.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build());
-            p.setSurface(new Surface(st));
+            p.setDisplay(view.getHolder());
             Map<String, String> h = new HashMap<>();
             h.put("Authorization", jf.auth()); // header: the token never lands in a URL or a log
             p.setDataSource(this, Uri.parse(jf.directUrl(id)), h);
@@ -272,15 +274,17 @@ public class MusicVideoActivity extends Activity {
     }
 
     /** Whole picture, no cropping: black bars rather than a cut-off video. */
+    /** The view itself gets the picture's size; around it stays black. */
     void fit() {
-        float w = view.getWidth(), h = view.getHeight();
+        int w = root.getWidth(), h = root.getHeight();
         if (videoW <= 0 || videoH <= 0 || w == 0 || h == 0) return;
-        float s = Math.min(w / videoW, h / videoH);
-        Matrix m = new Matrix();
-        m.setScale(videoW * s / w, videoH * s / h, w / 2, h / 2);
-        view.setTransform(m);
-        int x = Math.round((w - videoW * s) / 2), y = Math.round((h - videoH * s) / 2);
-        view.setClipBounds(new android.graphics.Rect(x, y, Math.round(w) - x, Math.round(h) - y)); // 4:3: the decoder's padding showed as a green strip beside the picture
+        float k = Math.min(w / (float) videoW, h / (float) videoH);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) view.getLayoutParams();
+        int vw = Math.round(videoW * k), vh = Math.round(videoH * k);
+        if (lp.width == vw && lp.height == vh) return;
+        lp.width = vw;
+        lp.height = vh;
+        view.post(() -> view.setLayoutParams(lp));
     }
 
     @Override
