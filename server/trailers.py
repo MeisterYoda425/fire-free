@@ -17,6 +17,7 @@ Environment:
 import http.server
 import base64
 import errno
+import hashlib
 import hmac
 import json
 import os
@@ -55,7 +56,7 @@ try:
     UID, GID = (int(x) for x in os.environ.get("OWNER", "568:568").split(":"))
 except ValueError:
     UID, GID = -1, -1  # unreadable OWNER: new files keep the owner they get
-HOME = os.path.dirname(os.path.abspath(__file__))
+HOME = os.environ.get("FF_HOME") or os.path.dirname(os.path.abspath(__file__))
 REQUESTED = os.path.join(HOME, "trailers-requested.json")  # "Trailer neu suchen" while existing trailers are not replaced
 FAILED = os.path.join(HOME, "failed-v3.json")  # items with no HD trailer in any source; retried after 7 days (v3: new sources, retry all)
 THEMES_HQ = os.path.join(HOME, "themes-hq-v2.json")  # ids whose theme.mp3 came from the current pipeline (v2: replace all once)
@@ -608,7 +609,56 @@ WAKE_MAIN = threading.Event()  # ends the wait between passes early (new search 
 
 
 def controls_on():
-    return bool(os.environ.get("STATUS_PASSWORD")) and ffconfig.CUR.on("steuerung")
+    return has_password() and ffconfig.CUR.on("steuerung")
+
+
+PW_FILE = os.path.join(HOME, "passwort.json")  # set on the page when STATUS_PASSWORD is not given: salted hash only
+SETUP_SECONDS = 1800  # the first password can only be set this long after a start: nobody finds an open form weeks later
+PW_ROUNDS = 200_000
+PW_LOCK = threading.Lock()
+
+
+def has_password():
+    return bool(os.environ.get("STATUS_PASSWORD")) or os.path.exists(PW_FILE)
+
+
+def setup_open():
+    return not has_password() and ffconfig.CUR.on("steuerung") and time.time() - STARTED < SETUP_SECONDS
+
+
+def set_password(pw):
+    """First password from the page. Returns (code, text)."""
+    if not isinstance(pw, str) or not 8 <= len(pw) <= 200:
+        return 400, "Mindestens 8 Zeichen."
+    with PW_LOCK:
+        if not setup_open():
+            return 403, "Nur in den ersten 30 Minuten nach einem Neustart und nur, solange kein Passwort gesetzt ist."
+        salt = os.urandom(16)
+        h = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, PW_ROUNDS)
+        fd = os.open(PW_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # EXCL: the first one wins
+        with os.fdopen(fd, "w") as f:
+            json.dump({"salt": salt.hex(), "hash": h.hex(), "n": PW_ROUNDS}, f)
+            f.flush()
+            os.fsync(f.fileno())
+    log("Status-Seite: Passwort wurde festgelegt")
+    return 200, "Passwort gespeichert."
+
+
+def password_ok(header):
+    """STATUS_PASSWORD wins; else the hash file. A broken file lets nobody in."""
+    if os.environ.get("STATUS_PASSWORD"):
+        return basic_ok(header, os.environ["STATUS_PASSWORD"])
+    try:
+        kind, _, token = (header or "").partition(" ")
+        if kind.lower() != "basic":
+            return False
+        pw = base64.b64decode(token.strip(), validate=True).decode("utf-8").partition(":")[2]
+        with open(PW_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        h = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), bytes.fromhex(d["salt"]), int(d["n"]))
+        return hmac.compare_digest(h, bytes.fromhex(d["hash"]))
+    except Exception:
+        return False
 
 
 def basic_ok(header, password):
@@ -626,7 +676,7 @@ def basic_ok(header, password):
 def control_state():
     """For the page. Without STATUS_PASSWORD only {'aktiv': False}: no file names, no titles."""
     if not controls_on():
-        return {"aktiv": False}
+        return {"aktiv": False, "einrichten": True} if setup_open() else {"aktiv": False}
     return {"aktiv": True, "pausiert": mediafix.paused(), "fenster": os.environ.get("CONVERT_HOURS", "23-7"),
             "offen": mediafix.window_open(), "warteschlange": list(mediafix.QUEUE),
             "titel": sorted(([i, n] for i, n in KNOWN_TITLES.items()), key=lambda t: t[1].lower())}
@@ -784,12 +834,22 @@ async function change(box,aktion,id,wert){
 const WERT={aus:'aus',probelauf:'Probelauf',an:'an'};
 let SET='';
 function settings(d){
-  const edit=!!(d.steuerung||{}).aktiv,key=JSON.stringify([edit,d.einstellungen,d.hinweise]);
+  const edit=!!(d.steuerung||{}).aktiv,neu=!!(d.steuerung||{}).einrichten,key=JSON.stringify([edit,neu,d.einstellungen,d.hinweise]);
   $('dirbox').hidden=!edit;
   if(SET===key)return;SET=key;
   const s=$('set');s.replaceChildren();
   for(const h of d.hinweise||[]){const r=el('div','ev bad');r.append(el('span',null,h));s.append(r)}
-  if(!edit)s.append(el('div','none','Nur Anzeige. Zum Ändern STATUS_PASSWORD setzen oder settings.ini bearbeiten.'));
+  if(neu){
+    const b=el('div','ctl'),p1=el('input'),p2=el('input'),k=el('button',null,'Passwort festlegen');
+    for(const [p,n] of [[p1,'Neues Passwort (mindestens 8 Zeichen)'],[p2,'Noch einmal']]){p.type='password';p.autocomplete='new-password';p.placeholder=n;p.setAttribute('aria-label',n)}
+    k.onclick=async()=>{
+      if(p1.value!==p2.value){$('smsg').textContent='Die Eingaben sind verschieden.';return}
+      const r=await fetch('passwort',{method:'POST',headers:{'Content-Type':'application/json','X-Fire-Free':'1'},body:JSON.stringify({neu:p1.value})}).catch(()=>null);
+      const j=r?await r.json().catch(()=>({})):{};
+      $('smsg').textContent=r?(j.text||''):'Keine Verbindung zum Dienst';tick();
+    };
+    b.append(p1,p2,k);s.append(el('div','none','Einmal ein Passwort festlegen, dann lassen sich die Schalter hier ändern (nur kurz nach dem Start möglich).'),b);
+  }else if(!edit)s.append(el('div','none','Nur Anzeige. Zum Ändern den Dienst neu starten und hier ein Passwort festlegen (oder STATUS_PASSWORD setzen).'));
   let g='';
   for(const f of d.einstellungen||[]){
     if(f.gruppe!==g){g=f.gruppe;s.append(el('h3',null,g))}
@@ -966,11 +1026,11 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.close_connection = True
         reply = lambda code, text, extra=None: self._send(code, "application/json; charset=utf-8", json.dumps({"text": text}, ensure_ascii=False), extra)
-        password = os.environ.get("STATUS_PASSWORD", "") if controls_on() else ""
-        if not password:  # controls are off: refuse before reading anything
-            return reply(403, "Steuerung ist nicht eingeschaltet")
         path = self.path.split("?")[0]
-        if path not in ("/aktion", "/einstellungen"):
+        first = path == "/passwort" and setup_open()
+        if not first and not controls_on():  # controls are off: refuse before reading anything
+            return reply(403, "Steuerung ist nicht eingeschaltet")
+        if path not in ("/aktion", "/einstellungen") and not first:
             return reply(404, "nicht gefunden")
         origin = self.headers.get("Origin")
         if origin and urllib.parse.urlparse(origin).netloc != self.headers.get("Host", ""):
@@ -979,7 +1039,7 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
             return reply(403, "Kopfzeile fehlt")
         if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
             return reply(415, "nur JSON")
-        if not basic_ok(self.headers.get("Authorization"), password):
+        if not first and not password_ok(self.headers.get("Authorization")):
             with AUTH_LOCK:
                 time.sleep(AUTH_DELAY)  # slows guessing down, for all connections together
             return reply(401, "Anmeldung nötig", {"WWW-Authenticate": 'Basic realm="Fire Free", charset="UTF-8"'})
@@ -993,6 +1053,9 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n).decode("utf-8"))
         except (ValueError, OSError, RecursionError):  # RecursionError: deeply nested "[[[[..."
             return reply(400, "kein gültiges JSON")
+        if first:
+            code, text = set_password(body.get("neu") if isinstance(body, dict) else None)
+            return reply(code, text)
         if path == "/aktion":
             code, text = do_action(body)
             return reply(code, text)
@@ -2890,8 +2953,22 @@ def _self_check():
         finally:
             c.close()
     try:
+        g_pw, g_st = g["PW_FILE"], g["STARTED"]
+        g["PW_FILE"], g["STARTED"] = os.path.join(td, "passwort.json"), time.time() - 2 * SETUP_SECONDS
         assert post({"aktion": "pausieren"})[0] == 403 and not os.path.exists(PAUSE_FILE)  # no password set: nothing works
-        assert control_state() == {"aktiv": False} and status_snapshot()["steuerung"] == {"aktiv": False}
+        assert post({"neu": "langgenug1"}, auth=None, path="/passwort")[0] == 403 and not os.path.exists(g["PW_FILE"])  # too long after the start
+        g["STARTED"] = time.time()
+        assert control_state().get("einrichten") and post({"neu": "kurz"}, auth=None, path="/passwort")[0] == 400
+        assert post({"neu": "langgenug1"}, auth=None, hdr=None, path="/passwort")[0] == 403  # no header: another web page
+        assert post({"neu": "langgenug1"}, auth=None, path="/passwort")[0] == 200 and "langgenug1" not in open(g["PW_FILE"]).read()
+        assert post({"neu": "andereswort"}, auth="langgenug1", path="/passwort")[0] == 404  # only once
+        assert post({"aktion": "pausieren"}, auth="falsches1")[0] == 401 and post({"aktion": "pausieren"}, auth="langgenug1")[0] == 200
+        assert post({"aktion": "fortsetzen"}, auth="langgenug1")[0] == 200
+        with open(g["PW_FILE"], "w") as f_:
+            f_.write("{}")
+        assert not password_ok("Basic " + base64.b64encode(b"x:langgenug1").decode())  # a broken file lets nobody in
+        os.remove(g["PW_FILE"])
+        assert not control_state()["aktiv"] and set(status_snapshot()["steuerung"]) <= {"aktiv", "einrichten"}
         os.environ["STATUS_PASSWORD"] = "geheim"
         assert post({"aktion": "pausieren"}, auth=None)[0] == 401 and post({"aktion": "pausieren"}, auth="falsch")[0] == 401
         assert post({"aktion": "pausieren"}, hdr=None)[0] == 403 and post({"aktion": "pausieren"}, ctype="text/plain")[0] == 415
@@ -2935,6 +3012,7 @@ def _self_check():
         assert basic_ok("Basic " + base64.b64encode(b"u:pa:ss").decode(), "pa:ss") and not basic_ok("Basic !!!", "x") and not basic_ok(None, "x") and not basic_ok("Bearer x", "x")
     finally:
         srv.shutdown()
+        g["PW_FILE"], g["STARTED"] = g_pw, g_st
         os.environ.pop("STATUS_PASSWORD", None)
         if old_pw is not None:
             os.environ["STATUS_PASSWORD"] = old_pw

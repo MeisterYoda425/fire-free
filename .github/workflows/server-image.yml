@@ -1,0 +1,36 @@
+name: Server image
+on:
+  push:
+    branches: [main]
+    paths: ['server/**', '.github/workflows/server-image.yml']
+  schedule:
+    - cron: '17 3 * * 1' # weekly: a fresh yt-dlp
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Self checks
+        run: |
+          python3 -m venv /tmp/v && /tmp/v/bin/pip install -q --only-binary=:all: -r server/requirements.txt
+          cd server && PATH="$(dirname "$(/tmp/v/bin/python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')"):$PATH" /tmp/v/bin/python -c "import trailers; trailers.TESTING[0]=True; trailers.self_check(); print('ok')"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: server
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/meisteryoda425/fire-free-server:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/MeisterYoda425/fire-free
+            org.opencontainers.image.licenses=MIT

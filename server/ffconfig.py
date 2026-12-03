@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-HOME = os.path.dirname(os.path.abspath(__file__))
+HOME = os.environ.get("FF_HOME") or os.path.dirname(os.path.abspath(__file__))  # state and settings; the ready-made image keeps them apart from the scripts
 INI, MARK = "settings.ini", "installation.json"
 SKIP_DIRS = {"@eadir", "#recycle", "#snapshot", "@tmp", "@sharebin", "@recently-snapshot", "@recycle"}  # Synology / QNAP system folders
 

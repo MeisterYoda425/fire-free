@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased (server)
+
+- Ready-made image `ghcr.io/meisteryoda425/fire-free-server` (amd64, arm64, rebuilt weekly): paste one compose file, no copying of scripts.
+- The password for the settings page can be set on the page itself, within 30 minutes after a start.
+
 ## 1.0.4
 
 - Quiet mode with lyrics: the text no longer runs over the cover, the light fields no longer slow it down, and new songs appear sooner.

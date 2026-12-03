@@ -4,7 +4,19 @@ Ein Dienst für dein NAS, der deine Jellyfin-Bibliothek pflegt. **Die Fire-Free-
 
 Nach der Einrichtung sind nur vier Dinge an: **Trailer laden, Titelmusik, Wächter, Status-Seite**. Sie laden fehlende Dateien dazu und ersetzen nichts. Alles, was Dateien verschiebt, umbenennt, umschreibt oder umwandelt, ist aus und beginnt mit einem **Probelauf**, der nur ins Protokoll schreibt. Mach trotzdem vorher eine Sicherung.
 
-## Synology (DSM 7.2 oder neuer)
+## Synology in fünf Schritten (fertiges Image)
+
+1. Paket-Zentrum: „Container Manager“ installieren. In der File Station den leeren Ordner `docker/fire-free` anlegen.
+2. In Jellyfin: Dashboard > API-Schlüssel > **+**, Name „Fire Free“.
+3. Benutzernummer finden: Systemsteuerung > Terminal & SNMP > SSH einschalten, am PC `ssh DEINNAME@IP-DEINES-NAS`, dann `id`. Merke `uid` und `gid`, SSH wieder ausschalten. Dieser Benutzer braucht „Lesen/Schreiben“ für `docker`, `video` und `music`.
+4. Container Manager > Projekt > Erstellen, Name `fire-free`, Pfad `docker/fire-free`, Quelle „compose.yaml erstellen“: den Text aus [compose.image.yaml](compose.image.yaml) einfügen und die Zeilen mit `<--` anpassen. Weiter > Fertig.
+5. `http://IP-DEINES-NAS:8095` öffnen und **innerhalb von 30 Minuten ein Passwort festlegen**. Danach alles auf der Seite einstellen.
+
+Aktualisieren: Container Manager > Image > `fire-free-server` > Aktualisieren, danach das Projekt neu starten. Das Image wird jede Woche neu gebaut (Intel/AMD und ARM). Es wurde noch auf keinem echten Synology erprobt.
+
+Passwort vergessen: `passwort.json` im Ordner `docker/fire-free` löschen, Projekt neu starten.
+
+## Synology ohne fertiges Image
 
 1. **Ordner anlegen.** Paket-Zentrum: „Container Manager“ installieren. In der File Station unter `docker` den Ordner `fire-free` anlegen.
 2. **Dateien holen.** Auf GitHub „Code > Download ZIP“, entpacken und den **Inhalt** des Ordners `server` nach `docker/fire-free` kopieren. (Oder per SSH: `git clone`.)

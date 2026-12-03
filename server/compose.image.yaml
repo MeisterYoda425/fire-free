@@ -1,0 +1,21 @@
+# Fire Free Server als fertiges Image: diesen Text in Container Manager > Projekt > Erstellen einfügen und die Zeilen mit <-- anpassen.
+services:
+  fire-free:
+    image: ghcr.io/meisteryoda425/fire-free-server:latest
+    container_name: fire-free
+    restart: unless-stopped
+    init: true
+    mem_limit: 2g
+    user: "1026:100"                                   # <-- deine Benutzer- und Gruppennummer
+    ports:
+      - "8095:8095"
+    environment:
+      JELLYFIN_URL: "http://IP-DEINES-NAS:8096"        # <-- Adresse deines Jellyfin
+      JELLYFIN_API_KEY: ""                             # <-- Jellyfin: Dashboard > API-Schlüssel > +
+      OWNER: "1026:100"                                # <-- wie oben
+      PATH_MAP: ""                                     # nur wenn Jellyfin die Ordner anders nennt, z. B. /media=/data/video
+      TZ: "Europe/Berlin"
+    volumes:
+      - /volume1/docker/fire-free:/config              # <-- leerer Ordner für Einstellungen (vorher anlegen)
+      - /volume1/video:/data/video                     # <-- deine Medienordner
+      - /volume1/music:/data/music                     # <--
