@@ -78,11 +78,22 @@ final class BarItem extends View {
         unit.transform(m, path);
         line.setStrokeWidth(STROKE_DP * d);
         mark.setStrokeWidth(2.5f * d);
-        // cool sheen on the disc with a soft blue glow, the selected mark in the light-blue-to-teal gradient
-        disc.setShadowLayer(12 * d, 0, 2 * d, 0x707FB4F5);
-        disc.setShader(new LinearGradient(w / 2f - r, 0, w / 2f + r, 2 * r, 0xFFF7F9FC, 0xFFD3E2F6, Shader.TileMode.CLAMP));
-        mark.setShader(new LinearGradient(w / 2f - 8 * d, 0, w / 2f + 8 * d, 0, 0xFF7FB4F5, 0xFF6FE0CF, Shader.TileMode.CLAMP));
+        tint();
     }
+
+    private int tintGen = -1;
+    private final Runnable onAccent = this::invalidate;
+    /** Disc sheen, glow and underline follow the accent from the backdrop (brand pair for grey pictures). */
+    private void tint() {
+        tintGen = Accent.gen;
+        int w = getWidth();
+        float r = DISC_DP * d / 2, k = Accent.k;
+        disc.setShadowLayer(12 * d, 0, 2 * d, (Accent.a & 0xFFFFFF) | 0x70000000);
+        disc.setShader(new LinearGradient(w / 2f - r, 0, w / 2f + r, 2 * r, mix(0xFFF7F9FC, Accent.a, .14f * k), mix(0xFFD3E2F6, Accent.a, .30f * k), Shader.TileMode.CLAMP));
+        mark.setShader(new LinearGradient(w / 2f - 8 * d, 0, w / 2f + 8 * d, 0, Accent.a, Accent.b, Shader.TileMode.CLAMP));
+    }
+    @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); Accent.listen(onAccent); }
+    @Override protected void onDetachedFromWindow() { super.onDetachedFromWindow(); Accent.unlisten(onAccent); }
     @Override protected void onMeasure(int ws, int hs) {
         setMeasuredDimension(Math.round(DISC_DP * d), Math.round((DISC_DP + 10) * d));
     }
@@ -124,6 +135,7 @@ final class BarItem extends View {
     }
 
     @Override protected void onDraw(Canvas c) {
+        if (tintGen != Accent.gen && (focus > 0f || sel > 0f)) tint();
         float cx = getWidth() / 2f, r = DISC_DP * d / 2;
         if (focus > 0f) {
             disc.setAlpha(Math.round(255 * Math.min(1f, focus * 1.4f)));

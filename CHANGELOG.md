@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased (server)
+## 1.0.3
+
+- Updates on the TV (Einstellungen › Fire Free): download from GitHub, checked by checksum and signature, confirmed by you.
+- Focused media cards unfold with details; optional detail page; film evening picker; music video channel; year review; collections row; time-of-day home.
+- Quiet mode: cards can be selected and opened, Back twice leaves; music with cover and lyrics, word by word with the optional server.
+- Moving light-field background on settings, search, all apps and the film evening.
+- The media app can be chosen (Moonfin, Jellyfin, ...); nothing is fixed to one app. The address of the optional Fire Free server is found or can be typed in.
+- Trailers: no dark side shade any more, the logo always sits bottom left, browsing keeps the big view.
+- Uses less memory in the background (video apps were closed by Fire OS when memory ran out).
+- Home scrolling ends at the last row; safer PIN lock and server change; several crash fixes.
+
+### Server (since 1.0.2)
 
 - The server is one configurable package: every feature has its own switch (settings file or status page with password), folders can be chosen per area, and a "do not touch" list always wins. New installations start with harmless features only; everything that changes files needs a dry run first.
 - Runs on Synology (Container Manager), TrueNAS and any Docker host, amd64 and arm64: see `server/README-Server.md`. Not yet tried on a real Synology.

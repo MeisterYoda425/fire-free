@@ -1,6 +1,7 @@
 package de.firefree.launcher;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
@@ -30,25 +31,83 @@ final class Aurora extends View {
 
     private final Paint[] paints = new Paint[F.length];
     private long t;
+    private int gen = -1;
 
     Aurora(Context c) {
         super(c);
-        for (int i = 0; i < F.length; i++) {
-            int col = COL[i];
-            int a = Math.round(F[i][1] * 255);
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-            p.setDither(true); // dark blue on black bands badly without it
-            p.setShader(new RadialGradient(0, 0, R,
-                    new int[] {a << 24 | col, Math.round(a * .55f) << 24 | col, Math.round(a * .18f) << 24 | col, col},
-                    new float[] {0f, .35f, .7f, 1f}, Shader.TileMode.CLAMP));
-            paints[i] = p;
-        }
+        for (int i = 0; i < F.length; i++) { paints[i] = new Paint(Paint.ANTI_ALIAS_FLAG); paints[i].setDither(true); } // dark blue on black bands badly without it
+        shaders();
         setWillNotDraw(false);
+    }
+
+    /** The four field colours (no alpha): the fixed set, blended towards deep cousins of the backdrop accent (Accent.k = 0: exactly the old look). */
+    static int[] colors() {
+        int[] col = {Accent.deep(Accent.a), Accent.deep(Accent.b), BarItem.mix(COL[2] | 0xFF000000, Accent.deep(Accent.a), .35f), BarItem.mix(COL[3] | 0xFF000000, Accent.deep(Accent.b), .3f)};
+        int[] out = new int[F.length];
+        for (int i = 0; i < F.length; i++) out[i] = BarItem.mix(COL[i] | 0xFF000000, col[i], Accent.k) & 0xFFFFFF;
+        return out;
+    }
+
+    private static RadialGradient field(int c, float peak) {
+        int a = Math.round(peak * 255);
+        return new RadialGradient(0, 0, R,
+                new int[] {a << 24 | c, Math.round(a * .55f) << 24 | c, Math.round(a * .18f) << 24 | c, c},
+                new float[] {0f, .35f, .7f, 1f}, Shader.TileMode.CLAMP);
+    }
+
+    private void shaders() {
+        gen = Accent.gen;
+        int[] col = colors();
+        for (int i = 0; i < F.length; i++) paints[i].setShader(field(col[i], F[i][1]));
     }
 
     void setTime(long ms) { t = ms; }
 
+    /** Page background with its own 10 fps clock, running only while visible. Drawn into a texture, so a list scrolling above it at 60 fps does not redraw the fields. */
+    static Aurora live(Context c, boolean motion) {
+        Aurora a = new Aurora(c);
+        a.setBackgroundColor(0xFF000000);
+        a.setLayerType(LAYER_TYPE_HARDWARE, null);
+        a.setPivotX(0);
+        a.setPivotY(0);
+        a.setScaleX(DIV); // the texture has 1/16 of the pixels; soft fields look the same scaled up
+        a.setScaleY(DIV);
+        a.setTime(android.os.SystemClock.uptimeMillis()); // pages show where the drift is now, not always the same start
+        a.motion = motion;
+        a.live = true;
+        return a;
+    }
+
+    private static final int DIV = 4;
+
+    static android.widget.FrameLayout.LayoutParams liveSize(Context c) {
+        android.util.DisplayMetrics m = c.getResources().getDisplayMetrics();
+        return new android.widget.FrameLayout.LayoutParams((m.widthPixels + DIV - 1) / DIV, (m.heightPixels + DIV - 1) / DIV);
+    }
+
+    private boolean live, motion;
+    private final Runnable frame = new Runnable() {
+        @Override public void run() {
+            t = android.os.SystemClock.uptimeMillis();
+            invalidate();
+            postDelayed(this, 100);
+        }
+    };
+
+    @Override public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        if (frame == null) return; // called from the View constructor
+        removeCallbacks(frame);
+        if (visible && live) { if (motion) frame.run(); else invalidate(); }
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        removeCallbacks(frame);
+        super.onDetachedFromWindow();
+    }
+
     @Override protected void onDraw(Canvas c) {
+        if (gen != Accent.gen) shaders();
         int w = getWidth(), h = getHeight();
         double s = t / 1000.0;
         for (int i = 0; i < F.length; i++) {

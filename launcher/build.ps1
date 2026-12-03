@@ -36,8 +36,10 @@ $src = Get-ChildItem src, build\gen -Recurse -Filter *.java | ForEach-Object Ful
 javac -source 11 -target 11 -Xlint:-options -encoding UTF-8 -classpath $jar -d build\classes $src
 if ($LASTEXITCODE) { throw "javac failed" }
 
-$cls = Get-ChildItem build\classes -Recurse -Filter *.class | ForEach-Object FullName
-& "$bt\d8.bat" --release --min-api 25 --lib $jar --output build\dex $cls
+# one jar instead of a list of class paths: with a long project path the .bat command line grew past the Windows limit
+Remove-Item build\classes.jar -ErrorAction SilentlyContinue
+jar -c -0 -M -f build\classes.jar -C build\classes .
+& "$bt\d8.bat" --release --min-api 25 --lib $jar --output build\dex build\classes.jar
 if ($LASTEXITCODE) { throw "d8 failed" }
 
 jar -u -0 -M -f build\base.apk -C build\dex classes.dex

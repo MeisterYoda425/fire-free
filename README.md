@@ -16,7 +16,8 @@ Fire Free funktioniert **ohne Server und ohne Konto** als reiner Launcher. Wer e
 
 | | |
 |---|---|
-| ![Startseite mit Apps und Weiterschauen](docs/screenshots/home-apps.png)<br>Startseite: Apps und „Weiterschauen“ | ![Musik-Reihen](docs/screenshots/music-row.png)<br>Zuletzt gehört, Oft gehört, Musik für dich |
+| ![Startseite mit Apps und Weiterschauen](docs/screenshots/home-apps.png)<br>Startseite: Apps und „Weiterschauen“ | ![Musik-Reihen](docs/screenshots/music-row.png)<br>Musik-Reihen, die gewählte Karte klappt auf |
+| ![Aufgeklappte Filmkarte](docs/screenshots/unfold-film.png)<br>Filmkarte mit Infos, unten der Musikvideo-Kanal | |
 | ![Karten-Menü](docs/screenshots/card-menu.png)<br>Menü-Taste auf einer Karte: Merken, gehört/gesehen | ![Schnellmenü](docs/screenshots/quick-menu.png)<br>Schnellmenü: Einschlaftimer, Ruhemodus, Überrasch mich |
 | ![Alle Apps](docs/screenshots/all-apps.png)<br>Alle Apps | ![Einstellungen](docs/screenshots/settings-home.png)<br>Einstellungen |
 | ![Suche](docs/screenshots/search.png)<br>Suche mit Genres | ![Ruhemodus](docs/screenshots/ambient.png)<br>Ruhemodus |
@@ -33,6 +34,11 @@ Fire Free funktioniert **ohne Server und ohne Konto** als reiner Launcher. Wer e
 - **Schnellmenü** (Menü-Taste in der oberen Leiste): Einschlaftimer, Titelmusik und Trailer an/aus, Ruhemodus, Aktualisieren.
 - **Einschlaftimer** (15 bis 90 Minuten): hält die Wiedergabe an und zeigt danach eine schwarze Uhr.
 - **Ruhemodus**: nach einer einstellbaren Zeit werden Bilder aus deiner Bibliothek abgedunkelt mit Uhr gezeigt (oder nur die Uhr), die Uhr wandert gegen Einbrennen.
+- **Karten klappen auf** und zeigen Infos zum gewählten Titel; auf Wunsch öffnet OK eine **Detailseite** (Besetzung, Reihe, Staffeln, Ähnliches).
+- **Musikvideo-Kanal**, **Filmabend** (drei Vorschläge nach Zeit und Stimmung) und **Jahresrückblick**.
+- **Musik im Ruhemodus** mit Cover und Liedtext; mit dem optionalen Server sogar Wort für Wort.
+- **Updates am Fernseher**: Einstellungen › Update lädt die neue Version von GitHub, geprüft mit Prüfsumme und Signatur; die Installation bestätigst du selbst.
+- **Medien-App wählbar**: Moonfin, Jellyfin oder eine andere installierte App.
 - **Datenrate live**: aktuelle Netzwerkgeschwindigkeit in der oberen Leiste (abschaltbar).
 - **Einstellungen**: Gruppe „Startseite“ (Reihen, Rad, Trailer-Verzögerung und -Ton, Musik-Lautstärke, Uhr, Ruhemodus ...) und Gruppe „Fire Free“.
 - Bewegung wird abgeschaltet, wenn das System Animationen entfernt.
@@ -43,7 +49,7 @@ Fire Free funktioniert **ohne Server und ohne Konto** als reiner Launcher. Wer e
 - Windows-PC mit PowerShell 5.1 oder 7.
 - **Android Platform-Tools** (`adb`), Download: <https://developer.android.com/tools/releases/platform-tools>. Entpacken, der Ordner `platform-tools` kann neben die Skripte gelegt werden. Die Skripte laden selbst nichts herunter.
 - Die Datei `fire-free.apk` (aus den GitHub-Releases, oder selbst gebaut, siehe unten) im selben Ordner wie `install-firetv.ps1`.
-- Optional: ein Jellyfin-Server (10.9 oder neuer) mit aktiviertem Quick Connect; optional die Apps Moonfin oder die offizielle Jellyfin-App zum Abspielen und [SmartTube](https://github.com/yuliskov/SmartTube) für YouTube-Trailer.
+- Optional: ein Jellyfin-Server (10.9 oder neuer) mit aktiviertem Quick Connect; optional eine Jellyfin-App zum Abspielen (z. B. Moonfin, die offizielle Jellyfin-App, Wholphin) und [SmartTube](https://github.com/yuliskov/SmartTube) für YouTube-Trailer.
 
 ## Installation
 
@@ -143,7 +149,7 @@ Fire OS hat den Home-Dienst abgeschaltet. Fire Free einmal öffnen (Apps → Fir
 - Der Home-Dienst hängt von einem Fire-OS-Verhalten ab; Amazon kann es mit einem Update ändern.
 - Amazons Startseite ist geschützt und bleibt installiert; Fire Free leitet nur um. Sie taucht auf, wenn der Home-Dienst aus ist.
 - Oberfläche und Beschriftungen sind auf Deutsch.
-- Jellyfin: Quick Connect muss am Server aktiv sein. Abgespielt wird in Moonfin oder der Jellyfin-App (Fire Free ist kein Videoplayer für Filme). Trailer werden von Fire Free selbst abgespielt.
+- Jellyfin: Quick Connect muss am Server aktiv sein. Abgespielt wird in der gewählten Medien-App (Fire Free ist kein Videoplayer für Filme). Trailer werden von Fire Free selbst abgespielt.
 - Unverschlüsselte `http://`-Adressen im lokalen Netz sind erlaubt (für die meisten Heimserver nötig); nutze `https://`, wenn du von außen verbindest.
 - Nicht mit Amazon verbunden; „Fire TV“ und „Fire OS“ sind Marken von Amazon.
 

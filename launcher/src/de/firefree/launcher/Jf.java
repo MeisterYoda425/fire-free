@@ -36,18 +36,21 @@ final class Jf {
     /** Server address: typed in "Jellyfin verbinden", else the optional build-time default (launcher\jellyfin.local). */
     static volatile String base = Local.DEFAULT_SERVER; // image URLs are built in static helpers
     String server() { return base; }
-    void setServer(String url) {
-        String u = url.trim();
-        if (!u.matches("(?i)^https?://.*")) u = "http://" + u;
-        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+    static String normalize(String url) { return ServerProbe.normalize(url); }
+    static String probe(String candidate) throws Exception { return ServerProbe.probe(candidate); }
+
+    /** Takes over a probed address. A different server never inherits the old one's token, user or cached rows. */
+    void adoptServer(String url) {
+        String u = normalize(url);
+        if (!u.equalsIgnoreCase(base)) {
+            prefs.edit().remove("token").remove("user").remove("sid").remove("first401").apply();
+            File[] old = ctx.getFilesDir().listFiles((d, n) -> (n.startsWith("row_") && n.endsWith(".json")) || n.equals("box_index.json"));
+            if (old != null) for (File f : old) f.delete();
+        }
         base = u;
         prefs.edit().putString("server", u).apply();
     }
     void resetServer() { base = Local.DEFAULT_SERVER; prefs.edit().remove("server").apply(); }
-    /** Throws unless the current address answers like a Jellyfin server. */
-    void checkServer() throws Exception {
-        if (!new JSONObject(http("GET", "/System/Info/Public", null)).has("Version")) throw new Exception("not jellyfin");
-    }
 
     boolean connected() { return prefs.getString("token", null) != null; }
     String user() { return prefs.getString("user", ""); }
@@ -81,7 +84,7 @@ final class Jf {
     }
 
     String fetchRow(String key) throws Exception {
-        String json = key.equals("musicRecent") ? playedAlbums("DatePlayed") : key.equals("musicTop") ? playedAlbums("PlayCount") : http("GET", rowPath(key), null);
+        String json = key.equals("sets") ? boxSets() : key.equals("musicRecent") ? playedAlbums("DatePlayed") : key.equals("musicTop") ? playedAlbums("PlayCount") : http("GET", rowPath(key), null);
         write(cacheFile(key), json);
         return json;
     }
@@ -105,6 +108,124 @@ final class Jf {
                 for (int i = 0; i < got.length(); i++) if (got.getJSONObject(i).optString("Id").equals(id)) out.put(got.getJSONObject(i));
         }
         return new JSONObject().put("Items", out).toString();
+    }
+
+    /**
+     * "Filmreihen": collections with at least one watched and one unwatched film. One card per collection = its next unwatched
+     * film, with "2 von 4 gesehen" as caption (field FfCaption, kept in the cached JSON). 1 request for the collections plus
+     * one per collection queried (at most 20 are queried, at most 12 cards come out; the caller refreshes this row rarely), so at most 21 requests.
+     */
+    String boxSets() throws Exception {
+        JSONArray sets = new JSONObject(http("GET", "/Items?userId=" + user() + "&IncludeItemTypes=BoxSet&Recursive=true&SortBy=DateLastContentAdded&SortOrder=Descending&Limit=40&Fields=ChildCount", null)).optJSONArray("Items");
+        JSONArray out = new JSONArray();
+        JSONObject index = new JSONObject(); // film id -> [collection id, name]: the detail page finds a film's collection without asking
+        int asked = 0;
+        for (int i = 0; sets != null && i < sets.length() && out.length() < 12 && asked < 20; i++) {
+            JSONObject set = sets.getJSONObject(i);
+            if (set.optInt("ChildCount", 2) < 2) continue; // a one-film collection has nothing "next"
+            asked++;
+            JSONArray kids = new JSONObject(http("GET", "/Items?userId=" + user() + "&ParentId=" + set.getString("Id")
+                    + "&IncludeItemTypes=Movie&SortBy=PremiereDate,ProductionYear,SortName" + FIELDS, null)).optJSONArray("Items");
+            for (int j = 0; kids != null && j < kids.length(); j++)
+                index.put(kids.getJSONObject(j).optString("Id"), new JSONArray().put(set.getString("Id")).put(set.optString("Name")));
+            int seen = 0, total = kids == null ? 0 : kids.length();
+            JSONObject next = null;
+            for (int j = 0; j < total; j++) {
+                JSONObject m = kids.getJSONObject(j);
+                JSONObject ud = m.optJSONObject("UserData");
+                if (ud != null && ud.optBoolean("Played")) seen++; else if (next == null) next = m;
+            }
+            if (seen == 0 || next == null) continue;
+            out.put(next.put("FfCaption", seen + " von " + total + " gesehen"));
+        }
+        try { write(new File(ctx.getFilesDir(), "box_index.json"), index.toString()); } catch (Exception ignored) {}
+        return new JSONObject().put("Items", out).toString();
+    }
+
+    /** [collection id, name] of the collection a film belongs to (from the last "Filmreihen" refresh), or null. */
+    String[] collectionOf(String filmId) {
+        try {
+            JSONArray a = new JSONObject(read(new File(ctx.getFilesDir(), "box_index.json"))).optJSONArray(filmId);
+            return a == null ? null : new String[] {a.getString(0), a.optString(1)};
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // ---- detail page: one full item, similar titles, seasons, next episode, collection members
+    static final String DETAIL_FIELDS = "&Fields=Overview,Genres,People,RemoteTrailers,LocalTrailerCount,Taglines&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1";
+
+    /** The full item as {"Items":[...]} (People, Genres, Overview), one request. */
+    String detail(String id) throws Exception { return http("GET", "/Items?userId=" + user() + "&Ids=" + id + DETAIL_FIELDS, null); }
+    /** Full item plus, for an album, its tracks: the unfolded card. One request per item. */
+    JSONObject[] cardInfo(Item it) throws Exception {
+        if (!it.isAlbum()) return new JSONObject[] {new JSONObject(http("GET", "/Items?userId=" + user() + "&Ids=" + it.id + "&Fields=Genres,People,RecursiveItemCount,ChildCount,CumulativeRunTimeTicks&EnableImages=false", null)).getJSONArray("Items").getJSONObject(0)};
+        JSONObject kids = new JSONObject(http("GET", "/Items?userId=" + user() + "&ParentId=" + it.id + "&IncludeItemTypes=Audio&Recursive=true&SortBy=ParentIndexNumber,IndexNumber,SortName&Limit=200&Fields=Genres&EnableImages=false", null));
+        JSONObject album = new JSONObject().put("Type", it.type).put("Name", it.name).put("AlbumArtist", it.artist).put("RunTimeTicks", it.runTicks);
+        if (it.year > 0) album.put("ProductionYear", it.year);
+        JSONArray k = kids.optJSONArray("Items");
+        if (k != null && k.length() > 0) album.put("Genres", k.getJSONObject(0).optJSONArray("Genres"));
+        return new JSONObject[] {album, kids};
+    }
+    String similar(String id) throws Exception { return http("GET", "/Items/" + id + "/Similar?userId=" + user() + "&Limit=14" + FIELDS, null); }
+    String seasons(String seriesId) throws Exception { return http("GET", "/Shows/" + seriesId + "/Seasons?userId=" + user() + FIELDS, null); }
+    String nextUp(String seriesId) throws Exception { return http("GET", "/Shows/NextUp?userId=" + user() + "&SeriesId=" + seriesId + "&Limit=1" + FIELDS, null); }
+    String collection(String setId) throws Exception {
+        return http("GET", "/Items?userId=" + user() + "&ParentId=" + setId + "&IncludeItemTypes=Movie&SortBy=PremiereDate,ProductionYear,SortName" + FIELDS, null);
+    }
+
+    // ---- Jahresrückblick: Jellyfin keeps only the last play date and the play count per item
+    static int yearOf(JSONObject o) {
+        JSONObject ud = o.optJSONObject("UserData");
+        String d = ud == null ? "" : ud.optString("LastPlayedDate", "");
+        try { return d.length() >= 4 ? Integer.parseInt(d.substring(0, 4)) : 0; } catch (NumberFormatException e) { return 0; }
+    }
+
+    /** Year of the most recent play (1 request), 0 if nothing was ever played. */
+    int latestPlayYear() {
+        try {
+            JSONArray a = new JSONObject(http("GET", "/Items?userId=" + user() + "&Recursive=true&Filters=IsPlayed&IncludeItemTypes=Movie,Episode,Audio"
+                    + "&SortBy=DatePlayed&SortOrder=Descending&Limit=1&EnableImages=false&EnableTotalRecordCount=false", null)).optJSONArray("Items");
+            return a == null || a.length() == 0 ? 0 : yearOf(a.getJSONObject(0));
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Items whose last play fell into `year`: per type newest play first, pages of 500, stopping at the year boundary
+     * (so a year costs a handful of requests). Items played but without a play date (marked as watched by hand) are dropped.
+     */
+    List<YearReview.Play> played(int year) throws Exception {
+        List<YearReview.Play> out = new ArrayList<>();
+        for (String type : new String[] {"Movie", "Episode", "Audio"}) {
+            for (int start = 0, pages = 0; pages < 12; pages++, start += 500) {
+                JSONArray a = new JSONObject(http("GET", "/Items?userId=" + user() + "&Recursive=true&Filters=IsPlayed&IncludeItemTypes=" + type
+                        + "&SortBy=DatePlayed&SortOrder=Descending&StartIndex=" + start + "&Limit=500&Fields=Genres&EnableImages=false&EnableTotalRecordCount=false", null)).optJSONArray("Items");
+                if (a == null) break;
+                boolean boundary = false;
+                for (int i = 0; i < a.length(); i++) {
+                    JSONObject o = a.getJSONObject(i);
+                    int y = yearOf(o);
+                    if (y == 0) continue;
+                    if (y < year) { boundary = true; break; }
+                    if (y > year) continue;
+                    JSONObject ud = o.optJSONObject("UserData");
+                    YearReview.Play p = new YearReview.Play(type, o.optString("Name"), y, ud == null ? 1 : Math.max(1, ud.optInt("PlayCount", 1)), o.optLong("RunTimeTicks") / 600_000_000L);
+                    p.id = o.optString("Id");
+                    p.album = o.optString("Album", null);
+                    p.albumId = o.optString("AlbumId", null);
+                    p.series = o.optString("SeriesName", null);
+                    p.artist = o.optString("AlbumArtist", null);
+                    if (p.artist == null || p.artist.isEmpty()) { JSONArray ar = o.optJSONArray("Artists"); p.artist = ar != null && ar.length() > 0 ? ar.optString(0) : null; }
+                    JSONArray gn = o.optJSONArray("Genres");
+                    for (int k = 0; gn != null && k < gn.length(); k++) p.genres.add(gn.optString(k));
+                    out.add(p);
+                }
+                if (boundary || a.length() < 500) break;
+            }
+        }
+        return out;
     }
 
     String cachedRow(String key) {
@@ -156,6 +277,80 @@ final class Jf {
         return out;
     }
 
+    /** Unwatched films with genres and running time, for "Filmabend" (one request, filtered on the TV: genre names differ per library). */
+    List<Item> unwatchedMovies() throws Exception {
+        return parse(http("GET", "/Items?userId=" + user() + "&IncludeItemTypes=Movie&Recursive=true&Filters=IsUnplayed&SortBy=Random&Limit=600"
+                + FIELDS.replace("RemoteTrailers", "RemoteTrailers,Genres"), null));
+    }
+
+    /** Synced lyrics of a track as raw JSON, or null (none, or the server answers 404). */
+    String lyrics(String audioId) {
+        try { return http("GET", "/Audio/" + audioId + "/Lyrics", null); } catch (Exception e) { return null; }
+    }
+
+    // ---- music videos (the music video channel)
+    /** Asks whether the library has any music video; the answer is kept in prefs for the menus. */
+    boolean refreshMusicVideos() {
+        try {
+            int n = new JSONObject(http("GET", "/Items?userId=" + user() + "&IncludeItemTypes=MusicVideo&Recursive=true&Limit=1&EnableImages=false", null)).optInt("TotalRecordCount");
+            prefs.edit().putInt("mvCount", n).apply();
+            return n > 0;
+        } catch (Exception e) { return hasMusicVideos(); }
+    }
+
+    boolean hasMusicVideos() { return prefs.getInt("mvCount", 0) > 0; }
+
+    /** All music videos (optionally of one genre) without pictures or user data: ids, title, artist, year. */
+    List<Item> musicVideos(String genre) throws Exception {
+        return parse(http("GET", "/Items?userId=" + user() + "&IncludeItemTypes=MusicVideo&Recursive=true&Limit=3000&EnableImages=false&EnableUserData=false"
+                + (genre == null || genre.isEmpty() ? "" : "&Genres=" + URLEncoder.encode(genre, "UTF-8")), null));
+    }
+
+    /** Genre names of the music videos, cached in prefs ("|"-separated). */
+    List<String> musicVideoGenres(boolean refresh) {
+        List<String> out = new ArrayList<>();
+        try {
+            if (refresh) {
+                JSONArray a = new JSONObject(http("GET", "/Genres?userId=" + user() + "&IncludeItemTypes=MusicVideo&SortBy=SortName", null)).optJSONArray("Items");
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; a != null && i < a.length(); i++) sb.append(i > 0 ? "|" : "").append(a.getJSONObject(i).optString("Name"));
+                prefs.edit().putString("mvGenres", sb.toString()).apply();
+            }
+        } catch (Exception ignored) {}
+        String g = prefs.getString("mvGenres", "");
+        if (!g.isEmpty()) out.addAll(java.util.Arrays.asList(g.split("[|]")));
+        return out;
+    }
+
+    /** Why this file will not play (null = try it): AV1 has no decoder on the Fire TV. */
+    String musicVideoProblem(String id) {
+        try {
+            JSONArray a = new JSONObject(http("GET", "/Items?userId=" + user() + "&Ids=" + id + "&Fields=MediaStreams&EnableImages=false", null)).optJSONArray("Items");
+            JSONArray ms = a == null || a.length() == 0 ? null : a.getJSONObject(0).optJSONArray("MediaStreams");
+            for (int i = 0; ms != null && i < ms.length(); i++) {
+                JSONObject s = ms.getJSONObject(i);
+                if ("Video".equals(s.optString("Type")) && "av1".equalsIgnoreCase(s.optString("Codec"))) return "AV1";
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    String directUrl(String videoId) { return server() + "/Videos/" + videoId + "/stream?static=true"; }
+
+
+    /** Server time estimate and the report age from a session's LastPlaybackCheckIn, for the lyrics clock. */
+    static long ageMs(String checkIn, long serverNowMs) {
+        try {
+            String s = checkIn.replace("Z", "");
+            int dot = s.indexOf('.');
+            String frac = dot < 0 ? "000" : (s.substring(dot + 1) + "000").substring(0, 3);
+            java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.ROOT);
+            f.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+            long t = f.parse(dot < 0 ? s : s.substring(0, dot)).getTime() + Integer.parseInt(frac);
+            return Math.max(0, Math.min(15_000, serverNowMs - t));
+        } catch (Exception e) { return 0; }
+    }
+
     void playPause(String sessionId) throws Exception { http("POST", "/Sessions/" + sessionId + "/Playing/PlayPause", null); }
 
     /** Stream URL of the first local trailer file of a movie/series, or null if the server has none. */
@@ -203,9 +398,13 @@ final class Jf {
         return true;
     }
 
+    /** Server clock minus ours (from the Date header of the last answer, second resolution). */
+    static volatile long serverSkew;
+
     String http(String method, String path, String body) throws Exception {
         if (server().isEmpty()) throw new Exception("no server");
         HttpURLConnection c = (HttpURLConnection) new URL(server() + path).openConnection();
+        c.setInstanceFollowRedirects(false); // Java would re-send Authorization (token) to wherever a redirect points
         c.setConnectTimeout(4000);
         c.setReadTimeout(8000);
         c.setRequestMethod(method);
@@ -219,6 +418,7 @@ final class Jf {
             c.setFixedLengthStreamingMode(0);
         }
         int code = c.getResponseCode();
+        if (c.getDate() > 0) { serverSkew = c.getDate() - System.currentTimeMillis(); }
         if (code == 401 && prefs.getString("token", null) != null && !path.startsWith("/QuickConnect")) {
             // A lone 401 can be a server restart or the reverse proxy. Only a 401 that is still there a minute
             // later means the token was really revoked; then log out.
@@ -234,7 +434,7 @@ final class Jf {
 
     // ---- Items
     static final class Item {
-        String id, name, type, series, seriesId, overview, artist, albumId, albumTag;
+        String id, name, type, series, seriesId, overview, artist, albumId, albumTag, caption;
         boolean isAlbum() { return "MusicAlbum".equals(type); }
         /** Music is square art: album, artist, track. */
         boolean isSquare() { return isAlbum() || "MusicArtist".equals(type) || "Audio".equals(type); }
@@ -245,6 +445,7 @@ final class Jf {
         String primaryTag, thumbTag, backdropTag, parentBackdropId, parentBackdropTag, parentThumbId, parentThumbTag, seriesPrimaryTag;
         String logoTag, parentLogoId, parentLogoTag, remoteTrailer;
         int localTrailers;
+        final List<String> genres = new ArrayList<>();
         JSONObject blurs;
         boolean isEpisode() { return "Episode".equals(type); }
         /** "S1 E2" (sep " "), "S1 · E2" (sep " · "); specials live in season 0 and are called "Extra". */
@@ -277,10 +478,17 @@ final class Jf {
         it.type = o.optString("Type");
         it.series = o.optString("SeriesName", null);
         it.artist = o.optString("AlbumArtist", null);
+        if (it.artist == null || it.artist.isEmpty()) { // music videos carry only "Artists"
+            JSONArray ar = o.optJSONArray("Artists");
+            it.artist = ar != null && ar.length() > 0 ? ar.optString(0) : it.artist;
+        }
+        JSONArray gn = o.optJSONArray("Genres");
+        for (int i = 0; gn != null && i < gn.length(); i++) it.genres.add(gn.optString(i));
         it.seriesId = o.optString("SeriesId", null);
         it.albumId = o.optString("AlbumId", null);
         it.albumTag = o.optString("AlbumPrimaryImageTag", null);
         it.overview = o.optString("Overview", "");
+        it.caption = o.optString("FfCaption", null);
         it.stars = o.optDouble("CommunityRating", 0);
         it.season = o.optInt("ParentIndexNumber");
         it.episode = o.optInt("IndexNumber");

@@ -18,7 +18,7 @@ import java.util.concurrent.Executors;
 
 /** Image loader: memory LRU + disk cache, RGB_565 decode, 3 worker threads. */
 final class Img {
-    static final LruCache<String, Bitmap> MEM = new LruCache<String, Bitmap>((int) (Runtime.getRuntime().maxMemory() / 6)) {
+    static final LruCache<String, Bitmap> MEM = new LruCache<String, Bitmap>(Trim.cap(Runtime.getRuntime().maxMemory())) {
         @Override protected int sizeOf(String k, Bitmap b) { return b.getByteCount(); }
     };
     // Background priority: decoding must never steal CPU from the UI thread's animations.
@@ -26,8 +26,11 @@ final class Img {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
         r.run();
     }));
+    static final ExecutorService PREVIEW = Executors.newSingleThreadExecutor(r -> new Thread(r, "ff-preview")); // BlurHash previews never wait behind downloads
     static final Handler MAIN = new Handler(Looper.getMainLooper());
     static final int MAX_DISK_FILES = 400; // shortcut: count-based trim, enough for a home screen's worth of art
+
+    static volatile boolean hidden; // nobody looks (Trim): nothing is cached in memory, nothing prefetched
 
     interface Done { void on(Bitmap b); }
 
@@ -90,12 +93,13 @@ final class Img {
     static void into(RoundImage v, Jf.Pic pic) {
         String url = pic.url;
         v.setTag(url);
+        v.hash = pic.hash;
         Bitmap hit = MEM.get(url);
         if (hit != null) { v.set(hit, false); return; }
         v.set(null, false);
         Bitmap blurHit = pic.hash == null ? null : BLURS.get(pic.hash);
         if (blurHit != null) v.set(blurHit, false);
-        else if (pic.hash != null) POOL.execute(() -> {
+        else if (pic.hash != null) PREVIEW.execute(() -> {
             Bitmap bl = blur(pic.hash);
             MAIN.post(() -> { if (bl != null && url.equals(v.getTag()) && v.cur == null) v.set(bl, false); });
         });
@@ -104,8 +108,35 @@ final class Img {
         });
     }
 
+    /** Like into, but nothing is loaded until reload: the card shows its preview (if decoded before) or a dark tile. */
+    static void later(RoundImage v, Jf.Pic pic) {
+        v.setTag(pic.url);
+        v.hash = pic.hash;
+        Bitmap hit = MEM.get(pic.url);
+        v.set(hit != null ? hit : pic.hash == null ? null : BLURS.get(pic.hash), false);
+        v.released = hit == null;
+    }
+
+    /** Brings a released picture back (crossfade from the preview). Cheap when there is nothing to do. */
+    static void reload(RoundImage v) {
+        if (!v.released || v.loading || !(v.getTag() instanceof String)) return;
+        String url = (String) v.getTag();
+        Bitmap hit = MEM.get(url);
+        if (hit != null) { v.set(hit, false); return; }
+        v.loading = true;
+        if (v.cur == null && v.hash != null) PREVIEW.execute(() -> {
+            Bitmap bl = blur(v.hash);
+            MAIN.post(() -> { if (bl != null && url.equals(v.getTag()) && v.cur == null) { v.set(bl, false); v.released = true; } });
+        });
+        get(v.getContext(), url, b -> {
+            v.loading = false;
+            if (!url.equals(v.getTag()) || !v.released) return;
+            if (b != null) v.set(b, v.cur != null); else v.released = false; // no such picture: not asked for again on every scroll step
+        });
+    }
+
     /** Loads into memory/disk cache only, so the next backdrop is ready before it is shown. */
-    static void prefetch(Context c, String url) { get(c, url, b -> {}); }
+    static void prefetch(Context c, String url) { if (!hidden) get(c, url, b -> {}); }
 
     // ---- BlurHash decoder (https://blurha.sh), 32x20 output, cached by hash.
     static final LruCache<String, Bitmap> BLURS = new LruCache<>(200);
@@ -166,7 +197,7 @@ final class Img {
         Context app = c.getApplicationContext();
         POOL.execute(() -> {
             Bitmap b = load(app, url);
-            if (b != null) MEM.put(url, b);
+            if (b != null && !hidden) MEM.put(url, b);
             MAIN.post(() -> done.on(b));
         });
     }

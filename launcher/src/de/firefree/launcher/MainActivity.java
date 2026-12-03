@@ -58,8 +58,7 @@ import org.json.JSONObject;
  */
 public class MainActivity extends Activity {
     static final int BG = 0xFF000000, INK = 0xFFF2F2F4, INK2 = 0xFFB0B0B8, TILE = 0xFF1C1C21;
-    static final String MAIN_APP = "org.moonfin.androidtv", JELLYFIN = "org.jellyfin.androidtv";
-    static final String[] DEFAULT_FAVS = {MAIN_APP, "org.smarttube.stable", "org.smarttube.beta"};
+    static final String[] DEFAULT_FAVS = {"org.smarttube.stable", "org.smarttube.beta"}; // behind the media app
     static final String SET = "com.amazon.tv.settings.v2";
     static final String[][] SETTINGS = {
         {"Netzwerk", "WLAN, Ethernet", ".tv.network.NetworkActivity"},
@@ -70,12 +69,12 @@ public class MainActivity extends Activity {
         // reachable through the full settings menu instead (ACTION_SETTINGS tile).
         {"Alle Einstellungen", "Bild, Ton, Konto", null},
     };
-    static final String[] JF_ROWS = {"resume", "next", "latest", "suggest", "wheel", "fav", "musicRecent", "musicTop", "music", "upcoming"};
-    static final String[] POSTER_ROWS = {"latest", "upcoming", "suggest", "fav", "musicRecent", "musicTop", "music"};
+    static final String[] JF_ROWS = {"resume", "next", "latest", "suggest", "wheel", "fav", "musicRecent", "musicTop", "music", "upcoming", "sets"};
+    static final String[] POSTER_ROWS = {"latest", "upcoming", "suggest", "sets", "fav", "musicRecent", "musicTop", "music"};
     // choices of the "Startseite" settings; the pref stores the index, the defaults are the old fixed values
     static final int[] WHEEL_N = {4, 8, 12}, ROTATE_S = {5, 8, 12, 20}, TRAILER_S = {3, 5, 6, 8}, SHUFFLE_MIN = {15, 30, 60, 0};
     static final int[] AMBIENT_MIN = {0, 2, 5, 10, 30}, SLEEP_MIN = {0, 15, 30, 45, 60, 90};
-    static final String[] GOTO_APPS = {null, MAIN_APP, "org.smarttube.stable", "last"}; // "Nach dem Einschalten": index = pref "bootApp"
+    static final String[] GOTO_APPS = {null, "media", "org.smarttube.stable", "last"}; // "Nach dem Einschalten": index = pref "bootApp"
     static final float[] TRAILER_VOL = {0f, .3f, .6f}, THEME_VOL = {.2f, .35f, .6f};
     static final DecelerateInterpolator EASE = new DecelerateInterpolator(1.6f);
     static final float APPS_SMALL = .8f; // apps row while a trailer plays
@@ -88,6 +87,7 @@ public class MainActivity extends Activity {
     final Map<String, Section> sections = new LinkedHashMap<>();
     Jf jf;
     SharedPreferences prefs;
+    PinLock pin;
     long lastRefresh;
     String appsSignature = "";
 
@@ -96,7 +96,7 @@ public class MainActivity extends Activity {
     String bgKey;
     int appW, wideW, fifthW, posterW, cardH, videoW, videoH;
     // featured order: reshuffled at start and after 30 min away from the home screen (a launcher rarely restarts)
-    long shuffleSeed = System.nanoTime(), lastShuffle = System.currentTimeMillis(), lastSuggest;
+    long shuffleSeed = System.nanoTime(), lastShuffle = System.currentTimeMillis(), lastSuggest, lastSets;
     LinearLayout heroText, dots;
     ImageView heroLogo;
     TextView sleepChip, pageSleepChip;
@@ -111,6 +111,96 @@ public class MainActivity extends Activity {
     List<Jf.Item> featured = new ArrayList<>();
     int featuredIndex;
     boolean rotating;
+
+    // ------------------------------------------------------------------ time of day, update hint
+
+    View todDim;
+
+    int todPhase() { return pref("tod", 0) == 1 ? TimeOfDay.phase(java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)) : TimeOfDay.DAY; }
+    boolean night() { return todPhase() == TimeOfDay.NIGHT; }
+
+    /** Dims at night and orders the movable rows by the hour. Called when the home screen is entered, never while a movable row holds the focus. */
+    void applyTimeOfDay(boolean animate) {
+        int ph = todPhase();
+        float a = ph == TimeOfDay.NIGHT ? .24f : 0f;
+        if (animate && motionAllowed()) todDim.animate().alpha(a).setDuration(900).setInterpolator(EASE).start(); else todDim.setAlpha(a);
+        if (ph == TimeOfDay.NIGHT && player != null) try { player.setVolume(0f, 0f); } catch (Exception ignored) {}
+        Section fs = sectionOf(getCurrentFocus());
+        if (fs != null && TimeOfDay.BASE.contains(keyOf(fs))) return; // not under the user's focus: next time
+        List<String> want = TimeOfDay.order(ph);
+        int from = page.indexOfChild(sections.get("now").view) + 1;
+        boolean same = true;
+        for (int i = 0; i < want.size() && same; i++) same = page.getChildAt(from + i) == sections.get(want.get(i)).view;
+        if (same) return;
+        for (String k : want) page.removeView(sections.get(k).view);
+        for (int i = 0; i < want.size(); i++) page.addView(sections.get(want.get(i)).view, from + i);
+    }
+
+    String keyOf(Section s) {
+        for (Map.Entry<String, Section> e : sections.entrySet()) if (e.getValue() == s) return e.getKey();
+        return "";
+    }
+
+    String ownVersion() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception e) { return ""; }
+    }
+
+    long ownCode() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode; } catch (Exception e) { return 0; }
+    }
+
+    /** Once a day (off switch: Einstellungen > Fire Free): looks at the public release and, if set, your own server. Downloads nothing. */
+    void checkUpdate() {
+        String srv = jf.server();
+        net.execute(() -> Svc.find(prefs, srv)); // resumed again and again: a remembered address costs nothing
+        if (pref("updCheck", 0) != 0 || System.currentTimeMillis() - prefs.getLong("updAt", 0) < 24 * 3600_000L) return;
+        prefs.edit().putLong("updAt", System.currentTimeMillis()).apply();
+        Context app = getApplicationContext();
+        net.execute(() -> Updater.find(app, prefs));
+    }
+
+    // ---- "Update" row (Einstellungen > Fire Free); state lives here because refreshPage rebuilds the rows
+    String updValue, updDesc;
+    boolean updBusy;
+    TextView updView;
+
+    void updState(String v, String d, boolean busy) {
+        ui.post(() -> {
+            boolean rebuild = busy != updBusy || !java.util.Objects.equals(d, updDesc);
+            updValue = v;
+            updDesc = d;
+            updBusy = busy;
+            if (rebuild && "settings".equals(currentPage)) refreshPage();
+            else if (updView != null) updView.setText(v);
+        });
+    }
+
+    boolean updAvailable() { return prefs.getLong("updCode", 0) > ownCode() && !prefs.getString("updNext", "").isEmpty(); }
+
+    View updateRow() {
+        String v = updValue != null ? updValue : updAvailable() ? "Update auf " + prefs.getString("updNext", "") + " verfügbar" : "Version " + ownVersion();
+        View r = setRow("Update", v, updDesc, () -> {
+            if (updBusy) return;
+            updValue = null;
+            updDesc = null;
+            if (!updAvailable()) { Updater.check(this, prefs, this::updState); return; }
+            Runnable go = () -> { updBusy = true; Updater.install(this, prefs, this::updState); };
+            if (hasPin()) askPin("PIN", go); else go.run(); // like the other locked settings: the PIN, when one is set
+        });
+        updView = (TextView) ((ViewGroup) r).getChildAt(1);
+        return r;
+    }
+
+    /** Right after a start: tell that an update went in, drop leftovers of an earlier download or unanswered install. */
+    void updateStartup() {
+        Updater.hook = this::updState; // cleared in onDestroy
+        long from = prefs.getLong("updFrom", 0);
+        if (from > 0) {
+            prefs.edit().remove("updFrom").apply();
+            if (ownCode() > from) toast("Fire Free ist jetzt auf Version " + ownVersion());
+        }
+        new Thread(() -> Updater.cleanup(getApplicationContext())).start();
+    }
 
     // ------------------------------------------------------------------ lifecycle
 
@@ -127,17 +217,35 @@ public class MainActivity extends Activity {
         posterW = (avail + gap) / 8 - gap;
         jf = new Jf(this);
         prefs = getSharedPreferences("ui", MODE_PRIVATE);
+        pin = new PinLock(new PinLock.Store() {
+            public String get(String k) { return prefs.getString(k.equals("pin") ? "pin" : "pl_" + k, null); }
+            public void put(String k, String v) { prefs.edit().putString(k.equals("pin") ? "pin" : "pl_" + k, v).apply(); }
+            public void remove(String k) { prefs.edit().remove(k.equals("pin") ? "pin" : "pl_" + k).apply(); }
+        }, new PinLock.Clock() {
+            public long elapsed() { return SystemClock.elapsedRealtime(); }
+            public long boot() { return android.provider.Settings.Global.getInt(getContentResolver(), "boot_count", 0); }
+        }, Img::sha1);
         buildUi();
+        updateStartup();
+        ui.postDelayed(MainActivity::deepGc, 8000); // baking the app tiles opened every app's resources (~25 MB of native heap)
         bootPending = SystemClock.elapsedRealtime() < 180_000; // the TV was just switched on: "Nach dem Einschalten" may open an app
         if (jf.connected()) for (String k : JF_ROWS) rowJson.put(k, jf.cachedRow(k));
         applyJellyfin();
+        checkReview();
         // screen off (sleep, TV off): waking up starts at the top of the home screen, like the Fire TV home
         registerReceiver(new android.content.BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent i) { screenWasOff = true; hideAmbient(); }
         }, new android.content.IntentFilter(Intent.ACTION_SCREEN_OFF));
+        android.content.IntentFilter pf = new android.content.IntentFilter(Intent.ACTION_PACKAGE_ADDED);
+        pf.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        pf.addDataScheme("package");
+        registerReceiver(packages = new android.content.BroadcastReceiver() { // app installed/removed while home is open (hidden: onResume does it)
+            @Override public void onReceive(Context c, Intent i) { if (resumed) loadApps(); }
+        }, pf);
     }
 
     boolean screenWasOff;
+    android.content.BroadcastReceiver packages;
 
     // reshuffle the wheel and refetch all rows incl. suggestions/music (ignores the 6 h guard)
     void fullRefresh(String why) {
@@ -148,6 +256,7 @@ public class MainActivity extends Activity {
         heroCurrent = null;
         featuredIndex = 0;
         lastSuggest = 0;
+        lastSets = 0;
         if (jf.connected()) refreshJellyfin();
         applyJellyfin("state");
     }
@@ -174,6 +283,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (detail != null) detail.resume();
         wxAnim();
         new Thread(() -> HomeService.ensureEnabled(getApplicationContext())).start(); // also here; may pause briefly, never on the UI thread
         if (!sleepAmbient && (screenWasOff || bootPending)) openAfterWake();
@@ -199,6 +309,8 @@ public class MainActivity extends Activity {
         lastRx = -1;
         netTick.run();
         loadApps();
+        applyTimeOfDay(false);
+        checkUpdate();
         if (jf.connected() && System.currentTimeMillis() - lastRefresh > 60_000) refreshJellyfin();
         if (screenWasOff) { // woken up: start position (first tile, top, no page open)
             screenWasOff = false;
@@ -211,10 +323,157 @@ public class MainActivity extends Activity {
         ui.post(() -> onFocus(getCurrentFocus())); // initial focus is set before our listener sees it
     }
 
+    // ---- memory: while the launcher is hidden (a film plays in Moonfin) it holds no pictures; the disk cache brings them back
+    boolean started, memFreed;
+    String bgRestore;
+    final Runnable freeRun = this::freeMemory;
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        started = true;
+        ui.removeCallbacks(freeRun);
+        ui.removeCallbacks(gpuPurge);
+        ui.postDelayed(gpuPurge, 10_000);
+        if (memFreed) restoreMemory();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        started = false;
+        stoppedAt = SystemClock.elapsedRealtime();
+        ui.removeCallbacks(freeRun);
+        ui.postDelayed(freeRun, Trim.HIDE_DELAY_MS);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        int d = Trim.decide(level, started);
+        if (d == Trim.FULL) { ui.removeCallbacks(freeRun); freeMemory(); }
+        else if (d == Trim.SOFT) Img.MEM.trimToSize(Img.MEM.maxSize() / 4);
+    }
+
+    @Override
+    protected void onDestroy() {
+        ui.removeCallbacks(freeRun);
+        ui.removeCallbacks(gpuPurge);
+        unregisterReceiver(packages);
+        if (Updater.hook != null) Updater.hook = null; // static: must not keep this activity alive
+        super.onDestroy();
+    }
+
+    void collect(View v, List<RoundImage> out) {
+        if (v instanceof RoundImage) out.add((RoundImage) v);
+        else if (v instanceof ViewGroup) { ViewGroup g = (ViewGroup) v; for (int i = 0; i < g.getChildCount(); i++) collect(g.getChildAt(i), out); }
+    }
+
+    /** Twice: the first run only finds what finalizers (other apps' icon resources, shaders) still have to let go. */
+    static void deepGc() {
+        new Thread(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            System.gc();
+            System.runFinalization();
+            SystemClock.sleep(1500);
+            System.gc();
+        }).start();
+    }
+
+    void freeMemory() {
+        if (started || resumed) return;
+        int n = 0;
+        List<RoundImage> all = new ArrayList<>();
+        collect(getWindow().getDecorView(), all);
+        for (RoundImage r : all) if (r.release()) n++; // app tiles stay (no url to reload them from, 4 MB in all): home looks complete at once
+        for (String k : new ArrayList<>(pageBodies.keySet())) if (!k.equals(currentPage) || !pageOpen()) dropPage(k); // rebuilt when opened
+        if (bgKey != null && bgKey.endsWith("|s")) { // the baked backdrop (1280x720) comes back from the disk cache
+            bgRestore = bgKey.substring(0, bgKey.length() - 2);
+            bg[1 - bgFront].setImageDrawable(null);
+            Drawable d = bg[bgFront].getDrawable();
+            Bitmap full = d instanceof android.graphics.drawable.BitmapDrawable ? ((android.graphics.drawable.BitmapDrawable) d).getBitmap() : null;
+            bg[bgFront].setImageDrawable(full == null ? null : bd(Bitmap.createScaledBitmap(full, 320, 180, true))); // a small stand-in until the real one is back: never a black backdrop
+            bgKey = null;
+            bgAccentKey = null;
+            n += 2;
+        }
+        Img.hidden = true;
+        cardInfo.evictAll();
+        Img.MEM.evictAll();
+        memFreed = true;
+        android.util.Log.i("FireFree", "speicher frei: " + n + " Bitmaps");
+        deepGc();
+        trailerBox.removeView(trailerView); // gives its video buffers back (the player is gone since onPause)
+    }
+
+    /**
+     * The renderer hoards textures (measured 95 MB after scrolling the rows once; 45 MB of GL at rest) and only drops what was
+     * unused for 30 s when a renderer ends. (As an accessibility service this process never gets the system's UI_HIDDEN trim.)
+     * So: every 10 s a 16x16 frame into nowhere, never while keys are pressed, until 50 s after the screen was left.
+     */
+    final Runnable gpuPurge = this::purgeGpu;
+    long stoppedAt;
+
+    void purgeGpu() {
+        if (android.os.Build.VERSION.SDK_INT < 29) return;
+        long now = SystemClock.elapsedRealtime();
+        if (started || now - stoppedAt < 50_000) ui.postDelayed(gpuPurge, 10_000);
+        if (started && now - lastInput < 2000) return;
+        android.media.ImageReader ir = android.media.ImageReader.newInstance(16, 16, android.graphics.PixelFormat.RGBA_8888, 2);
+        android.graphics.HardwareRenderer hr = new android.graphics.HardwareRenderer();
+        android.graphics.RenderNode n = new android.graphics.RenderNode("x");
+        n.setPosition(0, 0, 16, 16);
+        n.beginRecording().drawColor(0xFF000000);
+        n.endRecording();
+        hr.setContentRoot(n);
+        hr.setSurface(ir.getSurface());
+        hr.createRenderRequest().syncAndDraw();
+        hr.destroy();
+        ir.close();
+    }
+
+    /** Back on screen: backdrop first, then the visible pictures, then the rest; each fades in from the disk cache. */
+    void restoreMemory() {
+        memFreed = false;
+        Img.hidden = false;
+        if (trailerView.getParent() == null) trailerBox.addView(trailerView, 0, new FrameLayout.LayoutParams(-1, -1));
+        if (bgRestore != null) {
+            String u = bgRestore;
+            bgRestore = null;
+            backdropPic(new Jf.Pic(u, null));
+        }
+        windowRun.run(); // home rows: only what is on or near the screen
+        List<RoundImage> all = new ArrayList<>();
+        collect(getWindow().getDecorView(), all);
+        for (RoundImage r : all) if (r.released && sectionOf(r) == null) Img.reload(r); // open page, detail, quiet screen
+    }
+
+    /** Home rows hold pictures only near the screen: loaded one screen ahead, dropped two screens away (the BlurHash preview stays). */
+    final Runnable windowRun = () -> {
+        if (Img.hidden) return;
+        int h = scroller.getHeight(), w = scroller.getWidth(), y = scroller.getScrollY();
+        if (h == 0) return;
+        for (Section s : sections.values()) {
+            if (s.view.getVisibility() != View.VISIBLE) continue;
+            int top = s.view.getTop() - y, bottom = s.view.getBottom() - y, x = ((View) s.items.getParent()).getScrollX();
+            for (int i = 0; i < s.items.getChildCount(); i++) {
+                View card = s.items.getChildAt(i);
+                View pic = card instanceof ViewGroup ? ((ViewGroup) card).getChildAt(0) : null;
+                if (!(pic instanceof RoundImage)) continue;
+                int cl = card.getLeft() - x, cr = card.getRight() - x;
+                if (top < 2 * h && bottom > -h && cl < w * 1.5f && cr > -w / 2) Img.reload((RoundImage) pic);
+                else if (top > 3 * h || bottom < -2 * h || cl > w * 2.5f || cr < -w * 1.5f) ((RoundImage) pic).release();
+            }
+        }
+    };
+
+    void windowSoon() { ui.removeCallbacks(windowRun); ui.post(windowRun); }
+
     @Override
     protected void onPause() {
         super.onPause();
         resumed = false;
+        foldCard(false);
         wxAnim();
         ui.removeCallbacks(autoRefresh);
         ui.removeCallbacks(nowTick);
@@ -228,6 +487,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(trailerStart);
         stopTrailer();
         stopTheme();
+        if (detail != null) detail.pause(); // an open detail page stays; only its trailer stops
     }
 
     @Override
@@ -241,10 +501,13 @@ public class MainActivity extends Activity {
         // a real Home press resets to the start; a bounce back from Amazon's settings keeps the open page
         if (!i.getBooleanExtra("homeKey", true)) return;
         closePanel(panel, false);
+        closeDetail(false);
+        closeReview(false);
         stopTrailer(); // also ends a held-open big view: it folds back cleanly
         closePage();
         Section apps = sections.get("apps");
         if (apps != null) apps.lastIndex = 0;
+        applyTimeOfDay(true);
         focusHome();
     }
 
@@ -254,12 +517,37 @@ public class MainActivity extends Activity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         lastInput = SystemClock.elapsedRealtime();
-        if (ambientOn || (e.getAction() == KeyEvent.ACTION_UP && lastInput - ambientClosed < 1000)) { // first key only closes the idle screen
-            if (ambientOn && e.getAction() == KeyEvent.ACTION_DOWN) hideAmbient();
+        if (e.getAction() == KeyEvent.ACTION_DOWN) foldCard(true);
+        if (ambientOn && panel == null) { // the quiet screen decides on its own (QuietKeys); whatever goes wrong in there, the screen is left
+            try { return ambKey(e); }
+            catch (RuntimeException x) {
+                android.util.Log.w("FireFree", "quiet key: " + x);
+                try { ambKeys.reset(); hideAmbient(); } catch (RuntimeException y) { ambientOn = false; homeRoot().setAlpha(1f); ambient.setVisibility(View.GONE); }
+                return true;
+            }
+        }
+        if (e.getAction() == KeyEvent.ACTION_UP && lastInput - ambientClosed < 1000) return true; // the key that just left the quiet screen
+        if (panel != null) return panelKey(e);
+        if (review != null) { // the year review: Back leaves, left/right move, nothing else reaches the home screen
+            int rk = e.getKeyCode();
+            if (rk == KeyEvent.KEYCODE_BACK) { if (e.getAction() == KeyEvent.ACTION_UP) closeReview(true); return true; }
+            if (e.getAction() == KeyEvent.ACTION_DOWN) review.key(rk);
             return true;
         }
-        if (panel != null) return panelKey(e);
-        if (trailerOn && e.getAction() == KeyEvent.ACTION_DOWN) { // like Amazon: any key ends the trailer and still does its job
+        if (detail != null) { // the detail page: Back steps back / closes, every other key is plain focus movement inside it
+            if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (e.getAction() == KeyEvent.ACTION_UP && detail.back()) {
+                    boolean quiet = ambReturn; // opened from a quiet-screen card: back to the quiet screen, same card
+                    int qi = ambReturnIdx;
+                    closeDetail(true);
+                    if (quiet) ambRestore(qi);
+                }
+                return true;
+            }
+            return super.dispatchKeyEvent(e);
+        }
+        boolean browse = (e.getKeyCode() == KeyEvent.KEYCODE_DPAD_LEFT || e.getKeyCode() == KeyEvent.KEYCODE_DPAD_RIGHT) && getCurrentFocus() == heroSpace && !pageOpen(); // wheelKey keeps the big view open
+        if (trailerOn && !browse && e.getAction() == KeyEvent.ACTION_DOWN) { // like Amazon: any key ends the trailer and still does its job
             stopTrailer();
             if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) return true;
         }
@@ -278,9 +566,23 @@ public class MainActivity extends Activity {
         }
         View f = getCurrentFocus();
         if (f != null && f == heroSpace && !pageOpen() && wheelKey(k, e.getAction())) return true;
+        if (pageOpen() && f != null && f.getParent() != pagePill && (k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            // nothing beside a full-width row: left/right stay put instead of jumping to the menu's home icon (which closes the page)
+            boolean left = k == KeyEvent.KEYCODE_DPAD_LEFT;
+            boolean caret = f instanceof EditText && (left ? ((EditText) f).getSelectionStart() > 0 : ((EditText) f).getSelectionEnd() < ((EditText) f).length());
+            if (!caret) {
+                View n = f.focusSearch(left ? View.FOCUS_LEFT : View.FOCUS_RIGHT);
+                if (n == null || n.getParent() == pagePill) return true;
+            }
+        }
         if (k == KeyEvent.KEYCODE_DPAD_DOWN && e.getAction() == KeyEvent.ACTION_DOWN && f != null && f.getParent() == homePill && !pageOpen()) {
             focusRow(sections.get("apps")); // menu -> first row; the wheel is only reached by going up from there
             return true;
+        }
+        Section row = pageOpen() ? null : sectionOf(f);
+        if (row != null && e.getAction() == KeyEvent.ACTION_DOWN && (k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            View n = f.focusSearch(k == KeyEvent.KEYCODE_DPAD_LEFT ? View.FOCUS_LEFT : View.FOCUS_RIGHT);
+            if (n == null || sectionOf(n) != row) return true; // the row ends here: never slip into another row
         }
         if ((k == KeyEvent.KEYCODE_DPAD_DOWN || k == KeyEvent.KEYCODE_DPAD_UP) && e.getAction() == KeyEvent.ACTION_DOWN) {
             if (moveRow(k == KeyEvent.KEYCODE_DPAD_DOWN)) return true;
@@ -320,14 +622,22 @@ public class MainActivity extends Activity {
         scroller.setOutlineProvider(null);
         page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
+        page.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> { // rows rebuilt: load what is near
+            windowSoon();
+            if (b - t == ob - ot || ob == ot) return;
+            ui.post(() -> { // a row came or went above (e.g. "Jetzt läuft" ended): the focused row stays in place
+                Section s = sectionOf(getCurrentFocus());
+                if (s != null && resumed && !pageOpen() && !bigOpen) scrollTo(scrollFor(s));
+            });
+        });
         page.setClipChildren(false);
-        page.setPadding(0, 0, 0, (int) (H * .55)); // lets the last row scroll up
+        page.setPadding(0, 0, 0, dp(22)); // with the row's own 18 dp: the last row rests 40 dp above the edge, the page ends there
         scroller.addView(page);
         // Trailer window like Amazon: 16:9 at the top right where the backdrop's art is, faded into black at the
         // left and bottom, so logo, apps and rows stay visible. Box alpha 0 = not drawn at all while idle.
         // Big from the start (full width) and never scaled: scaling a video view softens it. The "unfold" only
         // slides the rows away to reveal more of it.
-        int tw = (int) (getResources().getDisplayMetrics().widthPixels), th = tw * 9 / 16; // full width: the video runs edge to edge, the left fade keeps logo and text readable
+        int tw = (int) (getResources().getDisplayMetrics().widthPixels), th = tw * 9 / 16; // full width: the video runs edge to edge, only symmetric shades (top, bottom): a left one read as a lopsided black bar
         trailerBox = new FrameLayout(this);
         trailerBox.setAlpha(0f);
         trailerBox.setTranslationZ(2);
@@ -335,19 +645,15 @@ public class MainActivity extends Activity {
         trailerView = new android.view.TextureView(this);
         trailerView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> centerCrop(videoW, videoH));
         trailerBox.addView(trailerView, new FrameLayout.LayoutParams(-1, -1));
-        View tl = new View(this);
-        // long, four-stop fades: the video melts into the black instead of ending at a visible edge
-        tl.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[] {0xF0000000, 0xA0000000, 0x40000000, 0x00000000})); // soft: video stays visible behind the logo, text stays readable
-        trailerBox.addView(tl, new FrameLayout.LayoutParams((int) (tw * .42f), -1, Gravity.START));
         View tt = new View(this); // top shade over the video: the same curve as the one baked into every backdrop
         GradientDrawable tg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, Img.TOP_SHADE);
         tg.setDither(true);
         tt.setBackground(tg);
         trailerBox.addView(tt, new FrameLayout.LayoutParams(-1, dp(Img.TOP_SHADE_DP), Gravity.TOP));
         View tb = new View(this);
-        // short and never fully black: a tall shade ending in solid black read as a black bar under the video
-        tb.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xB0000000, 0x70000000, 0x20000000, 0x00000000}));
-        trailerBox.addView(tb, new FrameLayout.LayoutParams(-1, (int) (th * .28f), Gravity.BOTTOM));
+        // full width, eased, never fully black: carries logo, meta line and apps on any picture
+        tb.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xE0000000, 0xC4000000, 0x8C000000, 0x3C000000, 0x00000000}));
+        trailerBox.addView(tb, new FrameLayout.LayoutParams(-1, (int) (th * .5f), Gravity.BOTTOM));
         root.addView(trailerBox, new FrameLayout.LayoutParams(tw, th, Gravity.TOP | Gravity.END));
         root.addView(scroller, new FrameLayout.LayoutParams(-1, -1));
 
@@ -370,10 +676,11 @@ public class MainActivity extends Activity {
         heroSpace.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> follow.run());
         scroller.setOnScrollChangeListener((v, x, y, ox, oy) -> {
             follow.run();
+            if (y / dp(80) != oy / dp(80)) windowSoon();
             boolean seen = y < dp(74);
             if (seen != homeBarVisible) { homeBarVisible = seen; wxAnim(); } // only when crossing the bar's edge
         });
-        for (String k : new String[] {"apps", "ctx", "now", "fav", "latest", "upcoming", "suggest", "musicRecent", "musicTop", "music"}) { // settings: own page via the top button
+        for (String k : new String[] {"apps", "ctx", "now", "fav", "latest", "upcoming", "suggest", "sets", "musicRecent", "musicTop", "music", "mv"}) { // settings: own page via the top button
             Section s = new Section(k);
             sections.put(k, s);
             page.addView(s.view);
@@ -385,14 +692,24 @@ public class MainActivity extends Activity {
         sections.get("now").view.setVisibility(View.GONE);
         sections.get("suggest").label.setText("Vorschläge für dich");
         sections.get("fav").label.setText("Merkliste");
+        sections.get("sets").label.setText("Filmreihen");
         sections.get("musicRecent").label.setText("Zuletzt gehört");
         sections.get("musicTop").label.setText("Oft gehört");
         sections.get("music").label.setText("Musik für dich");
+        sections.get("mv").label.setText("Musikvideos");
+        sections.get("mv").view.setVisibility(View.GONE);
         pageLayer = new FrameLayout(this); // full pages (search, apps, settings) open on top of the home screen
         pageLayer.setTranslationZ(8);
         pageLayer.setOutlineProvider(null);
+        pageLayer.addView(Aurora.live(this, motionAllowed()), Aurora.liveSize(this)); // the quiet screen's moving light fields behind every page
         pageLayer.setVisibility(View.GONE);
         root.addView(pageLayer, new FrameLayout.LayoutParams(-1, -1));
+        todDim = new View(this); // night: everything on the home screen a little darker; one translucent quad, under the pages
+        todDim.setBackgroundColor(0xFF000000);
+        todDim.setAlpha(0f);
+        todDim.setTranslationZ(7);
+        todDim.setOutlineProvider(null);
+        root.addView(todDim, root.indexOfChild(pageLayer), new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
 
         root.getViewTreeObserver().addOnGlobalFocusChangeListener((o, n) -> onFocus(n));
@@ -573,6 +890,10 @@ public class MainActivity extends Activity {
         ltr.topMargin = dp(14);
         heroText.addView(track, ltr); // right under the meta line; the description below fades out while it runs
         progressTrack = track;
+        track.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> { if (t != ot || b != ob) keepBigShift(); });
+        for (View pv : new View[] {heroLogo, title}) {
+            pv.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> { v.setPivotX(0); v.setPivotY(b - t); }); // scale around the bottom-left corner whatever the size
+        }
         heroText.addView(overview);
         dots.setPadding(0, dp(18), 0, 0);
         dots.setAlpha(DOTS_IDLE);
@@ -601,6 +922,7 @@ public class MainActivity extends Activity {
             hs.setClipChildren(false);
             hs.setClipToPadding(false);
             hs.setPadding(dp(56), dp(10), dp(56), dp(18));
+            hs.setOnScrollChangeListener((v, x, y, ox, oy) -> { if (x / dp(80) != ox / dp(80)) windowSoon(); });
             items = new LinearLayout(MainActivity.this);
             items.setClipChildren(false);
             hs.addView(items);
@@ -619,7 +941,7 @@ public class MainActivity extends Activity {
         if (s.items.getChildCount() > 0) s.items.getChildAt(Math.min(s.lastIndex, s.items.getChildCount() - 1)).requestFocus();
     }
 
-    /** Remote on the focused wheel: left/right browse, OK opens in Moonfin, up to the menu, down to the first row. */
+    /** Remote on the focused wheel: left/right browse, OK opens the title, up to the menu, down to the first row. */
     boolean wheelKey(int k, int action) {
         boolean down = action == KeyEvent.ACTION_DOWN;
         switch (k) {
@@ -644,7 +966,7 @@ public class MainActivity extends Activity {
                 return true;
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
-                if (!down && heroCurrent != null) openInJellyfin(heroCurrent);
+                if (!down && heroCurrent != null) openTitle(heroCurrent);
                 return true;
             case KeyEvent.KEYCODE_DPAD_UP:
                 if (down && homePill != null) homePill.getChildAt(0).requestFocus();
@@ -672,8 +994,11 @@ public class MainActivity extends Activity {
         Section cur = sectionOf(f);
         if (cur == null) return false; // nav bar: default focus search
         List<Section> vis = new ArrayList<>();
-        for (Section s : sections.values())
+        for (int c = 0; c < page.getChildCount(); c++) { // page order (the time-of-day home may have moved rows)
+            if (!(page.getChildAt(c).getTag() instanceof Section)) continue; // nav bar and wheel space are in `page` too, without a Section
+            Section s = (Section) page.getChildAt(c).getTag();
             if (s.view.getVisibility() == View.VISIBLE && s.items.getChildCount() > 0) vis.add(s); // alpha may be mid-fade (trailer)
+        }
         int i = vis.indexOf(cur) + (down ? 1 : -1);
         if (i < 0) { // above the first row: the suggestion wheel (if there is one), else the nav bar
             if (jf.connected() && !featured.isEmpty()) { heroSpace.requestFocus(); return true; }
@@ -684,6 +1009,13 @@ public class MainActivity extends Activity {
         verticalMove = true;
         next.items.getChildAt(Math.min(next.lastIndex, next.items.getChildCount() - 1)).requestFocus();
         return true;
+    }
+
+    /** Continue row: just enough that it is fully on screen; deeper rows: row at the top (scrollTo stops at the page's end). */
+    int scrollFor(Section s) {
+        if (s == null || s == sections.get("apps")) return 0;
+        if (s == sections.get("ctx") || s == sections.get("now")) return Math.max(0, s.view.getBottom() + dp(16) - getResources().getDisplayMetrics().heightPixels);
+        return s.view.getTop() - dp(56);
     }
 
     void onFocus(View v) {
@@ -697,9 +1029,7 @@ public class MainActivity extends Activity {
         Section apps = sections.get("apps"), ctx = sections.get("ctx"), now = sections.get("now");
         // Top block (apps + continue row) keeps the hero visible; deeper rows scroll up and dim the backdrop.
         boolean top = s == null || s == apps || s == ctx || s == now;
-        int H = getResources().getDisplayMetrics().heightPixels;
-        // continue row: slide up just enough that it is fully on screen; deeper rows: row at the top
-        scrollTo(s == ctx || s == now ? Math.max(0, s.view.getBottom() + dp(16) - H) : top ? 0 : s.view.getTop() - dp(56));
+        scrollTo(scrollFor(s));
         setBackdropDim(top ? 1f : .35f);
         // The continue row belongs to Moonfin/Jellyfin: hide it softly while another app tile is focused.
         boolean appTile = s == apps && v.getTag() instanceof ResolveInfo;
@@ -723,7 +1053,8 @@ public class MainActivity extends Activity {
 
     void scrollTo(int y) {
         if (scrollAnim != null) scrollAnim.cancel();
-        scrollAnim = ValueAnimator.ofInt(scroller.getScrollY(), Math.max(0, y));
+        int end = Math.max(0, page.getHeight() - scroller.getHeight()); // the page's real end, so the glide eases out there instead of stopping dead
+        scrollAnim = ValueAnimator.ofInt(scroller.getScrollY(), Math.max(0, page.getHeight() == 0 ? y : Math.min(y, end)));
         scrollAnim.setDuration(380);
         scrollAnim.setInterpolator(EASE);
         scrollAnim.addUpdateListener(a -> scroller.scrollTo(0, (int) a.getAnimatedValue()));
@@ -760,6 +1091,25 @@ public class MainActivity extends Activity {
         in.animate().alpha(dim).scaleX(1f).scaleY(1f).setDuration(600).setInterpolator(EASE).start();
         ui.postDelayed(() -> { if (bg[1 - bgFront] == out) out.setAlpha(0f); }, 650);
         bgFront = 1 - bgFront;
+        applyAccent(d, key);
+    }
+
+    String bgAccentKey;
+
+    /** Accent from the backdrop: sampled off the UI thread, cached per picture, then the nav and Aurora glide to it. */
+    void applyAccent(Drawable d, String key) {
+        if (pref("accentImg", 0) != 0 || !(d instanceof android.graphics.drawable.BitmapDrawable) || key == null) return;
+        boolean preview = key.endsWith("#"); // the blurred first look: used, but not remembered
+        String ck = preview ? null : key;
+        if (key.equals(bgAccentKey)) return;
+        bgAccentKey = key;
+        int[] hit = ck == null ? null : Accent.cached(ck);
+        if (hit != null) { Accent.glideTo(hit, motionAllowed()); return; }
+        Bitmap bm = ((android.graphics.drawable.BitmapDrawable) d).getBitmap();
+        Img.POOL.execute(() -> {
+            int[] c = Accent.pick(ck, bm);
+            ui.post(() -> { if (key.equals(bgAccentKey) && pref("accentImg", 0) == 0) Accent.glideTo(c, motionAllowed()); });
+        });
     }
 
     String wantedBg;
@@ -780,36 +1130,39 @@ public class MainActivity extends Activity {
             Bitmap s = Img.scrim(blur, 320, 180);
             ui.post(() -> { if (k.equals(wantedBg) && !k.equals(bgKey)) backdrop(p.url + "#", bd(s)); });
         });
-        bakeBackdrop(p, () -> { if (k.equals(wantedBg)) backdrop(k, bd(Img.MEM.get(k))); });
+        bakeBackdrop(p, b -> { if (k.equals(wantedBg)) backdrop(k, bd(b)); });
     }
 
     /** Download + bake (scrim) off the main thread into the memory cache; then run `done` on the main thread. */
-    void bakeBackdrop(Jf.Pic p, Runnable done) {
+    void bakeBackdrop(Jf.Pic p, Img.Done done) {
         String k = p.url + "|s";
-        if (Img.MEM.get(k) != null) { if (done != null) done.run(); return; }
+        Bitmap hit = Img.MEM.get(k);
+        if (hit != null) { if (done != null) done.on(hit); return; }
         Img.get(this, p.url, b -> {
             if (b == null) return;
             Img.POOL.execute(() -> {
-                Img.MEM.put(k, Img.scrim(b, 1280, 720));
-                if (done != null) ui.post(done);
+                Bitmap baked = Img.scrim(b, 1280, 720);
+                if (!Img.hidden) Img.MEM.put(k, baked);
+                Img.MEM.remove(p.url); // the plain picture is on disk
+                if (done != null) ui.post(() -> done.on(baked));
             });
         });
     }
 
     /** Ambient color for apps without artwork: the logo's average color, as a soft glow from the top right. */
-    void backdropGlow(String key, Drawable logo) {
+    void backdropGlow(String key, java.util.function.Supplier<Drawable> logo) {
         String k = "glow|" + key;
         wantedBg = k;
         Bitmap hit = Img.MEM.get(k);
         if (hit != null) { backdrop(k, bd(hit)); return; }
         Img.POOL.execute(() -> {
-            Bitmap baked = glowBitmap(logo);
+            Bitmap baked = glowBitmap(logo.get()); // the icon is decoded here and not kept: 25 cached icons held 13 MB
             Img.MEM.put(k, baked);
             ui.post(() -> { if (k.equals(wantedBg)) backdrop(k, bd(baked)); });
         });
     }
 
-    /** Off the main thread. Called ahead of time for every app tile, so focusing an app switches instantly. */
+    /** Off the main thread. */
     static Bitmap glowBitmap(Drawable logo) {
         float[] hsv = new float[3];
         Color.colorToHSV(averageColor(logo), hsv);
@@ -882,6 +1235,50 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ hero text
 
+    // ---- unfolding card (setting "Karten ausklappen"): 700 ms after the last key the focused media card shows a few facts
+    Unfold unfoldCard;
+    final android.util.LruCache<String, org.json.JSONObject[]> cardInfo = new android.util.LruCache<>(40);
+    final Runnable unfoldRun = this::unfoldFocused;
+    volatile int foldSeq; // counts key presses: an answer for an older one is only cached
+
+    boolean unfoldOk(View v) {
+        return resumed && v != null && v == getCurrentFocus() && v.getTag() instanceof Jf.Item && sectionOf(v) != null && pref("cardInfo", 0) == 0 && jf.connected()
+                && !pageOpen() && panel == null && detail == null && review == null && !ambientOn && !bigOpen && !trailerOn && !holdOpen;
+    }
+
+    /** Any key: the panel is gone before the key does its work; it comes back 700 ms after the last one. */
+    void foldCard(boolean again) {
+        foldSeq++;
+        ui.removeCallbacks(unfoldRun);
+        if (unfoldCard != null) unfoldCard.close(again && motionAllowed());
+        if (again) ui.postDelayed(unfoldRun, 700);
+    }
+
+    void unfoldFocused() {
+        View v = getCurrentFocus();
+        if (!unfoldOk(v)) return;
+        Jf.Item it = (Jf.Item) v.getTag();
+        org.json.JSONObject[] hit = cardInfo.get(it.id);
+        if (hit != null) { unfoldWith(v, hit); return; }
+        int seq = foldSeq;
+        Detail.POOL.execute(() -> {
+            try {
+                if (seq != foldSeq) return; // a key came meanwhile: nothing is asked
+                org.json.JSONObject[] got = jf.cardInfo(it);
+                ui.post(() -> { cardInfo.put(it.id, got); if (seq == foldSeq && unfoldOk(v)) unfoldWith(v, got); });
+            } catch (Exception ignored) {} // no answer: the card simply stays a card
+        });
+    }
+
+    void unfoldWith(View v, org.json.JSONObject[] d) {
+        Section s = sectionOf(v);
+        CardInfo c = CardInfo.of(d[0], d.length > 1 ? d[1].optJSONArray("Items") : null, s == sections.get("ctx") && scroller.getScrollY() < dp(160));
+        if (!c.worth()) return;
+        if (unfoldCard == null) unfoldCard = new Unfold(this);
+        View hs = (View) s.items.getParent();
+        unfoldCard.open(v, s.items, hs.getScrollX() - hs.getPaddingLeft(), hs.getWidth(), c, motionAllowed());
+    }
+
     final Object heroToken = new Object();
 
     /** Callers are already debounced (heroRun); the token only drops a not-yet-run older update. */
@@ -895,7 +1292,8 @@ public class MainActivity extends Activity {
             if (logo != null) Img.prefetch(this, logo.url); // usually ready by the time the old text has faded out
             heroText.animate().cancel();
             // cancel() above also stops the trailer "unfold" slide-back, so the vertical position is set here too
-            heroText.animate().alpha(0f).translationX(-dp(10)).translationY(trailerOn ? heroText.getTranslationY() : 0)
+            heroText.setTranslationY(bigOpen ? bigShift() : 0); // big mode (also between two trailers) keeps its target, never the middle
+            heroText.animate().alpha(0f).translationX(-dp(10))
                     .setDuration(90).setInterpolator(EASE).withLayer().withEndAction(() -> {
                 chip.setText(c);
                 chip.setVisibility(c == null ? View.GONE : View.VISIBLE);
@@ -987,7 +1385,7 @@ public class MainActivity extends Activity {
                 holdOpen = false;
                 ui.removeCallbacks(foldIfIdle);
                 overview.animate().alpha(0f).setDuration(500).start(); // the text makes room, logo and rows stay
-                float tv = TRAILER_VOL[pref("trailerVol", 2)]; // 0 = mute: the picture still plays
+                float tv = night() ? 0f : TRAILER_VOL[pref("trailerVol", 2)]; // 0 = mute: the picture still plays
                 ValueAnimator vol = ValueAnimator.ofFloat(0f, tv).setDuration(1800); // sound swells in instead of jumping in
                 vol.addUpdateListener(a -> { if (p == player) p.setVolume((float) a.getAnimatedValue(), (float) a.getAnimatedValue()); });
                 if (tv > 0) vol.start();
@@ -1035,6 +1433,7 @@ public class MainActivity extends Activity {
      * Pure transform animations: no relayout, so it stays smooth.
      */
     void unfold(boolean open) {
+        if (open) foldCard(false);
         int H = getResources().getDisplayMetrics().heightPixels;
         View apps = sections.get("apps").view, ctx = sections.get("ctx").view;
         // menu + clock must stay visible: scroll to the top while the video plays, back afterwards
@@ -1042,7 +1441,7 @@ public class MainActivity extends Activity {
         int appsBottom = apps.getBottom() - (open ? 0 : scroller.getScrollY());
         // tiles half below the screen edge while the video plays: still there, out of the way
         // tiles 60 % below the screen edge (the row's bottom padding counts too): a peek, not a cut-off row
-        float push = open ? Math.max(0, H - appsBottom) + (dp(18) + appW * 9 / 16 * .6f) * APPS_SMALL : 0;
+        float push = open ? bigPush() : 0;
         // the rows slide down; menu + clock (child 0) stay at the top, above the video
         for (int i = 1; i < page.getChildCount(); i++)
             page.getChildAt(i).animate().translationY(push).setDuration(650).setInterpolator(EASE).start();
@@ -1056,25 +1455,14 @@ public class MainActivity extends Activity {
         // Logo + meta travel down with the apps, so they sit just above them (bottom-left, over the video's dark
         // fade) instead of leaving an empty gap in the middle; the position dashes step aside meanwhile.
         // Target: the progress line ends 28 dp above the "Apps" label after the rows have slid down.
-        float shift = 0;
-        if (open) {
-            int[] t = new int[2], a = new int[2];
-            heroText.setTranslationY(0);
-            progressTrack.getLocationOnScreen(t);
-            sections.get("apps").label.getLocationOnScreen(a);
-            int[] v = new int[2];
-            apps.getLocationOnScreen(v);
-            float labelY = a[1] + (1 - APPS_SMALL) * (v[1] + apps.getHeight() - a[1]); // label after the row has shrunk
-            shift = Math.max(0, (labelY + push - dp(32)) - (t[1] + progressTrack.getHeight()));
-        }
+        bigOpen = open;
+        float shift = open ? bigShift(push) : 0;
         heroText.animate().translationY(shift).setDuration(650).setInterpolator(EASE).start();
         // Big mode, one compact block on the 56 dp edge: no floating chip (the meta line names the episode),
         // logo or title a bit smaller around its bottom-left corner, so logo · meta · progress read as one unit
         // with an even 32 dp step down to the apps row. Transforms only, same easing as the slide.
         chip.animate().alpha(open ? 0f : 1f).setDuration(open ? 250 : 450).setInterpolator(EASE).start();
         for (View v : new View[] {heroLogo, title}) {
-            v.setPivotX(0);
-            v.setPivotY(v.getHeight());
             v.animate().scaleX(open ? LOGO_BIG : 1f).scaleY(open ? LOGO_BIG : 1f).setDuration(650).setInterpolator(EASE).start();
         }
         dots.animate().alpha(open ? 0f : heroSpace.isFocused() ? 1f : DOTS_IDLE).setDuration(300).start();
@@ -1082,6 +1470,54 @@ public class MainActivity extends Activity {
 
     View progressTrack, progressBar;
     int scrollBeforeTrailer;
+
+    /** True from unfold(true) to unfold(false): the big trailer layout, also in the gap between two trailers. */
+    boolean bigOpen;
+    static final int BIG_GAP_DP = 32; // progress line to the "Apps" label
+
+    /** y of a view's top inside `up`, from layout positions only (no animation, scroll or transform involved). */
+    static int topIn(View v, View up) {
+        int y = 0;
+        while (v != up && v != null) { y += v.getTop(); v = v.getParent() instanceof View ? (View) v.getParent() : null; }
+        return y;
+    }
+
+    /** push of the rows while big (same formula unfold uses), at scroll 0. */
+    float bigPush() {
+        int H = getResources().getDisplayMetrics().heightPixels;
+        View apps = sections.get("apps").view;
+        int appsBottom = scrollTop() + topIn(apps, scroller.getChildAt(0)) + apps.getHeight();
+        return Math.max(0, H - appsBottom) + (dp(18) + appW * 9 / 16 * .6f) * APPS_SMALL;
+    }
+
+    /** Screen y of the scroller's content origin when scrolled to the top. */
+    int scrollTop() { int[] l = new int[2]; scroller.getLocationOnScreen(l); return l[1]; }
+
+    /**
+     * THE position of logo + meta + progress in big mode: the progress line ends BIG_GAP_DP above the "Apps" label as it
+     * sits after the rows have slid down and shrunk. Computed from layout coordinates only, so it is the same whenever it
+     * runs (first trailer, next trailer, logo arriving late, other title, any focus, any scroll).
+     */
+    float bigShift() { return bigShift(bigPush()); }
+
+    float bigShift(float push) {
+        View apps = sections.get("apps").view;
+        int[] h = new int[2];
+        heroText.getLocationOnScreen(h);
+        float trackBottom = h[1] - heroText.getTranslationY() + progressTrack.getBottom(); // layout position, translation taken out
+        float py = apps.getHeight(), labelTop = topIn(sections.get("apps").label, apps);
+        float labelY = scrollTop() + topIn(apps, scroller.getChildAt(0)) + py - (py - labelTop) * APPS_SMALL + push;
+        return Math.max(0, labelY - dp(BIG_GAP_DP) - trackBottom);
+    }
+
+    /** Layout of the hero text changed (title/logo/meta swapped, logo arrived): in big mode the block snaps to its target in the same frame. */
+    void keepBigShift() {
+        if (!bigOpen) return;
+        float s = bigShift();
+        if (Math.abs(s - heroText.getTranslationY()) > .5f) {
+            heroText.setTranslationY(s); // no animation: it happens while the text is swapped (invisible) or sizes change
+        }
+    }
 
     /** Thin progress line under the logo while the trailer runs. */
     final Runnable progressTick = new Runnable() {
@@ -1197,6 +1633,10 @@ public class MainActivity extends Activity {
     }
 
     void openInSmartTube(String youtubeUrl) {
+        gate(() -> openInSmartTubeNow(youtubeUrl), "org.smarttube.stable", "org.smarttube.beta");
+    }
+
+    void openInSmartTubeNow(String youtubeUrl) {
         for (String pkg : new String[] {"org.smarttube.stable", "org.smarttube.beta"}) {
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(youtubeUrl)).setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -1299,7 +1739,7 @@ public class MainActivity extends Activity {
 
     void heroWelcome() {
         hero(null, "", "Fire Free", jf.connected() ? "" : "Verbinde Jellyfin, dann siehst du hier, was du zuletzt geschaut hast.",
-                () -> backdropGlow("welcome", round(0xFF4A3AA8, 0)));
+                () -> backdropGlow("welcome", () -> round(0xFF4A3AA8, 0)));
     }
 
     // ------------------------------------------------------------------ Jellyfin
@@ -1311,10 +1751,22 @@ public class MainActivity extends Activity {
             try { jf.prefs.edit().putString("sid", new JSONObject(jf.http("GET", "/System/Info/Public", null)).optString("Id")).apply(); }
             catch (Exception ignored) {}
         });
+        if (jf.connected() && System.currentTimeMillis() - lastMv > 3 * 3600_000L) { // does the library have music videos? rarely changes
+            lastMv = System.currentTimeMillis();
+            net.execute(() -> {
+                boolean had = jf.hasMusicVideos(), has = jf.refreshMusicVideos();
+                if (has) jf.musicVideoGenres(true);
+                if (has != had) ui.post(this::mvRow);
+            });
+        }
         for (String k : JF_ROWS) {
-            if ((k.equals("fav") || k.startsWith("music") || k.equals("upcoming")) && !rowOn(k)) continue; // hidden rows cost no request
+            if ((k.equals("fav") || k.startsWith("music") || k.equals("upcoming") || k.equals("sets")) && !rowOn(k)) continue; // hidden rows cost no request
             // random picks: new ones every 6 h, never reshuffled while you look at them (unless there is nothing yet)
             if ((k.equals("suggest") || k.equals("music")) && !first && rowJson.get(k) != null && System.currentTimeMillis() - lastSuggest < 6 * 3600_000L) continue;
+            if (k.equals("sets")) { // few requests: the collections row is refreshed every 3 h at most (a watched film moves the card on then)
+                if (!first && rowJson.get(k) != null && System.currentTimeMillis() - lastSets < 3 * 3600_000L) continue;
+                lastSets = System.currentTimeMillis();
+            }
             if (k.equals("suggest")) lastSuggest = System.currentTimeMillis();
             pending++;
             if (pending == 1 && ctxEmpty()) applyJellyfin("state"); // show the loading placeholders
@@ -1349,6 +1801,7 @@ public class MainActivity extends Activity {
 
     /** Rebuilds the rows that depend on `key` (null = all): continue row + featured, or one poster row. */
     void applyJellyfin(String key) {
+        mvRow();
         if (jf.connected() && key != null && Arrays.asList(POSTER_ROWS).contains(key)) {
             posterRow(key);
             if (!key.equals("latest") && !key.equals("suggest")) return; // only these two also feed the wheel below
@@ -1358,6 +1811,7 @@ public class MainActivity extends Activity {
         if (!ctxOn) ctx.view.setVisibility(View.GONE);
         else if (ctx.view.getVisibility() == View.GONE) { ctx.view.setVisibility(View.VISIBLE); ctx.view.setAlpha(1f); ctx.view.setTranslationY(0); }
         int focusCtx = indexOfFocus(ctx);
+        if (focusCtx >= 0) foldCard(true);
         ctx.items.removeAllViews();
         featured.clear();
         if (!jf.connected()) {
@@ -1368,12 +1822,12 @@ public class MainActivity extends Activity {
             return;
         }
         // error state in the label (data shown is the saved copy); empty row gets loading tiles or a retry card
-        ctx.label.setText("Weiterschauen in Moonfin" + (serverDown ? "  ·  Server nicht erreichbar, gespeicherter Stand" : ""));
+        ctx.label.setText("Weiterschauen" + (serverDown ? "  ·  Server nicht erreichbar, gespeicherter Stand" : ""));
         Set<String> seen = new HashSet<>(), nope = blocked();
         List<Jf.Item> mine = new ArrayList<>(), fresh = new ArrayList<>();
         for (String k : new String[] {"resume", "next"})
             for (Jf.Item it : Jf.parse(rowJson.get(k)))
-                if (seen.add(it.id)) { if (ctxOn) ctx.items.addView(mediaCard(it, false)); if (!isBlocked(it, nope)) mine.add(it); }
+                if (seen.add(it.id)) { if (ctxOn) ctx.items.addView(mediaCard(it, false, true)); if (!isBlocked(it, nope)) mine.add(it); }
         if (ctxOn && ctx.items.getChildCount() == 0) {
             if (pending > 0) {
                 for (int i = 0; i < 4; i++) { // loading: quiet placeholder tiles in the real card size
@@ -1384,7 +1838,7 @@ public class MainActivity extends Activity {
                     lp.setMarginEnd(dp(16));
                     ctx.items.addView(ph, lp);
                 }
-                ctx.label.setText("Weiterschauen in Moonfin  ·  lädt …");
+                ctx.label.setText("Weiterschauen  ·  lädt …");
             } else if (serverDown) {
                 ctx.items.addView(textCard("Server nicht erreichbar", "OK: erneut versuchen", wideW, this::refreshJellyfin,
                         "Jellyfin", "Jellyfin antwortet gerade nicht. Prüfe, ob der Server läuft, dann OK für einen neuen Versuch."));
@@ -1416,11 +1870,12 @@ public class MainActivity extends Activity {
     void posterRow(String key) {
         Section s = sections.get(key);
         int f = indexOfFocus(s);
+        if (f >= 0) foldCard(true);
         s.items.removeAllViews();
         List<Jf.Item> list = rowOn(key) ? Jf.parse(rowJson.get(key)) : new ArrayList<>();
         if (key.equals("latest") || key.equals("suggest")) { Set<String> nope = blocked(); list.removeIf(it -> isBlocked(it, nope)); }
         if (key.equals("upcoming")) { Set<String> once = new HashSet<>(); list.removeIf(it -> !once.add(seriesOrId(it))); } // each series once
-        for (Jf.Item it : list) s.items.addView(mediaCard(it, true));
+        for (Jf.Item it : list) s.items.addView(mediaCard(it, true, true));
         s.view.setVisibility(list.isEmpty() ? View.GONE : View.VISIBLE);
         restoreFocus(s, f);
     }
@@ -1435,12 +1890,16 @@ public class MainActivity extends Activity {
         if (i >= 0 && s.items.getChildCount() > 0) s.items.getChildAt(Math.min(i, s.items.getChildCount() - 1)).requestFocus();
     }
 
-    View mediaCard(Jf.Item it, boolean poster) {
+    View mediaCard(Jf.Item it, boolean poster) { return mediaCard(it, poster, false); }
+
+    /** lazy: home rows, windowRun loads the picture when the card comes near the screen. */
+    View mediaCard(Jf.Item it, boolean poster, boolean lazy) {
         int w = poster ? posterW : wideW, h = it.isSquare() ? posterW : poster ? posterW * 3 / 2 : wideW * 9 / 16; // album covers are square
         FrameLayout card = new FrameLayout(this);
         RoundImage img = new RoundImage(this, dp(6));
         card.addView(img, new FrameLayout.LayoutParams(-1, -1));
-        Img.into(img, poster ? Jf.poster(it, 320) : Jf.landscape(it, 400));
+        Jf.Pic pic = poster ? Jf.poster(it, 320) : Jf.landscape(it, 400);
+        if (lazy) Img.later(img, pic); else Img.into(img, pic);
         if (!poster) {
             View shade = new View(this);
             GradientDrawable sg = new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xCC000000, 0x00000000});
@@ -1468,40 +1927,211 @@ public class MainActivity extends Activity {
                 card.addView(bar, lb);
             }
         }
+        if (poster && it.caption != null) { // collections: "2 von 4 gesehen" at the foot of the poster
+            View shade = new View(this);
+            GradientDrawable sg = new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xDD000000, 0x00000000});
+            sg.setCornerRadii(new float[] {0, 0, 0, 0, dp(6), dp(6), dp(6), dp(6)});
+            shade.setBackground(sg);
+            card.addView(shade, new FrameLayout.LayoutParams(-1, Math.min(h, dp(72)), Gravity.BOTTOM));
+            TextView t = text(13, INK, true);
+            t.setText(it.caption);
+            t.setSingleLine(true);
+            t.setEllipsize(TextUtils.TruncateAt.END);
+            FrameLayout.LayoutParams lt = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+            lt.setMargins(dp(10), 0, dp(10), dp(10));
+            card.addView(t, lt);
+        }
         // name for VoiceView (poster cards show only an image)
         card.setContentDescription(it.isEpisode() && it.series != null ? it.series + ", Staffel " + it.season + ", Folge " + it.episode + ", " + it.name : it.name);
         decorate(card, w, h, () -> { stopRotation(); heroItem(it); });
         card.setBackground(null); // the picture covers it completely: drawing the glass pane under it was pure overdraw
         card.setTag(it); // the Menu key opens itemMenu for it
-        card.setOnClickListener(v -> openInJellyfin(it));
+        card.setOnClickListener(v -> openTitle(it));
         return card;
     }
 
-    static boolean isMediaApp(String pkg) { return MAIN_APP.equals(pkg) || JELLYFIN.equals(pkg); }
+    // ---- detail page (setting "OK auf Titel": 0 = straight to Moonfin, 1 = Detailseite)
+    Detail detail;
+    View detailPrev;
+    int detailBlock;
+    boolean detailDirty;
+
+    /** OK on a title card: its detail page when chosen or when no media app is installed (films, series, episodes), else the media app. */
+    void openTitle(Jf.Item it) {
+        boolean can = "Movie".equals(it.type) || "Series".equals(it.type) || it.isEpisode();
+        if ((pref("okDetail", 0) == 1 || mediaApp == null) && can && jf.connected() && detail == null) openDetail(it);
+        else openInJellyfin(it);
+    }
+
+    void openDetail(Jf.Item it) {
+        stopTrailer();
+        stopTheme();
+        stopRotation();
+        ui.removeCallbacks(trailerStart);
+        detailPrev = getCurrentFocus();
+        ViewGroup content = (ViewGroup) findViewById(android.R.id.content);
+        ViewGroup home = (ViewGroup) content.getChildAt(0);
+        detailBlock = home.getDescendantFocusability();
+        home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS); // focus cannot wander to the page behind
+        detail = new Detail(this, jf, new Detail.Host() {
+            public void play(Jf.Item x) { openInJellyfin(x); }
+            public void remoteTrailer(String url) { openInSmartTube(url); }
+            public void flagged(String path, String id, boolean on) {
+                if (path.contains("Favorite")) favOver.put(id, on); else playedOver.put(id, on);
+                detailDirty = true;
+            }
+            public boolean motion() { return motionAllowed(); }
+            public float trailerVolume() { return TRAILER_VOL[pref("trailerVol", 2)]; }
+        });
+        content.addView(detail, new FrameLayout.LayoutParams(-1, -1));
+        detail.open(it);
+        if (mediaApp == null) toast(NO_APP);
+    }
+
+    /** Back to the home screen exactly where it was: same focused card, and the rows refresh only if a flag changed. */
+    void closeDetail(boolean restoreFocus) {
+        Detail d = detail;
+        if (d == null) return;
+        detail = null;
+        ambReturn = false;
+        d.release();
+        ViewGroup content = (ViewGroup) findViewById(android.R.id.content);
+        ((ViewGroup) content.getChildAt(0)).setDescendantFocusability(detailBlock);
+        View prev = detailPrev;
+        detailPrev = null;
+        Runnable gone = () -> content.removeView(d);
+        if (restoreFocus && prev != null && prev.isAttachedToWindow()) prev.requestFocus();
+        if (motionAllowed()) d.animate().alpha(0f).setDuration(220).setInterpolator(EASE).withEndAction(gone).start(); else gone.run();
+        if (detailDirty) { detailDirty = false; refreshJellyfin(); }
+    }
+
+    // ---- Jahresrückblick (entry only when Jellyfin has plays; see YearReview for what the numbers mean)
+    ReviewView review;
+    View reviewPrev;
+    int reviewBlock, reviewYear; // reviewYear 0 = no data (no entry)
+
+    /** One cheap request in the background: the entry appears only when something was played. */
+    void checkReview() {
+        if (!jf.connected()) { reviewYear = 0; return; }
+        net.execute(() -> { int y = jf.latestPlayYear(); ui.post(() -> { if (y != reviewYear) { reviewYear = y; if (!pageOpen()) dropPage("settings"); } }); });
+    }
+
+    void openReview() {
+        if (review != null || reviewYear == 0) return;
+        int year = reviewYear;
+        stopTrailer();
+        stopTheme();
+        stopRotation();
+        ui.removeCallbacks(trailerStart);
+        reviewPrev = getCurrentFocus();
+        ViewGroup content = (ViewGroup) findViewById(android.R.id.content);
+        ViewGroup home = (ViewGroup) content.getChildAt(0);
+        reviewBlock = home.getDescendantFocusability();
+        home.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        if (panel != null) closePanel(panel, false);
+        ReviewView rv = new ReviewView(this, motionAllowed());
+        review = rv;
+        content.addView(rv, new FrameLayout.LayoutParams(-1, -1));
+        if (motionAllowed()) { rv.setAlpha(0f); rv.animate().alpha(1f).setDuration(600).setInterpolator(EASE).start(); }
+        net.execute(() -> {
+            List<YearReview.Card> cards = null;
+            try { cards = YearReview.build(jf.played(year), year); } catch (Exception e) { android.util.Log.w("FireFree", "review: " + e); }
+            List<YearReview.Card> c = cards;
+            ui.post(() -> {
+                if (review != rv) return;
+                if (c == null) rv.failed("Server nicht erreichbar.");
+                else if (c.isEmpty()) rv.failed("Noch keine Wiedergaben in " + year + ".");
+                else rv.setCards(c);
+            });
+        });
+    }
+
+    void closeReview(boolean restoreFocus) {
+        ReviewView rv = review;
+        if (rv == null) return;
+        review = null;
+        rv.release();
+        ViewGroup content = (ViewGroup) findViewById(android.R.id.content);
+        ((ViewGroup) content.getChildAt(0)).setDescendantFocusability(reviewBlock);
+        View prev = reviewPrev;
+        reviewPrev = null;
+        Runnable gone = () -> content.removeView(rv);
+        if (restoreFocus && prev != null && prev.isAttachedToWindow()) prev.requestFocus();
+        if (motionAllowed()) rv.animate().alpha(0f).setDuration(260).setInterpolator(EASE).withEndAction(gone).start(); else gone.run();
+    }
+
+    boolean isMediaApp(String pkg) { return pkg.equals(mediaApp) || MediaApp.MOONFIN.equals(pkg) || MediaApp.JELLYFIN.equals(pkg); }
+
+    String mediaApp; // the app titles open in (MediaApp.pick), null = none installed; kept current by updateMediaApp
+
+    /** On every resume, package change and choice. */
+    void updateMediaApp() {
+        String was = mediaApp;
+        mediaApp = MediaApp.pick(prefs.getString("mediaApp", ""), this::installed);
+        if (!java.util.Objects.equals(was, mediaApp) && pageLayer != null && !"settings".equals(currentPage)) dropPage("settings"); // its labels name the app
+    }
+
+    String appLabel(String pkg, String none) {
+        try {
+            PackageManager pm = getPackageManager();
+            return pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
+        } catch (Exception e) { return none; }
+    }
+
+    String mediaLabel(String none) { return mediaApp == null ? none : appLabel(mediaApp, none); }
+
+    View mediaRow() {
+        String c = prefs.getString("mediaApp", "");
+        boolean auto = !MediaApp.candidates(this::installed).contains(c);
+        return setRow("Medien-App", mediaApp == null ? "Keine installiert" : auto ? "Automatisch (" + mediaLabel("") + ")" : mediaLabel(""), null, () -> {
+            prefs.edit().putString("mediaApp", MediaApp.next(auto ? "" : c, this::installed)).apply();
+            updateMediaApp();
+            refreshPage();
+        });
+    }
 
     /**
-     * Opens the item's detail page in Moonfin via its own link scheme (Moonfin 3.x:
-     * moonfin://item?id=…&serverId=…&userId=…). Falls back to the official Jellyfin app's StartupActivity.
+     * Opens the item in the media app: Moonfin 3.x by its link (moonfin://item?id=…&serverId=…&userId=…), Jellyfin by its
+     * StartupActivity, Wholphin by extras, any other just starts. Falls back to the Jellyfin app.
      */
     void openInJellyfin(Jf.Item it) {
-        if (isLocked(MAIN_APP)) { askPin("PIN", () -> openItem(it)); return; }
-        openItem(it);
+        if (mediaApp == null) {
+            boolean can = "Movie".equals(it.type) || "Series".equals(it.type) || it.isEpisode();
+            if (detail == null && can && jf.connected()) openDetail(it);
+            else toast(NO_APP); // the detail page is open already
+            return;
+        }
+        gate(() -> openItem(it), mediaApp);
+    }
+
+    static final String NO_APP = "Zum Abspielen bitte eine Jellyfin-App installieren";
+
+    Intent titleIntent(String app, Jf.Item it) {
+        if (MediaApp.MOONFIN.equals(app)) {
+            String sid = jf.prefs.getString("sid", "");
+            return new Intent(Intent.ACTION_VIEW, Uri.parse("moonfin://item?id=" + it.id + (sid.isEmpty() ? "" : "&serverId=" + sid) + "&userId=" + jf.user())).setPackage(app);
+        }
+        if (MediaApp.JELLYFIN.equals(app))
+            return new Intent().setClassName(app, "org.jellyfin.androidtv.ui.startup.StartupActivity")
+                    .putExtra("ItemId", it.id).putExtra("HideSplash", true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        if (MediaApp.WHOLPHIN.equals(app))
+            return new Intent(Intent.ACTION_VIEW).setClassName(app, app + ".MainActivity").putExtra("itemId", it.id).putExtra("itemType", it.type);
+        PackageManager pm = getPackageManager();
+        Intent i = pm.getLeanbackLaunchIntentForPackage(app);
+        return i != null ? i : pm.getLaunchIntentForPackage(app);
     }
 
     void openItem(Jf.Item it) {
-        String sid = jf.prefs.getString("sid", "");
-        Uri link = Uri.parse("moonfin://item?id=" + it.id + (sid.isEmpty() ? "" : "&serverId=" + sid) + "&userId=" + jf.user());
+        if (openIn(mediaApp, it)) return;
+        if (MediaApp.JELLYFIN.equals(mediaApp) || !installed(MediaApp.JELLYFIN)) { toast(mediaLabel("Die Medien-App") + " lässt sich nicht öffnen"); return; }
+        gate(() -> { if (!openIn(MediaApp.JELLYFIN, it)) toast(mediaLabel("Die Medien-App") + " lässt sich nicht öffnen"); }, MediaApp.JELLYFIN); // another app: its own lock
+    }
+
+    boolean openIn(String app, Jf.Item it) {
         try {
-            startActivity(new Intent(Intent.ACTION_VIEW, link).setPackage(MAIN_APP).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            return;
-        } catch (Exception ignored) {}
-        try {
-            startActivity(new Intent().setClassName(JELLYFIN, "org.jellyfin.androidtv.ui.startup.StartupActivity")
-                    .putExtra("ItemId", it.id).putExtra("HideSplash", true)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
-        } catch (Exception e) {
-            toast("Moonfin ist nicht installiert");
-        }
+            startActivity(titleIntent(app, it).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return true;
+        } catch (Exception e) { return false; }
     }
 
     /** Asks for the server address, checks it (GET /System/Info/Public), then starts Quick Connect. */
@@ -1526,12 +2156,13 @@ public class MainActivity extends Activity {
             busy[0] = true;
             status.setText("Prüfe …");
             net.execute(() -> {
-                String err = null;
-                try { jf.setServer(u); jf.checkServer(); } catch (Exception e) { err = "Kein Jellyfin-Server unter dieser Adresse erreichbar."; }
-                String msg = err;
+                String err = null, found = null;
+                try { found = Jf.probe(u); } catch (Exception e) { err = "Kein Jellyfin-Server unter dieser Adresse erreichbar."; }
+                String msg = err, addr = found;
                 ui.post(() -> {
                     busy[0] = false;
-                    if (msg != null) { jf.resetServer(); status.setText(msg); return; }
+                    if (msg != null) { status.setText(msg); return; } // the working address and login stay untouched
+                    jf.adoptServer(addr); // a different server drops the old token first
                     if (p.showing()) { p.close(); quickConnect(); }
                 });
             });
@@ -1542,6 +2173,51 @@ public class MainActivity extends Activity {
         p.rows.add(next);
         panelRow(p, "Abbrechen", null, () -> {});
         in.setOnEditorActionListener((v, a, e) -> { hideKeyboard(); next.requestFocus(); return true; });
+        p.focus();
+    }
+
+    /** Address of the optional Fire Free service; empty = look for it next to Jellyfin. */
+    void svcDialog() {
+        Panel p = openPanel("Fire-Free-Server", "Adresse des Dienstes auf deinem NAS");
+        EditText in = input("192.168.x.x:8095");
+        in.setText(prefs.getString("svcManual", "").replaceAll("/status[.]json$", ""));
+        in.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        in.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        View f = field(in, 0, -1);
+        ((LinearLayout.LayoutParams) f.getLayoutParams()).bottomMargin = dp(8);
+        p.body.addView(f);
+        p.rows.add(in);
+        TextView status = text(14, INK2, false);
+        status.setPadding(dp(4), 0, 0, dp(12));
+        status.setText("Leer lassen: wird neben Jellyfin gesucht (Port 8095).");
+        p.body.addView(status);
+        boolean[] busy = {false};
+        View save = listRow("Speichern", null, null, 0, () -> {
+            String u = Svc.typed(in.getText().toString());
+            if (busy[0]) return;
+            if (u.isEmpty() && !in.getText().toString().trim().isEmpty()) { status.setText("Diese Adresse ist nicht gültig."); return; }
+            busy[0] = true;
+            status.setText("Prüfe …");
+            net.execute(() -> {
+                boolean ok = u.isEmpty() || Svc.answers(u);
+                if (ok) {
+                    prefs.edit().putString("svcManual", u).remove("svcUrl").apply();
+                    Svc.find(prefs, jf.server());
+                }
+                ui.post(() -> {
+                    busy[0] = false;
+                    if (!ok) { status.setText("Dort antwortet kein Fire-Free-Server."); return; }
+                    if (p.showing()) p.close();
+                    refreshPage();
+                });
+            });
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(4);
+        p.body.addView(save, lp);
+        p.rows.add(save);
+        panelRow(p, "Abbrechen", null, () -> {});
+        in.setOnEditorActionListener((v, a, e) -> { hideKeyboard(); save.requestFocus(); return true; });
         p.focus();
     }
 
@@ -1576,7 +2252,7 @@ public class MainActivity extends Activity {
             try {
                 boolean ok = d.showing() && jf.quickConnectDone(secret);
                 ui.post(() -> {
-                    if (ok) { d.close(); toast("Jellyfin verbunden"); applyJellyfin(); refreshJellyfin(); refreshPage(); }
+                    if (ok) { d.close(); toast("Jellyfin verbunden"); checkReview(); applyJellyfin(); refreshJellyfin(); refreshPage(); }
                     else pollQuickConnect(d, secret, left - 1, fail);
                 });
             } catch (Exception e) { // a network hiccup: the code is still valid, keep asking
@@ -1641,10 +2317,13 @@ public class MainActivity extends Activity {
 
     List<String> favorites() {
         String s = prefs.getString("favs", null);
-        return new ArrayList<>(Arrays.asList(s == null ? DEFAULT_FAVS : TextUtils.split(s, ",")));
+        List<String> out = new ArrayList<>(Arrays.asList(s == null ? DEFAULT_FAVS : TextUtils.split(s, ",")));
+        if (s == null && mediaApp != null) out.add(0, mediaApp);
+        return out;
     }
 
     void loadApps() {
+        updateMediaApp();
         PackageManager pm = getPackageManager();
         Map<String, ResolveInfo> apps = new LinkedHashMap<>();
         for (String cat : new String[] {Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
@@ -1701,9 +2380,8 @@ public class MainActivity extends Activity {
 
     // shortcut: keyed by package only; an app update with a new icon shows it after the launcher restarts
     static final Map<String, Bitmap> TILES = new HashMap<>();
-    static final Map<String, Drawable> ICONS = new HashMap<>();
     // apps whose TV banner looks worse than their icon: they get the icon tile
-    static final Set<String> ICON_ART = new HashSet<>(Arrays.asList(MAIN_APP, "org.smarttube.stable", "org.smarttube.beta"));
+    static final Set<String> ICON_ART = new HashSet<>(Arrays.asList(MediaApp.MOONFIN, "org.smarttube.stable", "org.smarttube.beta"));
 
     View appCard(ResolveInfo ri) {
         PackageManager pm = getPackageManager();
@@ -1717,29 +2395,21 @@ public class MainActivity extends Activity {
         v.addView(img, new FrameLayout.LayoutParams(-1, -1));
         v.setTag(ri);
         v.setContentDescription(name);
-        boolean jellyfin = isMediaApp(ai.packageName);
-        Drawable[] art = {null};
         decorate(v, w, h, () -> {
-            if (jellyfin && jf.connected() && !featured.isEmpty()) { startRotation(); return; }
+            if (isMediaApp(ai.packageName) && jf.connected() && !featured.isEmpty()) { startRotation(); return; }
             // just the app's name: no chip that says nothing, no repeated how-to line (that sits on the Apps page)
             hero(null, "", name, "",
-                    () -> { if (art[0] != null) backdropGlow(ai.packageName, art[0]); });
+                    () -> backdropGlow(ai.packageName, () -> hiResIcon(pm, ai)));
         });
         v.setBackground(null); // the picture fills the tile; RoundImage shows a dark tile until it is ready
         Bitmap ready = TILES.get(ai.packageName);
         if (ready != null) { // baked before (home row): the Apps page shows every tile at once
             img.set(ready, false);
-            art[0] = ICONS.get(ai.packageName);
         } else Img.POOL.execute(() -> { // banner/icon decode + baking off the main thread
-            Drawable icon = hiResIcon(pm, ai);
-            Bitmap tile = tileArt(pm, ai, icon, w, h);
-            if (Img.MEM.get("glow|" + ai.packageName) == null) Img.MEM.put("glow|" + ai.packageName, glowBitmap(icon));
+            Bitmap tile = tileArt(pm, ai, hiResIcon(pm, ai), w, h);
             ui.post(() -> {
                 TILES.put(ai.packageName, tile);
-                ICONS.put(ai.packageName, icon);
-                art[0] = icon;
                 img.set(tile, true);
-                if (v.isFocused()) heroRun.run(); // hero glow needed the icon
             });
         });
         v.setOnClickListener(x -> launch(ai.packageName));
@@ -1806,8 +2476,7 @@ public class MainActivity extends Activity {
     }
 
     void launch(String pkg) {
-        if (isLocked(pkg)) { askPin("PIN", () -> launchNow(pkg)); return; }
-        launchNow(pkg);
+        gate(() -> launchNow(pkg), pkg);
     }
 
     void launchNow(String pkg) {
@@ -1835,7 +2504,7 @@ public class MainActivity extends Activity {
                         h.add(pkg);
                         prefs.edit().putStringSet("hidden", h).apply();
                     } else if (which == 2) {
-                        startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg)));
+                        gate(() -> startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg))), pkg); // a locked app is not removed without the PIN
                     } else if (o.startsWith("Nach ")) {
                         moveFavorite(favs, pkg, o.equals("Nach links") ? -1 : 1);
                     } else if (locked) {
@@ -1903,7 +2572,7 @@ public class MainActivity extends Activity {
         List<View> out = new ArrayList<>();
         String[] onOff = {"An", "Aus"};
         String[][] rows = {{"Weiterschauen", "resume"}, {"Neu auf dem Server", "latest"}, {"Vorschläge für dich", "suggest"}, {"Musik für dich", "music"},
-                {"Merkliste", "fav"}, {"Zuletzt gehört", "musicRecent"}, {"Oft gehört", "musicTop"}};
+                {"Filmreihen", "sets"}, {"Merkliste", "fav"}, {"Zuletzt gehört", "musicRecent"}, {"Oft gehört", "musicTop"}};
         for (String[] r : rows) out.add(choiceCard(r[0], "hide_" + r[1], onOff, 0));
         out.add(groupLabel("Vorschlagsrad"));
         out.add(choiceCard("Zeigt", "wheelSource", new String[] {"Alles", "Weiterschauen", "Neu & Vorschläge", "Ungesehene Filme"}, 0));
@@ -1917,6 +2586,11 @@ public class MainActivity extends Activity {
         out.add(groupLabel("Anzeige"));
         out.add(choiceCard("Uhr", "clock", new String[] {"24 Stunden", "12 Stunden"}, 0));
         out.add(choiceCard("Datenrate", "showRate", onOff, 0));
+        out.add(choiceCard("Akzent aus dem Bild", "accentImg", onOff, 0));
+        out.add(choiceCard("Tageszeit-Startseite", "tod", new String[] {"Aus", "An"}, 0));
+        if (reviewYear > 0) out.add(setRow("Jahresrückblick", String.valueOf(reviewYear), null, this::openReview));
+        out.add(choiceCard("Karten ausklappen", "cardInfo", onOff, 0));
+        out.add(choiceCard("OK auf Titel", "okDetail", new String[] {mediaApp == null ? "Direkt öffnen" : "Direkt " + mediaLabel(""), "Detailseite"}, 0));
         out.add(groupLabel("Ruhemodus"));
         out.add(choiceCard("Startet nach", "ambientMin", new String[] {"Aus", "2 Min", "5 Min", "10 Min", "30 Min"}, 2));
         out.add(choiceCard("Zeigt", "ambientMode", new String[] {"Uhr + Karten", "Nur Uhr"}, 0));
@@ -1924,7 +2598,8 @@ public class MainActivity extends Activity {
         out.add(choiceCard("Läuft gerade", "amb_now", onOff, 0));
         out.add(choiceCard("Als Nächstes", "amb_next", onOff, 0));
         out.add(choiceCard("Neu in deiner Bibliothek", "amb_new", onOff, 0));
-        if (!Local.STATUS_URL.isEmpty()) out.add(choiceCard("Server-Status", "amb_stats", onOff, 0));
+        out.add(choiceCard("Musik mit Liedtext", "amb_music", onOff, 0));
+        if (!Svc.url.isEmpty()) out.add(choiceCard("Server-Status", "amb_stats", onOff, 0));
         out.add(setRow("Jetzt starten", null, null, () -> showAmbient(false)));
         int n = blocked().size();
         if (n > 0) out.add(setRow("Gesperrte Titel", n + " wieder zulassen", "Zeigt alle mit „Nicht mehr vorschlagen“ gesperrten Titel wieder an.", () -> {
@@ -1937,6 +2612,8 @@ public class MainActivity extends Activity {
 
     List<View> fireFreeCards() {
         List<View> out = new ArrayList<>();
+        out.add(updateRow());
+        out.add(choiceCard("Nach Updates suchen", "updCheck", new String[] {"Täglich", "Aus"}, 0));
         out.add(toggleCard("Trailer abspielen", "autoTrailer"));
         out.add(toggleCard("Titel automatisch wechseln", "autoRotate"));
         out.add(toggleCard("Titelmusik", "themeMusic"));
@@ -1946,6 +2623,8 @@ public class MainActivity extends Activity {
             loadApps();
             refreshPage();
         }));
+        out.add(mediaRow());
+        out.add(setRow("Fire-Free-Server", Svc.url.isEmpty() ? "nicht gefunden" : Svc.host(), "Optionaler Dienst auf dem NAS: Server-Karte, Wörter zum Mitlesen, eigene Updates. Wird neben Jellyfin gesucht oder hier eingetragen.", this::svcDialog));
         if (jf.connected()) out.add(setRow("Jellyfin abmelden", "Server trennen", "Fire Free vergisst die Anmeldung. Die Jellyfin-App selbst bleibt angemeldet.", () -> {
             jf.logout();
             applyJellyfin();
@@ -1962,6 +2641,7 @@ public class MainActivity extends Activity {
     FrameLayout ambient;
     View ambBox, ambLine;
     Aurora aurora;
+    MusicStage music; // cover + lyrics while this user plays music
     LinearLayout ambLeft, ambCol, ambWxCard, ambNowCard, ambNewCard, ambStatCard;
     TextView ambTime, ambDate, ambTemp, ambWxWord, ambWxRange, ambNowLabel, ambNowTitle, ambNowSub, ambStatRun, ambStatSum;
     WeatherIcon ambWx;
@@ -1972,16 +2652,22 @@ public class MainActivity extends Activity {
     float ambFromX, ambFromY, ambToX, ambToY;
     JSONObject ambPlaying; // this user's session somewhere, or null
     String[] ambStatus;    // Weather.status(): running stages, fraction, done counts
+    final QuietKeys ambKeys = new QuietKeys();
+    boolean ambReturn, ambDirty, ambFrozen, ambNowLive; // ambReturn: a page opened from a card is on top of the (hidden) quiet screen
+    int ambReturnIdx = -1;
+    Jf.Item ambNowItem, ambNewItem; // what the cards show right now (OK opens these)
+    TextView ambHint;
+    final GradientDrawable[] ambRing = new GradientDrawable[4];
     static final long AMB_FRAME = 100; // one clock for all quiet-screen motion: 10 fps, every step is about a pixel
 
     boolean ambWidget(String k) { return pref("amb_" + k, 0) == 0; }
-    boolean statusOn() { return !Local.STATUS_URL.isEmpty() && ambWidget("stats"); }
+    boolean statusOn() { return !Svc.url.isEmpty() && ambWidget("stats"); }
     View homeRoot() { return ((ViewGroup) findViewById(android.R.id.content)).getChildAt(0); }
 
     final Runnable ambientCheck = new Runnable() {
         @Override public void run() {
             long min = AMBIENT_MIN[pref("ambientMin", 2)] * 60_000L;
-            if (min > 0 && !ambientOn && hasWindowFocus() && !pageOpen() && !trailerOn && SystemClock.elapsedRealtime() - lastInput > min) showAmbient(false);
+            if (min > 0 && !ambientOn && hasWindowFocus() && !pageOpen() && (detail == null || ambReturn) && review == null && !trailerOn && SystemClock.elapsedRealtime() - lastInput > min) showAmbient(false);
             if (resumed) ui.postDelayed(this, 10_000);
         }
     };
@@ -2100,7 +2786,19 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams lcol = new FrameLayout.LayoutParams(dp(300), -2, Gravity.END | Gravity.CENTER_VERTICAL);
         lcol.setMarginEnd(dp(76));
         box.addView(ambCol, lcol);
+        music = new MusicStage(this);
+        box.addView(music, new FrameLayout.LayoutParams(-1, -1));
         ambient.addView(box, new FrameLayout.LayoutParams(-1, -1));
+        View[] cv = ambViews();
+        for (int i = 0; i < 4; i++) { ambRing[i] = round(0, 14); cv[i].setForeground(ambRing[i]); } // white ring only while a card is selected
+        ambHint = text(16, INK2, false);
+        ambHint.setText("Nochmal Zurück für die Startseite");
+        ambHint.setVisibility(View.GONE);
+        ambHint.setTranslationZ(4);
+        FrameLayout.LayoutParams lh = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START); // under the clock column, clear of the cards
+        lh.leftMargin = dp(84);
+        lh.bottomMargin = dp(56);
+        ambient.addView(ambHint, lh);
         ((ViewGroup) findViewById(android.R.id.content)).addView(ambient, new FrameLayout.LayoutParams(-1, -1));
     }
 
@@ -2127,6 +2825,9 @@ public class MainActivity extends Activity {
 
     /** black: only a dim clock on black (sleep timer, or the "Nur Uhr" setting). */
     void showAmbient(boolean black) {
+        foldCard(false);
+        closeReview(false);
+        if (detail != null) closeDetail(false); // the sleep timer / "Ruhemodus jetzt" always win: the screen shows the clock, not a page
         if (ambientOn || !resumed) return;
         if (ambient == null) buildAmbient();
         stopTrailer();
@@ -2139,6 +2840,7 @@ public class MainActivity extends Activity {
         ambTime.setAlpha(ambientBlack ? .6f : .94f);
         show(ambLine, !ambientBlack);
         show(ambCol, !ambientBlack);
+        show(ambLeft, true);
         show(ambWxCard, false);
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) ambLeft.getLayoutParams();
         lp.gravity = ambientBlack ? Gravity.CENTER : Gravity.START | Gravity.CENTER_VERTICAL;
@@ -2169,17 +2871,35 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(ambFetch);
         ambFetch.run();
         ui.removeCallbacks(netTick); // the rate under the cover would cost a frame every second
+        if (!ambientBlack && ambWidget("music") && jf.connected()) music.start(!ambLoop);
+    }
+
+    /** Music plays: cover and lyrics take the place of clock and cards; music over: back to them. */
+    void musicShown(boolean on) {
+        if (!ambientOn || ambient == null) return;
+        if (on) { ambKeys.reset(); ambShowFocus(); } // cards are gone: no selection left behind
+        show(ambLeft, !on);
+        show(ambCol, !on && !ambientBlack);
+        if (!on) ambCards();
     }
 
     void hideAmbient() {
         if (!ambientOn) return;
         ambientOn = false;
+        ambKeys.reset();
+        ambFrozen = false;
+        ambDirty = false;
+        ui.removeCallbacks(ambFade);
+        ui.removeCallbacks(ambHintOff);
+        for (GradientDrawable g : ambRing) if (g != null) g.setStroke(0, 0);
+        if (ambHint != null) ambHint.setVisibility(View.GONE);
         homeRoot().setAlpha(1f);
         wxAnim();
         ambientClosed = SystemClock.elapsedRealtime();
         ui.removeCallbacks(ambFrame);
         ui.removeCallbacks(ambFetch);
         ambWx.setActive(false);
+        music.stop(); // no poll, no lyrics, no cover bitmap while the screen is not shown
         ambient.animate().cancel();
         Runnable done = () -> {
             if (ambientOn) return;
@@ -2198,10 +2918,13 @@ public class MainActivity extends Activity {
             long now = SystemClock.uptimeMillis();
             aurora.setTime(now - ambStart);
             aurora.invalidate();
-            float k = Math.min(1f, (now - ambDriftAt) / 3000f), e = k * k * (3 - 2 * k);
-            ambBox.setTranslationX(ambFromX + (ambToX - ambFromX) * e);
-            ambBox.setTranslationY(ambFromY + (ambToY - ambFromY) * e);
+            if (!ambFrozen) { // a selected card holds still
+                float k = Math.min(1f, (now - ambDriftAt) / 3000f), e = k * k * (3 - 2 * k);
+                ambBox.setTranslationX(ambFromX + (ambToX - ambFromX) * e);
+                ambBox.setTranslationY(ambFromY + (ambToY - ambFromY) * e);
+            }
             if (ambWxCard.getVisibility() == View.VISIBLE) ambWx.invalidate();
+            music.frame();
             ui.postDelayed(this, AMB_FRAME);
         }
     };
@@ -2217,7 +2940,7 @@ public class MainActivity extends Activity {
                 String[] s = null;
                 boolean pOk = false, sOk = false;
                 if (now) try { List<JSONObject> l = jf.playing(); p = l.isEmpty() ? null : l.get(0); pOk = true; } catch (Exception ignored) {}
-                if (st) try { s = Weather.status(Local.STATUS_URL); sOk = true; } catch (Exception e) { android.util.Log.w("FireFree", "status: " + e); }
+                if (st) try { s = Weather.status(Svc.url); sOk = true; } catch (Exception e) { android.util.Log.w("FireFree", "status: " + e); }
                 JSONObject fp = p;
                 String[] fs = s;
                 boolean fpOk = pOk, fsOk = sOk;
@@ -2230,6 +2953,7 @@ public class MainActivity extends Activity {
     /** Fills the cards from what is known; a card without content (or switched off) is not shown. */
     void ambCards() {
         if (ambient == null || !ambientOn || ambientBlack) return;
+        if (ambFrozen) { ambDirty = true; return; } // nothing changes or vanishes under the selection; caught up when it goes
         int code = prefs.getInt("wxCode", -1);
         boolean wx = ambWidget("wx") && wxOn() && code >= 0;
         show(ambWxCard, wx);
@@ -2240,6 +2964,7 @@ public class MainActivity extends Activity {
             setT(ambWxWord, Weather.word(code));
             String mx = prefs.getString("wxMax", ""), mn = prefs.getString("wxMin", "");
             setT(ambWxRange, mx.isEmpty() ? prefs.getString("wxCity", "") : "max " + mx + "  ·  min " + mn);
+            ambWxCard.setContentDescription("Wetter: " + ambTemp.getText() + ", " + ambWxWord.getText() + ", " + ambWxRange.getText());
         }
 
         Jf.Item it = null;
@@ -2258,6 +2983,8 @@ public class MainActivity extends Activity {
             if (!l.isEmpty()) { it = l.get(0); prog = it.played > 0 ? (float) (it.played / 100) : -1; }
         }
         show(ambNowCard, it != null);
+        ambNowItem = it;
+        ambNowLive = it != null && label.equals("Läuft gerade");
         if (it != null) {
             setT(ambNowLabel, label);
             String top = it.isEpisode() && it.series != null ? it.series : it.name;
@@ -2269,10 +2996,15 @@ public class MainActivity extends Activity {
             if (pic != null && !pic.url.equals(ambNowThumb.getTag())) Img.into(ambNowThumb, pic);
             show(ambNowBar, prog > 0);
             ambNowBar.set(prog);
+            ambNowCard.setContentDescription(label + ": " + ambNowTitle.getText() + ", " + ambNowSub.getText());
         }
 
         List<Jf.Item> nl = ambWidget("new") && rowJson.get("latest") != null ? Jf.parse(rowJson.get("latest")) : new ArrayList<>();
         show(ambNewCard, nl.size() >= 2);
+        ambNewItem = nl.size() >= 2 ? nl.get(0) : null;
+        StringBuilder names = new StringBuilder("Neu in deiner Bibliothek");
+        for (int i = 0; i < Math.min(3, nl.size()); i++) names.append(i == 0 ? ": " : ", ").append(nl.get(i).name);
+        ambNewCard.setContentDescription(names.toString());
         for (int i = 0; i < 3; i++) {
             RoundImage p = ambPosters[i];
             show(p, i < nl.size());
@@ -2290,6 +3022,7 @@ public class MainActivity extends Activity {
             ambStatBar.set(f);
             show(ambStatSum, !ambStatus[2].isEmpty());
             setT(ambStatSum, "Geschafft: " + ambStatus[2]);
+            ambStatCard.setContentDescription("Server: " + ambStatRun.getText() + (ambStatus[2].isEmpty() ? "" : ". Geschafft: " + ambStatus[2]));
         }
         // no card on the right (switched off, nothing to show, not loaded yet): clock and date move to the centre,
         // otherwise the screen looks lopsided with an empty right half
@@ -2303,6 +3036,140 @@ public class MainActivity extends Activity {
             ambLeft.setLayoutParams(lp);
             ambLeft.setGravity(right ? Gravity.START : Gravity.CENTER_HORIZONTAL);
         }
+    }
+
+    // ---- selecting cards on the quiet screen (decisions in QuietKeys; this only carries them out)
+
+    View[] ambViews() { return new View[] {ambWxCard, ambNowCard, ambNewCard, ambStatCard}; }
+
+    boolean ambKey(KeyEvent e) {
+        if (e.getAction() != KeyEvent.ACTION_DOWN) return true;
+        QuietKeys.Key key;
+        switch (e.getKeyCode()) {
+            case KeyEvent.KEYCODE_DPAD_UP: key = QuietKeys.Key.UP; break;
+            case KeyEvent.KEYCODE_DPAD_DOWN: key = QuietKeys.Key.DOWN; break;
+            case KeyEvent.KEYCODE_DPAD_LEFT: key = QuietKeys.Key.LEFT; break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: key = QuietKeys.Key.RIGHT; break;
+            case KeyEvent.KEYCODE_DPAD_CENTER: case KeyEvent.KEYCODE_ENTER: case KeyEvent.KEYCODE_NUMPAD_ENTER: key = QuietKeys.Key.OK; break;
+            case KeyEvent.KEYCODE_BACK: key = QuietKeys.Key.BACK; break;
+            default: key = QuietKeys.Key.OTHER;
+        }
+        int mode = ambientBlack ? QuietKeys.CLOCK : music != null && music.visible() ? QuietKeys.MUSIC : QuietKeys.CARDS;
+        int[][] r = new int[4][4];
+        boolean[] vis = new boolean[4];
+        View[] cv = ambViews();
+        int[] xy = new int[2];
+        if (mode == QuietKeys.CARDS) for (int i = 0; i < 4; i++) {
+            vis[i] = cv[i] != null && cv[i].isShown();
+            if (!vis[i]) continue;
+            cv[i].getLocationOnScreen(xy);
+            r[i] = new int[] {xy[0], xy[1], xy[0] + cv[i].getWidth(), xy[1] + cv[i].getHeight()};
+        }
+        switch (ambKeys.key(key, e.getRepeatCount() > 0, SystemClock.elapsedRealtime(), mode, r, vis)) {
+            case LEAVE: ambKeys.reset(); hideAmbient(); if (key == QuietKeys.Key.BACK) focusHome(); break;
+            case FOCUS: ambShowFocus(); break;
+            case ACTIVATE: ambActivate(); break;
+            case CLEAR_HINT: ambShowFocus(); ambShowHint(); break;
+            case HINT: ambShowHint(); break;
+            default: break;
+        }
+        return true;
+    }
+
+    /** Ring on the selected card (none = no ring); a selection freezes drift, glyph and card contents until it is gone. */
+    void ambShowFocus() {
+        int f = ambKeys.focus;
+        for (int i = 0; i < 4; i++) if (ambRing[i] != null) ambRing[i].setStroke(i == f ? dp(2) : 0, 0xFFFFFFFF);
+        if (f >= 0 && ambHint != null) { ui.removeCallbacks(ambHintOff); ambHint.setVisibility(View.GONE); }
+        ui.removeCallbacks(ambFade);
+        if (f >= 0) {
+            if (!ambFrozen) { ambFrozen = true; ambWx.setActive(false); }
+            ui.postDelayed(ambFade, 1000);
+        } else if (ambFrozen) {
+            ambFrozen = false;
+            ambFromX = ambBox.getTranslationX(); // drift goes on from where it stands
+            ambFromY = ambBox.getTranslationY();
+            ambDriftAt = SystemClock.uptimeMillis();
+            ambWx.setActive(ambLoop);
+            if (ambDirty) { ambDirty = false; ambCards(); }
+        }
+    }
+
+    final Runnable ambFade = new Runnable() {
+        @Override public void run() {
+            try {
+                if (!ambientOn || ambKeys.focus < 0) return;
+                if (panel == null && ambKeys.fade(SystemClock.elapsedRealtime(), lastInput)) ambShowFocus(); // a page on top of it keeps the selection
+                else ui.postDelayed(this, 1000);
+            } catch (RuntimeException x) { android.util.Log.w("FireFree", "quiet fade: " + x); }
+        }
+    };
+
+    void ambShowHint() {
+        if (ambHint == null) return;
+        ambHint.setAlpha(motionAllowed() ? 0f : 1f);
+        ambHint.setVisibility(View.VISIBLE);
+        if (motionAllowed()) ambHint.animate().alpha(1f).setDuration(200).start();
+        ui.removeCallbacks(ambHintOff);
+        ui.postDelayed(ambHintOff, QuietKeys.HINT_MS);
+    }
+
+    final Runnable ambHintOff = () -> { if (ambHint != null) ambHint.setVisibility(View.GONE); };
+
+    /** OK on the selected card. */
+    void ambActivate() {
+        int f = ambKeys.focus;
+        if (f == 0) { ambWeather(); return; }
+        if (f == 3) { ambServer(); return; }
+        Jf.Item it = f == 1 ? ambNowItem : ambNewItem; // "new": the first poster
+        if (it == null) return;
+        if (f == 1 && ambNowLive) {
+            if ("Audio".equals(it.type) && ambWidget("music") && jf.connected()) music.start(!ambLoop); // the stage with the lyrics takes over
+            else openInJellyfin(it); // plays elsewhere: its app, behind the PIN
+            return;
+        }
+        boolean can = "Movie".equals(it.type) || "Series".equals(it.type) || it.isEpisode();
+        if (can && jf.connected() && detail == null) {
+            ambReturn = true;
+            ambReturnIdx = f;
+            hideAmbient();
+            openDetail(it);
+        } else openInJellyfin(it);
+    }
+
+    /** Back from a page opened by a card: quiet screen again, same card selected. */
+    void ambRestore(int idx) {
+        showAmbient(false);
+        if (!ambientOn || idx < 0 || idx > 3) return;
+        View v = ambViews()[idx];
+        if (v != null && v.getVisibility() == View.VISIBLE) { ambKeys.focus = idx; ambShowFocus(); }
+    }
+
+    View infoRow(Panel p, String label, String value) {
+        View r = listRow(label, value, null, 0, p::close);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = dp(4);
+        p.body.addView(r, lp);
+        p.rows.add(r);
+        return r;
+    }
+
+    void ambWeather() {
+        String city = prefs.getString("wxCity", "");
+        Panel p = openPanel("Wetter", city.isEmpty() ? null : city);
+        infoRow(p, "Jetzt", prefs.getString("wxText", "") + "  ·  " + Weather.word(prefs.getInt("wxCode", 0)));
+        String mx = prefs.getString("wxMax", ""), mn = prefs.getString("wxMin", "");
+        if (!mx.isEmpty()) { infoRow(p, "Heute höchstens", mx); infoRow(p, "Heute mindestens", mn); }
+        p.focus();
+    }
+
+    void ambServer() {
+        if (ambStatus == null) return;
+        Panel p = openPanel("Server", null);
+        if (ambStatus[0].isEmpty()) infoRow(p, "Läuft", "Alles erledigt");
+        else for (String s : ambStatus[0].split(" · ")) infoRow(p, "Läuft", s);
+        if (!ambStatus[2].isEmpty()) for (String s : ambStatus[2].split(" · ")) infoRow(p, "Geschafft", s);
+        p.focus();
     }
 
     /** Big clock and date; once a minute the whole layout moves a few dp so nothing burns in. */
@@ -2321,6 +3188,7 @@ public class MainActivity extends Activity {
             ((LinearLayout.LayoutParams) ambLine.getLayoutParams()).setMarginStart(pad + Math.max(0, dInk.left));
             ambLine.requestLayout();
         }
+        if (ambFrozen) return; // the next move waits until the selection is gone
         long m = System.currentTimeMillis() / 60_000;
         if (m == ambMinute) return;
         boolean first = ambMinute == 0;
@@ -2566,17 +3434,64 @@ public class MainActivity extends Activity {
     /** Menu key in the top bar. */
     void quickMenu() {
         long left = HomeService.sleepAt - System.currentTimeMillis();
-        List<String> labels = Arrays.asList("Einschlaftimer", "Titelmusik", "Trailer", "Ruhemodus jetzt", "Jetzt aktualisieren", "Überrasch mich");
-        List<String> vals = Arrays.asList(left > 0 ? (left + 59_999) / 60_000 + " Min" : "Aus", themeMusic() ? "An" : "Aus",
-                prefs.getBoolean("autoTrailer", true) ? "An" : "Aus", null, null, null);
-        menu("Schnellmenü", null, labels, vals, which -> {
-            if (which == 0) sleepMenu();
-            else if (which == 1) toggleAuto("themeMusic");
-            else if (which == 2) toggleAuto("autoTrailer");
-            else if (which == 3) showAmbient(false);
-            else if (which == 4) fullRefresh("manual");
-            else surprise();
-        });
+        List<String> labels = new ArrayList<>(Arrays.asList("Einschlaftimer", "Titelmusik", "Trailer", "Ruhemodus jetzt", "Jetzt aktualisieren", "Überrasch mich"));
+        List<String> vals = new ArrayList<>(Arrays.asList(left > 0 ? (left + 59_999) / 60_000 + " Min" : "Aus", themeMusic() ? "An" : "Aus",
+                prefs.getBoolean("autoTrailer", true) ? "An" : "Aus", null, null, null));
+        List<Runnable> acts = new ArrayList<>(Arrays.asList(this::sleepMenu, () -> toggleAuto("themeMusic"), () -> toggleAuto("autoTrailer"),
+                () -> showAmbient(false), () -> fullRefresh("manual"), this::surprise));
+        if (filmabendOn()) { labels.add("Filmabend"); vals.add(null); acts.add(this::filmabend); }
+        if (mvOn()) { labels.add("Musikvideos"); vals.add(null); acts.add(this::musicVideos); }
+        if (reviewYear > 0) { labels.add("Jahresrückblick"); vals.add(String.valueOf(reviewYear)); acts.add(this::openReview); }
+        menu("Schnellmenü", null, labels, vals, which -> acts.get(which).run());
+    }
+
+    // ---- Musikvideo-Kanal and Filmabend: full-screen activities of their own (see MusicVideoActivity, FilmAbendActivity)
+    boolean filmabendOn() { return jf.connected() && pref("fa_on", 0) == 0; }
+    boolean mvOn() { return jf.connected() && pref("mv_on", 0) == 0 && jf.hasMusicVideos(); }
+    long lastMv;
+
+    void musicVideos() { gate(this::musicVideosNow, MediaApp.KNOWN); } // plays library videos itself: same lock as the media apps
+
+    void musicVideosNow() {
+        stopTrailer();
+        stopTheme();
+        startActivity(new Intent(this, MusicVideoActivity.class));
+    }
+
+    void filmabend() { startActivityForResult(new Intent(this, FilmAbendActivity.class), 41); }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        if (req != 41 || res != RESULT_OK || data == null || data.getStringExtra("id") == null) return;
+        Jf.Item it = new Jf.Item();
+        it.id = data.getStringExtra("id");
+        openInJellyfin(it); // like any card, PIN lock included
+    }
+
+    /** The home row for the channel: one wide card, only when the library has music videos (and the switch is on). */
+    void mvRow() {
+        Section s = sections.get("mv");
+        boolean on = mvOn(), has = s.items.getChildCount() > 0;
+        if (!on) {
+            if (has) { boolean f = indexOfFocus(s) >= 0; s.items.removeAllViews(); if (f) focusRow(sections.get("apps")); }
+            s.view.setVisibility(View.GONE);
+            return;
+        }
+        s.view.setVisibility(View.VISIBLE);
+        if (has) return;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.BOTTOM);
+        box.setPadding(dp(18), dp(12), dp(18), dp(16));
+        TextView a = text(22, INK, false), b = text(14, INK2, false);
+        a.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        a.setText("Musikvideos");
+        b.setText("Endlos gemischt");
+        box.addView(a);
+        box.addView(b);
+        decorate(box, wideW, wideW * 9 / 16, () -> hero("Musikkanal", "", "Musikvideos", "Ein endloser Mix aus deiner Bibliothek, bildschirmfüllend.", null));
+        box.setOnClickListener(v -> musicVideos());
+        s.items.addView(box);
     }
 
     void sleepMenu() {
@@ -2763,11 +3678,13 @@ public class MainActivity extends Activity {
     }
 
     /** Cycles through "Alle" + the server's genres; the pref holds the name. */
-    View genreCard(String key, String title) {
-        List<String> all = new ArrayList<>(jf.genres(false));
+    View genreCard(String key, String title) { return genreCard(key, title, false); }
+
+    View genreCard(String key, String title, boolean musicVideos) {
+        List<String> all = new ArrayList<>(musicVideos ? jf.musicVideoGenres(false) : jf.genres(false));
         all.add(0, "");
         int i = Math.max(0, all.indexOf(prefs.getString(key, "")));
-        if (all.size() == 1 && jf.connected()) net.execute(() -> { if (!jf.genres(true).isEmpty()) ui.post(this::refreshPage); });
+        if (all.size() == 1 && jf.connected()) net.execute(() -> { if (!(musicVideos ? jf.musicVideoGenres(true) : jf.genres(true)).isEmpty()) ui.post(this::refreshPage); });
         return setRow(title, all.get(i).isEmpty() ? "Alle" : all.get(i), null, () -> {
             prefs.edit().putString(key, all.get((i + 1) % all.size())).apply();
             refreshPage();
@@ -2798,9 +3715,13 @@ public class MainActivity extends Activity {
     }
 
     // ---- PIN lock for chosen apps: 4 digits by D-pad (up/down = digit, OK = next, left = back)
-    String pinHash(String p) { return Img.sha1("ff|" + p); }
+    boolean hasPin() { return pin.has(); }
 
-    boolean hasPin() { return prefs.getString("pin", null) != null; }
+    /** The one door to other apps: runs `go` at once, or after the PIN when one of the packages is locked. */
+    void gate(Runnable go, String... pkgs) {
+        for (String p : pkgs) if (isLocked(p)) { askPin("PIN", go); return; }
+        go.run();
+    }
 
     boolean isLocked(String pkg) { return hasPin() && prefs.getStringSet("locked", Collections.emptySet()).contains(pkg); }
 
@@ -2848,13 +3769,18 @@ public class MainActivity extends Activity {
 
     /** Asks for the PIN, then runs `ok`. */
     void askPin(String title, Runnable ok) {
-        pinDialog(title, p -> { if (pinHash(p).equals(prefs.getString("pin", ""))) ok.run(); else toast("Falsche PIN"); });
+        if (pin.waitSeconds() > 0) { toast("Zu viele Versuche. Bitte in " + pin.waitSeconds() + " s erneut."); return; }
+        pinDialog(title, p -> {
+            if (pin.check(p)) ok.run();
+            else if (pin.waitSeconds() > 0) toast("Zu viele Versuche. Bitte in " + pin.waitSeconds() + " s erneut.");
+            else toast("Falsche PIN");
+        });
     }
 
     void newPin(Runnable then) {
         pinDialog("Neue PIN", a -> ui.post(() -> pinDialog("PIN wiederholen", b -> {
             if (!a.equals(b)) { toast("PINs sind verschieden"); return; }
-            prefs.edit().putString("pin", pinHash(a)).apply();
+            pin.set(a);
             if (then != null) then.run();
             refreshPage();
         })));
@@ -2870,7 +3796,7 @@ public class MainActivity extends Activity {
         if (!hasPin()) { newPin(null); return; }
         menu("App-Sperre", null, Arrays.asList("PIN ändern", "PIN entfernen"), Arrays.asList(null, "Alle Apps frei"), which -> askPin("Aktuelle PIN", () -> {
             if (which == 0) newPin(null);
-            else { prefs.edit().remove("pin").remove("locked").apply(); refreshPage(); }
+            else { pin.clear(); prefs.edit().remove("locked").apply(); refreshPage(); }
         }));
     }
 
@@ -2886,7 +3812,8 @@ public class MainActivity extends Activity {
         int i = pref("bootApp", 0);
         if (i == 0) return;
         String pkg = GOTO_APPS[i];
-        if ("last".equals(pkg)) pkg = prefs.getString("lastApp", null);
+        if ("media".equals(pkg)) pkg = mediaApp;
+        else if ("last".equals(pkg)) pkg = prefs.getString("lastApp", null);
         else if (!installed(pkg) && pkg.equals("org.smarttube.stable")) pkg = "org.smarttube.beta";
         if (pkg == null || !installed(pkg)) return;
         String p = pkg;
@@ -2907,8 +3834,11 @@ public class MainActivity extends Activity {
         out.add(setRow("Wetter-Ort", prefs.getString("wxCity", "").isEmpty() ? "Nicht gesetzt" : prefs.getString("wxCity", ""), null, this::cityDialog));
         out.add(choiceCard("Überraschungsfilm: Länge", "surpriseLen", new String[] {"Egal", "Kurz", "Normal", "Lang"}, 0));
         out.add(genreCard("surpriseGenre", "Überraschungsfilm: Genre"));
+        out.add(choiceCard("Filmabend", "fa_on", new String[] {"An", "Aus"}, 0));
+        out.add(choiceCard("Musikvideo-Kanal", "mv_on", new String[] {"An", "Aus"}, 0));
+        if (jf.hasMusicVideos()) out.add(genreCard("mvGenre", "Musikvideos: Genre", true));
         out.add(setRow("Überrasch mich", "Zufälligen Film öffnen", null, this::surprise));
-        out.add(choiceCard("Nach dem Einschalten", "bootApp", new String[] {"Nichts öffnen", "Moonfin", "SmartTube", "Letzte App"}, 0));
+        out.add(choiceCard("Nach dem Einschalten", "bootApp", new String[] {"Nichts öffnen", mediaLabel("Medien-App"), "SmartTube", "Letzte App"}, 0));
         out.add(setRow("App-Sperre", hasPin() ? prefs.getStringSet("locked", Collections.emptySet()).size() + " Apps gesperrt" : "PIN festlegen", null, this::pinMenu));
         return out;
     }
@@ -2936,7 +3866,13 @@ public class MainActivity extends Activity {
 
     /** A "Startseite" setting changed: apply what is already on screen. */
     void onPref(String key) {
-        if (key.equals("hide_now")) {
+        if (key.equals("accentImg")) {
+            if (pref(key, 0) == 0) { bgAccentKey = null; applyAccent(bg[bgFront].getDrawable(), bgKey); } else Accent.brand(true);
+        } else if (key.equals("tod")) {
+            applyTimeOfDay(true);
+        } else if (key.equals("mv_on")) {
+            mvRow();
+        } else if (key.equals("hide_now")) {
             nowTick.run();
         } else if (key.equals("wxOn")) {
             wxTick.run();
@@ -3018,14 +3954,13 @@ public class MainActivity extends Activity {
         stopTheme();
         stopRotation();
         ui.removeCallbacks(trailerStart);
-        pageLayer.setBackgroundColor(BG); // pure black like the Fire TV menus
         View body = pageBodies.get(kind);
         if (body == null) {
             body = buildPage(kind);
             pageBodies.put(kind, body);
             FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(-1, -1);
             blp.topMargin = dp(74); // below the fixed menu: content is cut at the bar's lower edge, never slides under its icons
-            pageLayer.addView(body, 0, blp);
+            pageLayer.addView(body, 1, blp); // above the light fields
         }
         // the menu stays where it is (same views, so no flicker); only the highlighted item changes
         if (pageNav == null) {

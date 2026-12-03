@@ -30,11 +30,13 @@ final class RoundImage extends View {
     }
 
     void set(Bitmap b, boolean crossfade) {
+        released = false;
         if (b == cur) return;
         if (fade != null) fade.cancel();
         prev = crossfade ? cur : null;
         prevShader = crossfade ? curShader : null;
         cur = b;
+        paint.setShader(null); // the paint kept the last shader, and with it the released bitmap (18 MB over all cards)
         curShader = b == null ? null : new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
         t = 1f;
         if (prev != null && cur != null) {
@@ -43,6 +45,19 @@ final class RoundImage extends View {
             fade.start();
         }
         invalidate();
+    }
+
+    boolean loading;
+    boolean released; // no full picture: not loaded yet or dropped; the tag names the url, Img.reload brings it
+    String hash;      // BlurHash of the tagged picture: what a released tile shows (2.5 KB instead of ~140)
+
+    /** Drops the picture (keeps the tag, shows the BlurHash preview). Only url pictures: anything else could not be reloaded. */
+    boolean release() {
+        if (released || !(getTag() instanceof String) || cur == null && prev == null) return false;
+        Bitmap blur = hash == null ? null : Img.BLURS.get(hash);
+        set(blur, false);
+        released = true;
+        return true;
     }
 
     final Paint empty = new Paint(Paint.ANTI_ALIAS_FLAG);

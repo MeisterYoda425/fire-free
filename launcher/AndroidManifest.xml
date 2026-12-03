@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="de.firefree.launcher"
-    android:versionCode="10002"
-    android:versionName="1.0.2">
+    android:versionCode="10003"
+    android:versionName="1.0.3">
 
     <!-- targetSdk 28: no package-visibility rules, so the app list works without QUERY_ALL_PACKAGES -->
     <uses-sdk android:minSdkVersion="25" android:targetSdkVersion="28" />
@@ -11,6 +11,8 @@
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
     <!-- granted once via adb (pm grant): lets Fire Free re-enable its Home service after updates -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <!-- "Update" in Einstellungen: the system installer shows its own confirm dialog; Fire Free never installs silently -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- "Apps: zuletzt benutzt": granted once via adb (appops set ... GET_USAGE_STATS allow) -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
@@ -21,8 +23,9 @@
         android:label="Fire Free"
         android:icon="@drawable/ic_launcher"
         android:banner="@drawable/banner"
+        android:allowBackup="false"
         android:usesCleartextTraffic="true"
-        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        android:theme="@style/Home">
 
         <activity
             android:name=".MainActivity"
@@ -40,6 +43,12 @@
             </intent-filter>
         </activity>
 
+        <!-- full-screen music video channel and the film evening picker, both started from the home screen; they close on Home or screen off -->
+        <activity android:name=".MusicVideoActivity" android:exported="false" android:stateNotNeeded="true"
+            android:excludeFromRecents="true" android:screenOrientation="landscape" />
+        <activity android:name=".FilmAbendActivity" android:exported="false" android:stateNotNeeded="true"
+            android:excludeFromRecents="true" android:screenOrientation="landscape" />
+
         <!-- after an update of Fire Free or a reboot: switch the Home service back on at once -->
         <receiver android:name=".Revive" android:exported="false">
             <intent-filter>
@@ -47,6 +56,9 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <!-- answer of the installer session started by Updater (confirm dialog, failure, success) -->
+        <receiver android:name=".UpdateResult" android:exported="false" />
 
         <!-- Fire OS ignores third-party home apps; this service bounces the Amazon home back to ours -->
         <service
