@@ -13,7 +13,7 @@ import org.json.JSONObject;
 
 /**
  * Quiet mode while this user plays music (anywhere): large cover, title, artist and the synced lyrics. The session is polled
- * (every 5 s while shown, every 15 s while waiting for music); between polls the position is counted locally (PlayClock).
+ * (every 3 s while shown, every 6 s while waiting for music); between polls the position is counted locally (PlayClock).
  * Lives inside the quiet screen's drifting box, so the burn-in drift applies; the clock of the quiet screen drives frame().
  */
 final class MusicStage extends FrameLayout {
@@ -84,16 +84,16 @@ final class MusicStage extends FrameLayout {
     /** Cover and text left, lyrics right; without lyrics the cover moves to the middle and grows. */
     private void layout(boolean lyricsOn) {
         hasLyrics = lyricsOn;
-        int side = a.dp(lyricsOn ? 300 : 400);
+        int side = a.dp(lyricsOn ? 260 : 400);
         LinearLayout.LayoutParams cp = (LinearLayout.LayoutParams) cover.getLayoutParams();
         cp.width = cp.height = side;
         cover.setLayoutParams(cp);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(side, -2, lyricsOn ? Gravity.START | Gravity.CENTER_VERTICAL : Gravity.CENTER);
-        lp.setMarginStart(lyricsOn ? a.dp(96) : 0);
+        lp.setMarginStart(lyricsOn ? a.dp(80) : 0);
         left.setLayoutParams(lp);
         left.setGravity(Gravity.START);
         FrameLayout.LayoutParams ly = new FrameLayout.LayoutParams(a.dp(480), -1, Gravity.END);
-        ly.setMarginEnd(a.dp(96));
+        ly.setMarginEnd(a.dp(64)); // 960 - 64 - 480 = 416: 76 dp clear of the cover (80 + 260)
         ly.topMargin = ly.bottomMargin = a.dp(60);
         lyr.setLayoutParams(ly);
         lyr.setVisibility(lyricsOn ? VISIBLE : GONE);
@@ -143,7 +143,7 @@ final class MusicStage extends FrameLayout {
             boolean fok = ok;
             a.ui.post(() -> { if (on && fok) apply(f); });
         });
-        a.ui.postDelayed(poll, shown ? 5000 : 15_000);
+        a.ui.postDelayed(poll, shown ? 3000 : 6000);
     }
 
     private void apply(JSONObject s) {
@@ -212,13 +212,13 @@ final class MusicStage extends FrameLayout {
             if (a.motionAllowed()) animate().alpha(1f).setDuration(900).setInterpolator(MainActivity.EASE).start(); else setAlpha(1f);
             if (self) { a.ui.removeCallbacks(selfFrame); a.ui.post(selfFrame); }
             a.ui.removeCallbacks(poll);
-            a.ui.postDelayed(poll, 5000);
+            a.ui.postDelayed(poll, 3000);
         } else {
             a.ui.removeCallbacks(selfFrame);
             setVisibility(GONE);
             setAlpha(1f);
             a.ui.removeCallbacks(poll);
-            a.ui.postDelayed(poll, 15_000);
+            a.ui.postDelayed(poll, 6000);
         }
     }
 

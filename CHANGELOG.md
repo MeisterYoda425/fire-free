@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.4
+
+- Quiet mode with lyrics: the text no longer runs over the cover, the light fields no longer slow it down, and new songs appear sooner.
+- Einstellungen › Fire Free: uninstall entry.
+
 ## 1.0.3
 
 - Updates on the TV (Einstellungen › Fire Free): download from GitHub, checked by checksum and signature, confirmed by you.

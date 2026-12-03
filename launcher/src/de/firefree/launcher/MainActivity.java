@@ -2631,6 +2631,11 @@ public class MainActivity extends Activity {
             refreshPage();
         }));
         else out.add(setRow("Jellyfin verbinden", "Server koppeln", null, this::connectDialog));
+        out.add(setRow("Fire Free deinstallieren", "", "Entfernt Fire Free vom Fire TV. Danach führt die Home-Taste wieder zu Amazons Startseite.", () -> {
+            Runnable go = () -> startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + getPackageName()))); // Fire OS asks once more
+            menu("Fire Free deinstallieren?", "Einstellungen, Anmeldung und PIN werden gelöscht.", java.util.Arrays.asList("Abbrechen", "Deinstallieren"), java.util.Arrays.asList((String) null, null),
+                    w -> { if (w == 1) { if (hasPin()) askPin("PIN", go); else go.run(); } });
+        }));
         return out;
     }
 
@@ -2679,9 +2684,9 @@ public class MainActivity extends Activity {
     void buildAmbient() {
         ambient = new FrameLayout(this);
         ambient.setBackgroundColor(BG);
-        aurora = new Aurora(this);
+        aurora = Aurora.layer(this); // small texture: lyrics sweeping at 30 fps above it must not redraw the fields
         aurora.setOutlineProvider(null);
-        ambient.addView(aurora, new FrameLayout.LayoutParams(-1, -1));
+        ambient.addView(aurora, Aurora.liveSize(this));
 
         FrameLayout box = new FrameLayout(this); // drifts as a whole (burn-in)
         box.setTranslationZ(3);

@@ -63,15 +63,21 @@ final class Aurora extends View {
 
     void setTime(long ms) { t = ms; }
 
-    /** Page background with its own 10 fps clock, running only while visible. Drawn into a texture, so a list scrolling above it at 60 fps does not redraw the fields. */
-    static Aurora live(Context c, boolean motion) {
+    /** Drawn into a small texture (1/16 of the pixels, soft fields look the same scaled up); add it with liveSize(). The caller keeps the time. */
+    static Aurora layer(Context c) {
         Aurora a = new Aurora(c);
         a.setBackgroundColor(0xFF000000);
         a.setLayerType(LAYER_TYPE_HARDWARE, null);
         a.setPivotX(0);
         a.setPivotY(0);
-        a.setScaleX(DIV); // the texture has 1/16 of the pixels; soft fields look the same scaled up
+        a.setScaleX(DIV);
         a.setScaleY(DIV);
+        return a;
+    }
+
+    /** Page background with its own 10 fps clock, running only while visible. Drawn into a texture, so a list scrolling above it at 60 fps does not redraw the fields. */
+    static Aurora live(Context c, boolean motion) {
+        Aurora a = layer(c);
         a.setTime(android.os.SystemClock.uptimeMillis()); // pages show where the drift is now, not always the same start
         a.motion = motion;
         a.live = true;
