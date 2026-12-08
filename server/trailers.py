@@ -512,7 +512,7 @@ def set_config(c):
     pm = c.pathmap()
     musicvideos.OUT[0] = (lambda p: ffconfig.map_out(p, pm)) if pm else (lambda p: p)
     musicvideos.ROOT = mvremux.ROOT = (c.roots["musikvideos"] or [os.path.join(HOME, "keine-musikvideos")])[0]
-    musicvideos.MUSIC = tuple(r + "/" for r in c.roots["musik"]) or ("\0",)
+    musicvideos.MUSIC = tuple(r + "/" for r in c.roots["musik"] + c.roots["playlists"]) or ("\0",)
     musicvideos.MIN_HEIGHT[0] = int(c.get("musikvideo_mindesthoehe") or 240)
     if not c.legacy:
         musicfix.BACKUP_DIR = os.path.join(HOME, "sicherung")
