@@ -1445,7 +1445,9 @@ def kinocheck(item):
         except Exception:
             continue
         vids = [d.get("trailer")] + [v for v in d.get("videos") or [] if "trailer" in (v.get("title") or "").lower()]
-        out += [f"https://www.youtube.com/watch?v={v['youtube_video_id']}" for v in vids if v and v.get("youtube_video_id")]
+        named = re.compile(title_rx(item), re.I)  # KinoCheck sometimes answers with another film's trailer ("Der Pianist" got "The Pitt")
+        out += [f"https://www.youtube.com/watch?v={v['youtube_video_id']}" for v in vids
+                if v and v.get("youtube_video_id") and named.search(v.get("title") or "")]
     return out
 
 
@@ -1933,6 +1935,16 @@ def trailers_once(items):
         t = target_for(i)
         return bool(t) and os.path.exists(t) == bool(i.get("LocalTrailerCount")) and time.time() - failed.get(i["Id"], 0) >= 7 * 86400
 
+    if c.on("trailer"):  # one line per pass: where every title stands, so "why so few?" has an answer
+        has = sum(1 for i in items if i.get("LocalTrailerCount"))
+        tg = {i["Id"]: target_for(i) for i in todo}
+        wait = [i for i in todo if tg[i["Id"]] and time.time() - failed.get(i["Id"], 0) < 7 * 86400]
+        other = sum(1 for i in todo if i.get("LocalTrailerCount") and tg[i["Id"]] and not os.path.exists(tg[i["Id"]]))
+        log(f"Trailer-Übersicht: {len(items)} Titel, {has} mit Trailer"
+            + (f" ({len(renewed & {i['Id'] for i in items})} schon erneuert)" if replace else "")
+            + f", {sum(1 for i in todo if wanted(i))} jetzt dran, {len(wait)} warten nach erfolgloser Suche (7 Tage)"
+            + f", {sum(1 for i in todo if not tg[i['Id']])} ohne passenden Ordner"
+            + (f", {other} mit anders benanntem Trailer (bleibt)" if other else ""))
     P = Progress("Trailer", sum(1 for i in todo if wanted(i)), f"von {len(items)} Titeln laden oder erneuern" if c.on("trailer") else None)
     done = fails = 0
 
@@ -2865,6 +2877,8 @@ def _self_check():
         auditfix.self_check()
     musicfix.self_check()
     # sources_for: every Jellyfin link first (deduplicated), searches last; no TMDB id -> no KinoCheck call
+    assert re.search(title_rx({"Name": "Der Pianist", "OriginalTitle": "The Pianist"}), "The Pianist - Trailer", re.I)
+    assert not re.search(title_rx({"Name": "Der Pianist", "OriginalTitle": "The Pianist"}), "The Pitt | Offizieller Trailer | HBO Max", re.I)
     s = sources_for({"Name": "Airwolf", "Type": "Movie", "ProductionYear": 1984, "RemoteTrailers": [{"Url": "u"}, {"Url": "v"}, {"Url": "u"}]})
     assert s[:3] == [("u", False), ("v", False), ("ytsearch5:Airwolf 1984 official trailer", True)], s
     assert all(flag for _, flag in s[2:])
