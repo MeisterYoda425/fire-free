@@ -558,10 +558,10 @@ def run_checks(c):
     for n in c.notes:
         add(False, n)
     old = [x["text"] for x in CHECKS]
-    CHECKS[:] = [dict(x, text=scrub(x["text"])) for x in out]
-    for x in CHECKS:
-        if x["text"] not in old:
-            log(("Prüfung: " if x["ok"] else "✗ Prüfung: ") + x["text"])
+    CHECKS[:] = [dict(x, text=scrub(x["text"])) for x in out]  # the open page: no paths outside /data
+    for x, raw in zip(CHECKS, out):
+        if x["text"] not in old:  # the log is the owner's own: the whole folder, so a wrong mount or PATH_MAP is easy to see
+            log(("Prüfung: " if x["ok"] else "✗ Prüfung: ") + (raw["text"].replace(KEY, "***") if KEY else raw["text"]))
 
 
 def reload_config(first=False):

@@ -13,9 +13,9 @@ services:
       JELLYFIN_URL: "http://IP-DEINES-NAS:8096"        # <-- Adresse deines Jellyfin
       JELLYFIN_API_KEY: ""                             # <-- Jellyfin: Dashboard > API-Schlüssel > +
       OWNER: "1026:100"                                # <-- wie oben
-      PATH_MAP: ""                                     # nur wenn Jellyfin die Ordner anders nennt, z. B. /media=/data/video
+      PATH_MAP: "/volume1/video=/data/video"           # <-- Jellyfins Name des Ordners = Name im Container (wie unten)
       TZ: "Europe/Berlin"
     volumes:
       - /volume1/docker/fire-free:/config              # <-- leerer Ordner für Einstellungen (vorher anlegen)
-      - /volume1/video:/data/video                     # <-- deine Medienordner
-      - /volume1/music:/data/music                     # <--
+      - "/volume1/video:/data/video"                   # <-- dein Medienordner (File Station > Eigenschaften > Speicherort)
+      # - "/volume1/music:/data/music"                 # weitere Ordner: Zeile ohne # und in PATH_MAP mit | anhängen

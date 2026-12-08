@@ -4,17 +4,42 @@ Ein Dienst für dein NAS, der deine Jellyfin-Bibliothek pflegt. **Die Fire-Free-
 
 Nach der Einrichtung sind nur vier Dinge an: **Trailer laden, Titelmusik, Wächter, Status-Seite**. Sie laden fehlende Dateien dazu und ersetzen nichts. Alles, was Dateien verschiebt, umbenennt, umschreibt oder umwandelt, ist aus und beginnt mit einem **Probelauf**, der nur ins Protokoll schreibt. Mach trotzdem vorher eine Sicherung.
 
-## Synology in fünf Schritten (fertiges Image)
+## Synology in sechs Schritten (fertiges Image)
 
-1. Paket-Zentrum: „Container Manager“ installieren. In der File Station den leeren Ordner `docker/fire-free` anlegen.
-2. In Jellyfin: Dashboard > API-Schlüssel > **+**, Name „Fire Free“.
-3. Benutzernummer finden: Systemsteuerung > Terminal & SNMP > SSH einschalten, am PC `ssh DEINNAME@IP-DEINES-NAS`, dann `id`. Merke `uid` und `gid`, SSH wieder ausschalten. Dieser Benutzer braucht „Lesen/Schreiben“ für `docker`, `video` und `music`.
-4. Container Manager > Projekt > Erstellen, Name `fire-free`, Pfad `docker/fire-free`, Quelle „compose.yaml erstellen“: den Text aus [compose.image.yaml](compose.image.yaml) einfügen und die Zeilen mit `<--` anpassen. Weiter > Fertig.
-5. `http://IP-DEINES-NAS:8095` öffnen und **innerhalb von 30 Minuten ein Passwort festlegen**. Danach alles auf der Seite einstellen.
+1. **Vorbereiten.** Paket-Zentrum: „Container Manager“ installieren. In der File Station den leeren Ordner `docker/fire-free` anlegen.
+2. **Jellyfin-Schlüssel.** In Jellyfin: Dashboard > API-Schlüssel > **+**, Name „Fire Free“. Den Schlüssel nur in die YAML eintragen, nie in Chats, Foren oder Screenshots. Ist er doch irgendwo gelandet: neuen anlegen, alten löschen.
+3. **Benutzernummer.** Systemsteuerung > Terminal & SNMP > SSH einschalten, am PC `ssh DEINNAME@IP-DEINES-NAS`, dann `id`. Merke `uid` und `gid` (z. B. 1026 und 100), SSH wieder ausschalten. Dieser Benutzer braucht in der File Station (Rechtsklick > Eigenschaften > Berechtigung) „Lesen/Schreiben“ für `docker/fire-free` und deine Medien.
+4. **Pfade herausfinden.** Zwei Namen zählen, und beide müssen stimmen:
+   - **Auf dem NAS:** File Station > Rechtsklick auf deinen Medienordner > Eigenschaften > *Speicherort*, z. B. `/volume2/Freigabe 2/Medien`. Achte auf die Nummer hinter `volume`.
+   - **In Jellyfin:** Dashboard > Bibliotheken > bei jeder Bibliothek die Ordner. Im Synology-Paket in der Regel derselbe Pfad wie oben.
+5. **Projekt anlegen.** Container Manager > Projekt > Erstellen, Name `fire-free`, Pfad `docker/fire-free`, Quelle „compose.yaml erstellen“, den Text aus [compose.image.yaml](compose.image.yaml) einfügen und die Zeilen mit `<--` anpassen. Am einfachsten bindest du den **gemeinsamen Oberordner** aller Bibliotheken ein und nennst ihn unter `PATH_MAP` noch einmal (Beispiel unten). Weiter > Fertig.
+6. **Passwort festlegen.** `http://IP-DEINES-NAS:8095` öffnen (die Adresse, mit der du DSM öffnest, ohne `:5000`) und **innerhalb von 30 Minuten nach dem Start** ein Passwort festlegen. Danach alles auf der Seite einstellen. Unter „Prüfungen“ muss alles grün sein.
 
-Aktualisieren: Container Manager > Image > `fire-free-server` > Aktualisieren, danach das Projekt neu starten. Das Image wird jede Woche neu gebaut (Intel/AMD und ARM). Es wurde noch auf keinem echten Synology erprobt.
+**Beispiel** (Medien liegen unter `/volume2/Freigabe 2/Medien`, Jellyfin nennt sie genauso):
 
-Passwort vergessen: `passwort.json` im Ordner `docker/fire-free` löschen, Projekt neu starten.
+```yaml
+    environment:
+      PATH_MAP: "/volume2/Freigabe 2/Medien=/data/medien"
+    volumes:
+      - /volume1/docker/fire-free:/config
+      - "/volume2/Freigabe 2/Medien:/data/medien"
+```
+
+Links vom Doppelpunkt steht der Ordner auf dem NAS, rechts der Name im Container. Pfade mit Leerzeichen in Anführungszeichen setzen.
+
+**Wenn es hakt**
+
+| Meldung oder Zeichen | Ursache und Lösung |
+|---|---|
+| `Bind mount failed: '/volume1/...' does not exist` | Der Ordner links vom Doppelpunkt existiert so nicht. Pfad aus Schritt 4 übernehmen, Volume-Nummer prüfen. |
+| Seite `:8095` lädt nicht | Container läuft nicht (Container Manager > Container > fire-free > Protokoll) oder die **Firewall** blockiert: Systemsteuerung > Sicherheit > Firewall > Regel „Zulassen“ für Port 8095 aus dem eigenen Netz. |
+| `API-Schlüssel ist ungültig` | Schlüssel falsch kopiert, gelöscht oder Platzhalter stehen geblieben. Neuen anlegen, in Anführungszeichen eintragen. |
+| `Ordner … ist hier nicht vorhanden` | Jellyfin nennt den Ordner anders, als er eingebunden ist. Den vollen Pfad zeigt das Protokoll des Containers. Fehlt der Ordner im Container: einbinden. Heißt er nur anders: `PATH_MAP` setzen. |
+| `Musikvideos: keine solche Bibliothek` | Normal, solange es in Jellyfin keine gibt. Für Musikvideos: Ordner anlegen, in Jellyfin eine Bibliothek vom Typ **Musikvideos** darauf anlegen, Projekt neu starten, Schalter „Musikvideos“ einschalten. |
+| `Permission denied` im Protokoll | Dem Benutzer aus Schritt 3 fehlen Rechte, oft auf `docker/fire-free`. |
+| Passwort-Feld fehlt | Die 30 Minuten sind vorbei oder es ist schon eines gesetzt. Projekt neu starten und gleich öffnen. Vergessen: `passwort.json` in `docker/fire-free` löschen, neu starten. |
+
+Aktualisieren: Container Manager > Image > `fire-free-server` > Aktualisieren, danach das Projekt neu starten. Das Image wird jede Woche neu gebaut (Intel/AMD und ARM).
 
 ## Synology ohne fertiges Image
 
