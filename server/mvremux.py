@@ -88,9 +88,15 @@ def verify_copy(exe, src, dst):
     if ha != hb:
         return "Stream-Prüfsumme weicht ab"
     r = run_ff(exe, ["-v", "error", "-sseof", "-30", "-i", dst, "-f", "null", "-"], 900)
-    if r.returncode != 0 or r.stderr.strip():
+    if r.returncode != 0 or tail_errors(r.stderr):
         return "Ende lässt sich nicht dekodieren"
     return ""
+
+
+def tail_errors(stderr):
+    """Real decoding errors only: after a jump to the end the null muxer complains about repeated timestamps
+    ("non monotonically increasing dts"), also for the untouched original. That is no damage."""
+    return [ln for ln in stderr.splitlines() if ln.strip() and "non monotonically increasing dts" not in ln]
 
 
 def journal(path, rec):
@@ -359,6 +365,8 @@ def undo(jpath, log=print, load_json=None, save_json=None, state_lists=()):
 
 
 def self_check():
+    assert not tail_errors("[null @ 0x1] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 1 >= 1")
+    assert tail_errors("[vp9 @ 0x2] Corrupt frame detected") and not tail_errors("")
     assert userdata_key("/data/Musikvideos/A - B.mkv") == userdata_key("/x/A - B.MP4") == "a - b"
     assert has_none({}) and has_none(None) and has_none({"Played": False, "PlayCount": 0}) and not has_none({"PlayCount": 2}) and not has_none({"IsFavorite": True})
     d = tempfile.mkdtemp()
