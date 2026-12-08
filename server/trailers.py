@@ -514,6 +514,8 @@ def set_config(c):
     musicvideos.ROOT = mvremux.ROOT = (c.roots["musikvideos"] or [os.path.join(HOME, "keine-musikvideos")])[0]
     musicvideos.MUSIC = tuple(r + "/" for r in c.roots["musik"] + c.roots["playlists"]) or ("\0",)
     musicvideos.MIN_HEIGHT[0] = int(c.get("musikvideo_mindesthoehe") or 240)
+    if c.get("mixplaylist_ordner"):  # also for an existing installation: its playlist folder names live in settings.ini, not in the public code
+        musicfix.PLAYLIST_FOLDERS = ffconfig.split_list(c.get("mixplaylist_ordner"))
     if not c.legacy:
         musicfix.BACKUP_DIR = os.path.join(HOME, "sicherung")
         musicfix.PLAYLIST_FOLDERS = ffconfig.split_list(c.get("mixplaylist_ordner"))
