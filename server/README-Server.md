@@ -39,7 +39,22 @@ Links vom Doppelpunkt steht der Ordner auf dem NAS, rechts der Name im Container
 | `Permission denied` im Protokoll | Dem Benutzer aus Schritt 3 fehlen Rechte, oft auf `docker/fire-free`. |
 | Passwort-Feld fehlt | Die 30 Minuten sind vorbei oder es ist schon eines gesetzt. Projekt neu starten und gleich öffnen. Vergessen: `passwort.json` in `docker/fire-free` löschen, neu starten. |
 
-Aktualisieren: Container Manager > Image > `fire-free-server` > Aktualisieren, danach das Projekt neu starten. Das Image wird jede Woche neu gebaut (Intel/AMD und ARM).
+**Von Hand aktualisieren:** Container Manager > Image > `fire-free-server` > Aktualisieren, danach Projekt > `fire-free` > Aktion > Neu starten. Das Image wird jede Woche neu gebaut (Intel/AMD und ARM).
+
+**Automatisch aktualisieren (empfohlen):**
+
+1. Systemsteuerung > Aufgabenplanung > Erstellen > Geplante Aufgabe > Benutzerdefiniertes Script.
+2. *Allgemein:* Name „Fire Free aktualisieren“, Benutzer **root**.
+3. *Zeitplan:* wöchentlich, Montag, 06:30.
+4. *Aufgabeneinstellungen*, Benutzerdefiniertes Script (den Pfad anpassen, wenn `docker` nicht auf volume1 liegt):
+
+   ```sh
+   cd /volume1/docker/fire-free && docker compose pull && docker compose up -d
+   ```
+
+5. OK. Die Aufgabe einmal markieren und **Ausführen**: Danach zeigt Container Manager > Image ein neues Datum und der Container läuft wieder. Meldet sie „docker: command not found“, statt `docker` den vollen Pfad `/usr/local/bin/docker` schreiben.
+
+Einstellungen, Passwort und Stand bleiben bei jedem Update erhalten (sie liegen in `docker/fire-free`).
 
 ## Synology ohne fertiges Image
 
