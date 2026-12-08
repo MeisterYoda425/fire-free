@@ -332,6 +332,7 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         started = true;
+        settleMotion(); // nothing from before we left plays now
         ui.removeCallbacks(freeRun);
         ui.removeCallbacks(gpuPurge);
         ui.postDelayed(gpuPurge, 10_000);
@@ -342,9 +343,32 @@ public class MainActivity extends Activity {
     protected void onStop() {
         super.onStop();
         started = false;
+        settleMotion(); // an animation cannot run while stopped: it would show up late when we come back
         stoppedAt = SystemClock.elapsedRealtime();
         ui.removeCallbacks(freeRun);
         ui.postDelayed(freeRun, Trim.HIDE_DELAY_MS);
+    }
+
+    /** Press dip, pending OK action, panel/page/detail fades: all brought to their end state, nothing left to play later. */
+    void settleMotion() {
+        Press.reset();
+        if (pageLayer == null) return;
+        if (leaving != null) { leaving.sheet.animate().cancel(); leaving.dim.animate().cancel(); leaving.remove.run(); }
+        if (panel != null) { panel.sheet.animate().cancel(); panel.sheet.setTranslationX(0); panel.dim.animate().cancel(); panel.dim.setAlpha(1f); }
+        pageLayer.animate().cancel();
+        boolean open = pageOpen();
+        pageLayer.setAlpha(open ? 1f : 0f);
+        pageLayer.setVisibility(open ? View.VISIBLE : View.GONE);
+        for (Map.Entry<String, View> e : pageBodies.entrySet()) {
+            View v = e.getValue();
+            v.animate().cancel();
+            boolean me = open && e.getKey().equals(currentPage);
+            v.setAlpha(1f);
+            v.setTranslationX(0);
+            if (!me) v.setVisibility(View.GONE);
+        }
+        if (detail != null) { detail.animate().cancel(); detail.setAlpha(1f); }
+        if (review != null) { review.animate().cancel(); review.setAlpha(1f); }
     }
 
     @Override
@@ -517,6 +541,7 @@ public class MainActivity extends Activity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
         lastInput = SystemClock.elapsedRealtime();
+        if (e.getAction() == KeyEvent.ACTION_UP && Press.isOk(e.getKeyCode())) Press.release(); // the dip ends even if this UP is for another view
         if (e.getAction() == KeyEvent.ACTION_DOWN) foldCard(true);
         if (ambientOn && panel == null) { // the quiet screen decides on its own (QuietKeys); whatever goes wrong in there, the screen is left
             try { return ambKey(e); }
@@ -832,7 +857,7 @@ public class MainActivity extends Activity {
                 ui.post(navSwitch[0]); // same frame as the highlight: page and icon move together
             }
         });
-        b.setOnClickListener(v -> click.run());
+        Press.click(b, 1f, .88f, click);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
         lp.setMargins(0, 0, dp(18), 0); // airy: 60 dp from glyph to glyph
         b.setLayoutParams(lp);
@@ -966,7 +991,9 @@ public class MainActivity extends Activity {
                 return true;
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
-                if (!down && heroCurrent != null) openTitle(heroCurrent);
+                if (heroCurrent == null) return true;
+                if (down) Press.down(heroText, 1f, .97f); // the title text dips at once, the page opens when it is done
+                else { Jf.Item t = heroCurrent; Press.finish(heroText, () -> openTitle(t)); }
                 return true;
             case KeyEvent.KEYCODE_DPAD_UP:
                 if (down && homePill != null) homePill.getChildAt(0).requestFocus();
@@ -1946,7 +1973,7 @@ public class MainActivity extends Activity {
         decorate(card, w, h, () -> { stopRotation(); heroItem(it); });
         card.setBackground(null); // the picture covers it completely: drawing the glass pane under it was pure overdraw
         card.setTag(it); // the Menu key opens itemMenu for it
-        card.setOnClickListener(v -> openTitle(it));
+        Press.click(card, 1.1f, .94f, () -> openTitle(it));
         return card;
     }
 
@@ -2412,8 +2439,8 @@ public class MainActivity extends Activity {
                 img.set(tile, true);
             });
         });
-        v.setOnClickListener(x -> launch(ai.packageName));
-        v.setOnLongClickListener(x -> { appMenu(ri); return true; });
+        Press.click(v, 1.1f, .94f, () -> launch(ai.packageName));
+        v.setOnLongClickListener(x -> { Press.up(x); appMenu(ri); return true; }); // long OK: the dip ends, the menu opens
         return v;
     }
 
@@ -3073,7 +3100,12 @@ public class MainActivity extends Activity {
         switch (ambKeys.key(key, e.getRepeatCount() > 0, SystemClock.elapsedRealtime(), mode, r, vis)) {
             case LEAVE: ambKeys.reset(); hideAmbient(); if (key == QuietKeys.Key.BACK) focusHome(); break;
             case FOCUS: ambShowFocus(); break;
-            case ACTIVATE: ambActivate(); break;
+            case ACTIVATE: { // the selected card dips, then it opens
+                int sel = ambKeys.focus;
+                View[] cv2 = ambViews();
+                Press.tap(sel >= 0 && sel < 4 ? cv2[sel] : null, .96f, () -> { if (ambientOn && ambKeys.focus == sel) ambActivate(); });
+                break;
+            }
             case CLEAR_HINT: ambShowFocus(); ambShowHint(); break;
             case HINT: ambShowHint(); break;
             default: break;
@@ -3253,7 +3285,7 @@ public class MainActivity extends Activity {
         float r = dp(20);
         bg.setCornerRadii(new float[] {r, r, 0, 0, 0, 0, r, r});
         sheet.setBackground(bg);
-        sheet.setPadding(dp(28), dp(36), dp(28), dp(16));
+        sheet.setPadding(dp(32), dp(48), dp(48), dp(40)); // 48 dp from the screen edge: nothing of a row or its ring in the overscan
         TextView t = text(22, INK, true);
         t.setText(title);
         t.setSingleLine(true);
@@ -3325,6 +3357,9 @@ public class MainActivity extends Activity {
             v = text(18, INK2, false);
             v.setText(value);
             v.setPadding(dp(24), 0, 0, 0);
+            v.setSingleLine(true);
+            v.setEllipsize(TextUtils.TruncateAt.END);
+            v.setMaxWidth(dp(300)); // a long value never pushes the title out of the row
             r.addView(v);
         }
         GradientDrawable bg = round(rest, 8), ring = round(0, 8);
@@ -3337,7 +3372,7 @@ public class MainActivity extends Activity {
             ring.setStroke(has ? dp(2) : 0, 0xFFFFFFFF);
             if (vv != null) vv.setTextColor(has ? INK : INK2);
         });
-        r.setOnClickListener(x -> click.run());
+        Press.click(r, 1f, .97f, click);
         return r;
     }
 
@@ -3495,7 +3530,7 @@ public class MainActivity extends Activity {
         box.addView(a);
         box.addView(b);
         decorate(box, wideW, wideW * 9 / 16, () -> hero("Musikkanal", "", "Musikvideos", "Ein endloser Mix aus deiner Bibliothek, bildschirmfüllend.", null));
-        box.setOnClickListener(v -> musicVideos());
+        Press.click(box, 1.1f, .94f, this::musicVideos);
         s.items.addView(box);
     }
 
@@ -3573,7 +3608,7 @@ public class MainActivity extends Activity {
         bar.setContentDescription("Jetzt läuft: " + top);
         decorate(bar, w, h, () -> hero("Jetzt läuft", where, top, sub, null));
         bar.setBackground(null);
-        bar.setOnClickListener(v -> net.execute(() -> {
+        Press.click(bar, 1.1f, .94f, () -> net.execute(() -> {
             try { jf.playPause(s.optString("Id")); ui.postDelayed(nowTick, 700); }
             catch (Exception e) { ui.post(() -> toast("Nicht möglich auf diesem Gerät")); }
         }));
@@ -4137,7 +4172,7 @@ public class MainActivity extends Activity {
         c.setPadding(dp(14), 0, dp(14), 0);
         c.setGravity(Gravity.CENTER_VERTICAL);
         decorate(c, -2, dp(36), null);
-        c.setOnClickListener(v -> click.run());
+        Press.click(c, 1.1f, .94f, click);
         return c;
     }
 
@@ -4230,7 +4265,7 @@ public class MainActivity extends Activity {
         box.addView(a);
         box.addView(b);
         decorate(box, w, dp(72), () -> hero(heroChip, "", t, heroText, null));
-        box.setOnClickListener(v -> click.run());
+        Press.click(box, 1.1f, .94f, click);
         return box;
     }
 

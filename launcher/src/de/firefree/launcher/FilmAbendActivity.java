@@ -207,7 +207,7 @@ public class FilmAbendActivity extends Activity {
         c.setGravity(Gravity.CENTER);
         c.setPadding(dp(22), 0, dp(22), 0);
         c.setFocusable(true);
-        c.setOnClickListener(v -> click.run());
+        Press.click(c, 1.06f, .95f, click);
         c.setOnFocusChangeListener((v, has) -> {
             paintChip((TextView) v, has);
             v.animate().scaleX(has ? 1.06f : 1f).scaleY(has ? 1.06f : 1f).setDuration(200).setInterpolator(EASE).start();
@@ -327,7 +327,7 @@ public class FilmAbendActivity extends Activity {
             v.animate().scaleX(has ? 1.07f : 1f).scaleY(has ? 1.07f : 1f).setDuration(220).setInterpolator(EASE).start();
             if (has) focused(it);
         });
-        box.setOnClickListener(v -> open(it));
+        Press.click(box, 1.07f, .95f, () -> open(it));
         col.addView(box, new LinearLayout.LayoutParams(w, h));
         TextView name = text(18, INK, true), meta = text(14, INK2, false);
         name.setSingleLine(true);
@@ -470,6 +470,7 @@ public class FilmAbendActivity extends Activity {
 
     @Override
     protected void onPause() {
+        Press.reset(); // no dip or late action left over
         left = true;
         stopTrailer();
         super.onPause();

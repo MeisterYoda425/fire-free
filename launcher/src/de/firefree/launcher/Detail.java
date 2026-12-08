@@ -494,7 +494,7 @@ final class Detail extends FrameLayout {
         Img.into(img, Jf.poster(it, 360));
         box.addView(img, new LayoutParams(-1, -1));
         ring(box, 6);
-        box.setOnClickListener(v -> click.run());
+        Press.click(box, 1.06f, .95f, click);
         box.setContentDescription(name);
         c.addView(box, new LinearLayout.LayoutParams(dp(wDp), dp(hDp)));
         TextView t = text(12, INK2, false);
@@ -515,7 +515,7 @@ final class Detail extends FrameLayout {
         Img.into(img, Jf.img(ep, ep.id, "Primary", ep.primaryTag, "maxWidth=640"));
         box.addView(img, new LayoutParams(-1, -1));
         ring(box, 6);
-        box.setOnClickListener(v -> host.play(ep));
+        Press.click(box, 1.06f, .95f, () -> host.play(ep));
         box.setContentDescription(ep.name);
         c.addView(box, new LinearLayout.LayoutParams(dp(220), dp(124)));
         TextView t = text(13, INK, false);
@@ -579,7 +579,7 @@ final class Detail extends FrameLayout {
         c.setPadding(dp(22), 0, dp(22), 0);
         c.setFocusable(true);
         c.setTag(primary ? "x" : null);
-        c.setOnClickListener(v -> click.run());
+        Press.click(c, 1.06f, .95f, click);
         c.setOnFocusChangeListener((v, has) -> {
             paint((TextView) v, has);
             v.animate().scaleX(has ? 1.06f : 1f).scaleY(has ? 1.06f : 1f).setDuration(host.motion() ? 200 : 0).setInterpolator(EASE).start();

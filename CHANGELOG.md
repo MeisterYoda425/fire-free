@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.6
+
+- OK gives immediate feedback (a short press) before an app, title or page opens; nothing replays when you come back.
+- Card info panels and side panels stay inside the screen; long setting values are shortened instead of cut.
+
 ## 1.0.5
 
 - Music video channel: the picture goes straight to the display hardware, so 4K videos no longer pass through the GPU.

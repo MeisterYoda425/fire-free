@@ -72,14 +72,20 @@ final class Unfold extends LinearLayout {
 
     void open(View card, LinearLayout items, int scrollX, int viewport, CardInfo c, boolean motion) {
         close(false);
+        int w = card.getWidth(), h = card.getHeight();
+        float cwNow = w * 1.1f;
+        int[] at = new int[2];
+        items.getLocationOnScreen(at); // screen position of the row's content: scroll included
+        float x = card.getLeft() - w * .05f;
+        // 48 dp from either screen edge, whatever the row's scroll is; no room for the full panel: it gets narrower, never cut off
+        int[] side = Geom.unfoldSide(at[0] + x, cwNow, Math.round(w * (w > h ? 1.2f : w == h ? 1.9f : 1.7f)), a.getResources().getDisplayMetrics().widthPixels, a.dp(48));
+        if (side[1] < a.dp(80)) return; // too little room to read anything: the card stays a card
         this.card = card;
         this.items = items;
-        int w = card.getWidth(), h = card.getHeight();
-        cw = w * 1.1f;
+        cw = cwNow;
         radius = a.dp(6) * 1.1f;
-        info = Math.round(w * (w > h ? 1.2f : w == h ? 1.9f : 1.7f));
-        float x = card.getLeft() - w * .05f;
-        left = x + cw + info - scrollX > viewport - a.dp(24) && card.getLeft() - scrollX > info + a.dp(24);
+        info = side[1];
+        left = side[0] == 1;
         int pw = Math.round(cw) + info, ph = Math.round(h * 1.1f);
         sheen.setShader(new LinearGradient(0, 0, 0, ph * .6f, 0x12FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
         setPadding(left ? 0 : Math.round(cw), 0, left ? Math.round(cw) : 0, 0);
