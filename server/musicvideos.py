@@ -460,10 +460,23 @@ def flatten(done, save, log):
     return moved
 
 
+_HAVE = [None, frozenset()]  # ((folder, mtime_ns), lower-case names of the videos in it)
+
+
 def have(target):
-    """The video exists under either container: a converted mkv (mvremux.py) must never look 'missing' and be downloaded again."""
+    """The video exists under either container (a converted mkv from mvremux.py must never look 'missing') and in any letter
+    case: 'Killing In the Name' from a playlist is the same video as 'Killing In The Name' (once downloaded twice)."""
     base = os.path.splitext(target)[0]
-    return any(os.path.lexists(base + e) for e in VIDEO_EXT)
+    if any(os.path.lexists(base + e) for e in VIDEO_EXT):
+        return True
+    d = os.path.dirname(base)
+    try:
+        key = (d, os.stat(d).st_mtime_ns)
+    except OSError:
+        return False
+    if _HAVE[0] != key:
+        _HAVE[:] = [key, frozenset(os.path.splitext(f)[0].lower() for f in os.listdir(d) if f.lower().endswith(VIDEO_EXT))]
+    return os.path.basename(base).lower() in _HAVE[1]
 
 
 def split_name(f):
@@ -703,4 +716,5 @@ def self_check():
     wd = tempfile.mkdtemp()  # mp4 converted to mkv (or the other way round) is still "there": no second download
     open(os.path.join(wd, "A - B.mkv"), "w").close()
     assert have(os.path.join(wd, "A - B.mp4")) and have(os.path.join(wd, "A - B.mkv")) and not have(os.path.join(wd, "C - D.mkv"))
+    assert have(os.path.join(wd, "a - b.mkv")) and have(os.path.join(wd, "A - b.mp4"))  # letter case does not matter
     shutil.rmtree(wd)
