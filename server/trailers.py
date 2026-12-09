@@ -79,6 +79,8 @@ MVREMUX_USERDATA = os.path.join(HOME, "musicvideos-userdata.json")  # played/fav
 AUDITFIX_UNDO = os.path.join(HOME, "auditfix-undo")  # exists: undo the audit repair from /data/auditfix-undo.jsonl
 WATCHDOG_STATE = os.path.join(HOME, "watchdog.json")  # last good item count per library, duration cache, open alarms
 PAUSE_FILE = os.path.join(HOME, "convert-paused")  # exists: "Umwandlung pausieren" on the status page
+RUN_NOW = os.path.join(HOME, "jetzt-starten")  # "Jetzt kompletten Durchlauf starten": survives the restart between passes
+LYRICS_NOW = os.path.join(HOME, "jetzt-wortgenau")  # the same button for the word-lyrics run
 mediafix.PAUSE_FILE = PAUSE_FILE
 LOG = os.path.join(HOME, "trailers.log")  # readable without root (docker logs need it)
 MIN_HEIGHT = 700  # below 720p a trailer looks worse than no trailer at all (enforced by the download format)
@@ -602,7 +604,7 @@ def ensure_threads():
 
 
 # ---------- Steuerung (nur mit STATUS_PASSWORD) ----------
-ACTIONS = ("pausieren", "fortsetzen", "zuerst", "neu_suchen", "annehmen")  # fixed allow-list
+ACTIONS = ("pausieren", "fortsetzen", "zuerst", "neu_suchen", "annehmen", "starten")  # fixed allow-list
 MAX_BODY = 2048
 KNOWN_TITLES = {}  # Jellyfin id -> title of the last pass: the only ids "Trailer neu suchen" accepts
 RENEW_PENDING = set()  # ids whose renewed-state entry was removed; trailers_once applies it to its in-memory copy
@@ -675,11 +677,28 @@ def basic_ok(header, password):
     return hmac.compare_digest(pw.encode("utf-8"), password.encode("utf-8"))
 
 
+def auto_on():
+    """Switch "Durchläufe automatisch" as saved now (the page changes it between passes, CUR only learns it at the next one)."""
+    try:
+        return ffconfig.load().on("automatik")
+    except Exception:
+        return ffconfig.CUR.on("automatik")
+
+
+def take_flag(path):
+    """True once per press of "Jetzt starten" (the flag file is used up)."""
+    try:
+        os.remove(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def control_state():
     """For the page. Without STATUS_PASSWORD only {'aktiv': False}: no file names, no titles."""
     if not controls_on():
         return {"aktiv": False, "einrichten": True} if setup_open() else {"aktiv": False}
-    return {"aktiv": True, "pausiert": mediafix.paused(), "fenster": os.environ.get("CONVERT_HOURS", "23-7"),
+    return {"aktiv": True, "automatik": auto_on(), "angefordert": os.path.exists(RUN_NOW), "pausiert": mediafix.paused(), "fenster": os.environ.get("CONVERT_HOURS", "23-7"),
             "offen": mediafix.window_open(), "warteschlange": list(mediafix.QUEUE),
             "titel": sorted(([i, n] for i, n in KNOWN_TITLES.items()), key=lambda t: t[1].lower())}
 
@@ -698,6 +717,12 @@ def do_action(body):
         return 400, "unbekannte Aktion"
     if act in ("zuerst", "neu_suchen", "annehmen") and not (isinstance(ident, str) and 0 < len(ident) <= 120):
         return 400, "Kennung fehlt"
+    if act == "starten":
+        for f in (RUN_NOW, LYRICS_NOW):
+            open(f, "w").close()
+        WAKE_MAIN.set()
+        log("Steuerung: kompletter Durchlauf von Hand gestartet")
+        return 200, "Durchlauf startet. Läuft gerade einer, beginnt der nächste direkt danach."
     if act == "pausieren":
         open(PAUSE_FILE, "w").close()
         log("Steuerung: Umwandlung pausiert")
@@ -785,6 +810,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <div id="notes"></div>
 <h2>Jetzt</h2><div id="stages"></div>
 <div id="ctl" hidden><h2>Steuerung</h2>
+<div class="ctl"><button id="go" type="button">Jetzt kompletten Durchlauf starten</button><span id="gos" class="mu"></span></div>
 <div class="ctl"><button id="pz" type="button"></button><span id="pzs" class="mu"></span></div>
 <div id="queue"></div>
 <div class="ctl" style="margin-top:20px"><input id="tf" placeholder="Titel suchen" autocomplete="off"><select id="ts"></select><button id="tb" type="button">Trailer neu suchen</button></div>
@@ -917,6 +943,8 @@ function render(d){
   }
   const sc=d.steuerung||{};$('ctl').hidden=!sc.aktiv;
   if(sc.aktiv){
+    $('go').onclick=()=>act('starten');
+    $('gos').textContent=(sc.angefordert?'angefordert · ':'')+(sc.automatik?'Durchläufe automatisch: an':'Durchläufe automatisch: aus (nur über diesen Knopf)');
     $('pz').textContent=sc.pausiert?'Umwandlung fortsetzen':'Umwandlung pausieren';
     $('pz').onclick=()=>act(sc.pausiert?'fortsetzen':'pausieren');
     $('pzs').textContent=(sc.pausiert?'pausiert · ':'')+'Neu kodieren: '+sc.fenster+(sc.offen?' (jetzt offen)':' (jetzt zu)');
@@ -1296,12 +1324,33 @@ def lyrics_first_wait():
     return 0.0
 
 
-def lyrics_loop(popen=subprocess.Popen, waitf=None, clock=time.time, first_wait=None):
+def lyrics_wait(sec):
+    """Default wait of lyrics_loop in 5 s steps: True = the service stops; False = time is over or "Jetzt starten" was pressed."""
+    end = time.time() + sec
+    while not os.path.exists(LYRICS_NOW) and end > time.time():
+        if LYRICS_STOP.wait(min(5.0, end - time.time())):
+            return True
+    return LYRICS_STOP.is_set()
+
+
+def lyrics_gate(waitf, seconds, auto):
+    """Pause before the next run: `seconds` (automatic) or, with "Durchläufe automatisch" off, until the button. True = stop."""
+    while True:
+        on = auto()
+        if waitf(seconds if on else 3600):
+            return True
+        if take_flag(LYRICS_NOW) or (on and auto()):
+            return False
+
+
+def lyrics_loop(popen=subprocess.Popen, waitf=None, clock=time.time, first_wait=None, auto=None):
     """Supervisor thread. Starts the child when allowed, waits for it in small steps (stop event), then waits out LYRICS_EVERY
-    (counted from the start) or, after a crash, a growing back-off. `waitf(seconds)` -> True when the service is stopping."""
-    waitf = waitf or LYRICS_STOP.wait
+    (counted from the start) or, after a crash, a growing back-off. `waitf(seconds)` -> True when the service is stopping.
+    "Durchläufe automatisch" off: a run starts only after "Jetzt kompletten Durchlauf starten"."""
+    waitf = waitf or lyrics_wait
+    auto = auto or auto_on
     fails = 0
-    if waitf(lyrics_first_wait() if first_wait is None else first_wait):
+    if lyrics_gate(waitf, lyrics_first_wait() if first_wait is None else first_wait, auto):
         return
     while not LYRICS_STOP.is_set() and ffconfig.CUR.on("wortgenau"):
         if not lyrics_ready():
@@ -1339,7 +1388,7 @@ def lyrics_loop(popen=subprocess.Popen, waitf=None, clock=time.time, first_wait=
             fails += 1
             pause = min(3600, 60 * 2 ** fails)
             log(f"Wortgenaue Texte: Lauf endete mit Code {rc} (neuer Versuch in {int(pause / 60)} Min.)")
-        if waitf(pause):
+        if (lyrics_gate(waitf, pause, auto) if rc == 0 else waitf(pause)):
             return
 
 
@@ -2673,7 +2722,7 @@ def lyrics_checks():
                 if len(waits) >= stop_after:
                     LYRICS_STOP.set()
                 return LYRICS_STOP.is_set()
-            lyrics_loop(popen=popen, waitf=waitf, clock=clock or time.time, first_wait=0)
+            lyrics_loop(popen=popen, waitf=waitf, clock=clock or time.time, first_wait=0, auto=lambda: True)
         run_loop([FakeProc(0), FakeProc(0)], 4)
         assert len(started) == 1 and waits[-1] > LYRICS_EVERY - 100, waits  # finished: wait out the 6 h, only then the next
         run_loop([FakeProc(1), FakeProc(1), FakeProc(0)], 6)
@@ -2941,8 +2990,9 @@ def _self_check():
     import http.client, tempfile as _tf
     td = _tf.mkdtemp()
     g = globals()
-    old = {k: g[k] for k in ("RENEWED", "FAILED", "PAUSE_FILE", "WATCHDOG_STATE")}
-    g.update(RENEWED=os.path.join(td, "r.json"), FAILED=os.path.join(td, "f.json"), PAUSE_FILE=os.path.join(td, "paused"), WATCHDOG_STATE=os.path.join(td, "w.json"))
+    old = {k: g[k] for k in ("RENEWED", "FAILED", "PAUSE_FILE", "WATCHDOG_STATE", "RUN_NOW", "LYRICS_NOW")}
+    g.update(RENEWED=os.path.join(td, "r.json"), FAILED=os.path.join(td, "f.json"), PAUSE_FILE=os.path.join(td, "paused"), WATCHDOG_STATE=os.path.join(td, "w.json"),
+             RUN_NOW=os.path.join(td, "jetzt"), LYRICS_NOW=os.path.join(td, "jetzt-w"))
     old_pw, old_pf, old_titles = os.environ.pop("STATUS_PASSWORD", None), mediafix.PAUSE_FILE, dict(KNOWN_TITLES)
     mediafix.PAUSE_FILE = PAUSE_FILE
     KNOWN_TITLES.clear()
@@ -3018,6 +3068,15 @@ def _self_check():
         assert post({"aktion": "neu_suchen", "id": "nicht-bekannt"})[0] == 404 and post(["pausieren"])[0] == 400
         assert post({"aktion": "pausieren"})[0] == 200 and mediafix.paused() and control_state()["pausiert"]
         assert post({"aktion": "fortsetzen"})[0] == 200 and not mediafix.paused()
+        WAKE_MAIN.clear()
+        assert post({"aktion": "starten"}, auth="falsch")[0] == 401 and not os.path.exists(RUN_NOW)
+        assert post({"aktion": "starten"})[0] == 200 and WAKE_MAIN.is_set() and control_state()["angefordert"]
+        assert take_flag(RUN_NOW) and not take_flag(RUN_NOW) and not control_state()["angefordert"]  # one pass per press
+        waits_ = []  # automatic off: the word-lyrics gate opens only for the button (the flag), once
+        assert lyrics_gate(lambda s_: waits_.append(s_) or False, 5, lambda: False) is False and waits_ == [3600]
+        assert not os.path.exists(LYRICS_NOW)
+        assert lyrics_gate(lambda s_: waits_.append(s_) or len(waits_) > 3, 5, lambda: False) is True  # no flag: waits on
+        assert lyrics_gate(lambda s_: False, 5, lambda: True) is False  # automatic on: the time alone ends it
         assert post({"aktion": "neu_suchen", "id": "abc123"})[0] == 200 and load_json(RENEWED, []) == ["zzz"] and drain_renew() == {"abc123"} and not drain_renew()
         mediafix.QUEUE[:] = [{"id": "q1", "name": "A.avi", "art": "neu kodieren"}]
         assert post({"aktion": "zuerst", "id": "q1"})[0] == 200 and mediafix.PRIORITY == ["q1"]
@@ -3160,8 +3219,16 @@ if __name__ == "__main__":
         if guard_on(_what) and any(os.path.exists(f) for f in _flags):
             mediafix.want(_what)
     ensure_threads()
+    told = False
     while True:
         WAKE_MAIN.clear()
+        if not take_flag(RUN_NOW) and not auto_on():  # automatic off: only the button starts a pass
+            if not told:
+                log("Durchläufe automatisch: aus. Start über „Jetzt kompletten Durchlauf starten“ auf der Status-Seite")
+                told = True
+            WAKE_MAIN.wait()
+            continue
+        told = False
         try:
             if any(ffconfig.CUR.on(k) for k in ("trailer", "titelmusik", "musikvideos", "musikvideos_4k")):
                 update_ytdlp()
@@ -3170,7 +3237,7 @@ if __name__ == "__main__":
         except Exception as e:
             err("Durchlauf", "abgebrochen (neuer Versuch in 10 Min.)", e)
             wait = 600
-        WAKE_MAIN.wait(wait)
+        WAKE_MAIN.wait(wait if auto_on() or wait == 600 else None)
         # Restart only between two conversions: one can take days (it sleeps outside CONVERT_HOURS), and waiting for it
         # here would stop all passes. Busy -> next pass with the code already loaded.
         mediafix.want("Neustart")  # no NEW conversion from now on, else back-to-back ones would never leave a gap

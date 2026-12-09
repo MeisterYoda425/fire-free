@@ -83,6 +83,8 @@ Den Ordner `server` kopieren, `env.example` als `.env` ausfüllen, darin `docker
 
 **Auf der Status-Seite** (mit Passwort; der Benutzername ist egal): Schalter umstellen. Gefährliche Schalter stehen erst auf **Probelauf**. Der nächste Durchlauf schreibt, was er tun würde. Passt das, auf **an** stellen und bestätigen. Änderungen gelten ab dem nächsten Durchlauf, nie mitten in einer Arbeit.
 
+**Durchlauf von Hand:** Der Knopf **Jetzt kompletten Durchlauf starten** startet sofort alles, auch die wortgenauen Liedtexte. Stellst du **Durchläufe automatisch** auf aus, läuft nur noch, was du so startest.
+
 **Ohne Passwort:** die Datei `settings.ini` im Ordner des Dienstes bearbeiten. Dort steht zu jeder Zeile eine Erklärung. Schreibfehler stehen auf der Status-Seite und schalten die Funktion zur Sicherheit aus.
 
 **Ordner auswählen:** Knopf „Ordner auswählen“. Voreingestellt sind die Bibliotheken, die Jellyfin meldet. Nur gewählte Ordner werden gelesen und geändert. „Nicht anfassen“ gewinnt immer, auch für Unterordner.

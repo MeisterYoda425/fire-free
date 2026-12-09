@@ -25,7 +25,7 @@ def run():
         # new installation: harmless defaults, documented file, marker; a deleted settings.ini later never means "everything on"
         c = F.bootstrap(logs.append, home, env, [m1, m2])
         on = {f[0] for f in F.FEATURES if c.active(f[0])}
-        assert on == {"trailer", "titelmusik", "waechter", "statusseite", "steuerung", "umwandeln_umpacken", "umwandeln_ton"} and not c.errors, (on, c.errors)
+        assert on == {"trailer", "titelmusik", "automatik", "waechter", "statusseite", "steuerung", "umwandeln_umpacken", "umwandeln_ton"} and not c.errors, (on, c.errors)
         assert not c.active("umwandeln") and len(logs) == 1 and "neue Installation" in logs[0] and not c.legacy
         open(os.path.join(home, "musicfix-state.json"), "w").close()  # written later by the music repair
         os.remove(os.path.join(home, F.INI))

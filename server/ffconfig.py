@@ -58,6 +58,8 @@ FEATURES = [
     ("umwandeln_video", "Videos umwandeln", "· Bild neu kodieren", "s", "aus", "an", True, "Sehr viel Rechenzeit, auf schwachen NAS Tage je Film."),
     ("umwandeln_gpu", "Videos umwandeln", "· mit Grafikeinheit statt Prozessor", "s", "aus", "aus", False,
      "Braucht /dev/dri (Intel/AMD) oder NVIDIA im Container; sonst wird nicht neu kodiert."),
+    ("automatik", "Dienst", "Durchläufe automatisch", "s", "an", "an", False,
+     "Aus: Durchläufe und wortgenaue Texte starten nur über „Jetzt kompletten Durchlauf starten“ auf der Status-Seite."),
     ("waechter", "Dienst", "Wächter", "s", "an", "an", False, "Meldet, wenn eine Bibliothek plötzlich schrumpft. Liest nur."),
     ("statusseite", "Dienst", "Status-Seite", "s", "an", "an", False, "Aus heißt auch: keine wortgenauen Texte für die App. Wirkt nach einem Neustart."),
     ("steuerung", "Dienst", "Steuerung auf der Status-Seite", "s", "an", "an", False, "Wirkt nur mit STATUS_PASSWORD."),
