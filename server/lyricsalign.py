@@ -5,7 +5,8 @@ Pipeline per song:  audio -> vocal stem (MDX-Net ONNX) -> CTC emissions (MMS-300
                     -> per line: Viterbi forced alignment inside a window around the line's known start
                     -> per-word confidence -> reject rules -> json + enhanced LRC in an OUTPUT folder.
 
-It never writes into a music library and never changes the .lrc files. Output per song (relative path kept):
+`run` (the service) also puts the accepted word timing into the song's .lrc as enhanced LRC (write_elrc), only when the
+.lrc holds exactly the aligned lines; the original is copied once to <home>/lrc-original/. Output per song (relative path kept):
     <out>/words/<rel stem>.words.json     words with start/end/confidence, per line "src": "words" | "line"
     <out>/words/<rel stem>.elrc           enhanced LRC  [mm:ss.xx]<mm:ss.xx>word <mm:ss.xx>word ...
     <out>/done.jsonl                      resume log (one line per finished song)
@@ -1128,6 +1129,69 @@ def copy_result(out, src_key, song, rec):
     return new
 
 
+ELRC_BACKUP = "lrc-original"  # below HOME: each .lrc as it was before word stamps went in (copied once)
+
+
+def write_elrc(song, doc, home=None):
+    """Word timing into the song's own .lrc as enhanced LRC (Symfonium reads it; Jellyfin turns it into Cues and gives every
+    other app the clean line text). Only when the .lrc still holds exactly the lines the words were made for. The original goes
+    once to <home>/lrc-original/<key stem>.lrc. Returns the new [audio size, lrc size, lrc mtime_ns] or None (nothing written)."""
+    lp = song["lrc"]
+    st0 = os.stat(lp)
+    if [st0.st_size, st0.st_mtime_ns] != song["sig"][1:]:
+        return None
+    text = read_text(lp)
+    lines = doc["lines"]
+    if "�" in text or not any(l.get("words") for l in lines) or \
+            [(l["t"], l["text"]) for l in parse_lrc(text)] != [(l["t"], l["text"]) for l in lines]:
+        return None
+    meta = [ln.strip() for ln in text.splitlines() if _META.match(ln.strip())]  # [offset:..], [ar:..] stay
+    new = "\n".join(meta + [to_elrc(lines).rstrip("\n")]) + "\n"
+    if new == text:
+        return None
+    bk = os.path.join(home or HOME, ELRC_BACKUP, *(os.path.splitext(song["key"])[0] + ".lrc").split("/"))
+    if not os.path.exists(bk):  # the first version we ever replace (later runs replace only our own)
+        import shutil
+        os.makedirs(os.path.dirname(bk), exist_ok=True)
+        shutil.copy2(lp, bk)
+    tmp = os.path.join(os.path.dirname(lp), ".%s.ffw-tmp" % os.path.basename(lp))
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(new)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.chmod(tmp, st0.st_mode & 0o7777)
+        os.chown(tmp, st0.st_uid, st0.st_gid)
+    except (OSError, AttributeError):  # not allowed / Windows: the file keeps our owner
+        pass
+    s1 = os.stat(lp)
+    if [s1.st_size, s1.st_mtime_ns] != song["sig"][1:]:  # changed while we wrote: leave it alone
+        os.remove(tmp)
+        return None
+    os.replace(tmp, lp)
+    s2 = os.stat(lp)
+    return [song["sig"][0], s2.st_size, s2.st_mtime_ns]
+
+
+def apply_elrc(out, song, rec, log):
+    """After an accepted song: word stamps into its .lrc, then the new .lrc signature into the result file and the record."""
+    if rec.get("status") != "ok":
+        return rec
+    p = out_path(out, song)
+    try:
+        doc = json.load(open(p, encoding="utf-8"))
+        sig = write_elrc(song, doc, os.path.dirname(os.path.abspath(out)))  # out = <home>/words
+        if not sig:
+            return rec
+        doc["lrc"] = {"size": sig[1], "mtime_ns": sig[2]}
+        atomic_write(p, json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log("Wort-LRC nicht geschrieben: %s (%s)" % (song["key"], e))
+        return rec
+    song["sig"] = sig
+    return dict(rec, sig=sig)
+
+
 def make_processor(out, models, threads, rom):
     """Real work for one song: returns a record; writes <out>/<key>.words.json when accepted."""
     def process(song, lines, h):
@@ -1167,6 +1231,16 @@ def run_batch(songs, out, process, stop_file, pause_file, log, limit=0, only=Non
         run.update(done=finished(), eta_s=None if eta is None else int(eta), updated=int(now()))
         save_state(sp, st)
 
+    n_elrc = 0  # results from before the .lrc got word stamps (and any that missed it): bring them in now
+    for s in songs:
+        r = st["songs"].get(s["key"])
+        if r and r["status"] == "ok" and r.get("sig") == s["sig"]:
+            r2 = apply_elrc(out, s, r, log)
+            if r2 is not r:
+                st["songs"][s["key"]] = r2
+                n_elrc += 1
+    if n_elrc:
+        log("Wort-Zeiten in %d .lrc-Dateien eingetragen (Originale in %s)" % (n_elrc, ELRC_BACKUP))
     save()
     twins = {}  # (audio size, lrc hash) -> key of a finished song
     for k, r in st["songs"].items():
@@ -1212,6 +1286,7 @@ def run_batch(songs, out, process, stop_file, pause_file, log, limit=0, only=Non
             if sl2.st_size != song["sig"][1] or sl2.st_mtime_ns != song["sig"][2]:  # changed while we worked
                 remove_result(out, song["key"])
                 continue
+            rec = apply_elrc(out, song, rec, log)
         except Exception as e:  # one song never stops the run
             old = st["songs"].get(song["key"], {})
             rec = {"sig": song["sig"], "status": "error", "why": ("%s: %s" % (type(e).__name__, e))[:200], "out": None,
@@ -1270,6 +1345,39 @@ def cmd_run(a):
 
 
 # ============================================================ self check (no heavy packages)
+
+def elrc_checks():
+    import tempfile, shutil
+    tmp = tempfile.mkdtemp(prefix="elrc-")
+    try:
+        lib, out, home = os.path.join(tmp, "Musik"), os.path.join(tmp, "h", "words"), os.path.join(tmp, "h")
+        os.makedirs(os.path.join(lib, "A"))
+        open(os.path.join(lib, "A", "s.flac"), "wb").write(b"x" * 9)
+        orig = "[offset:+0]\n[00:01.00]Hello there\n[00:03.00]my friend\n"
+        lp = os.path.join(lib, "A", "s.lrc")
+        open(lp, "w", encoding="utf-8").write(orig)
+        song = scan_library([lib])[0]
+        res = [{"t": 1.0, "text": "Hello there", "words": [{"w": "Hello", "s": 1.05, "e": 1.4}, {"w": "there", "s": 1.5, "e": 2.0}]},
+               {"t": 3.0, "text": "my friend", "words": None}]
+        p = out_path(out, song)
+        os.makedirs(os.path.dirname(p))
+        atomic_write(p, json.dumps(public_doc(song["rel"], res, song["sig"][1:])).encode())
+        rec = apply_elrc(out, song, {"status": "ok", "sig": song["sig"]}, print)
+        new = open(lp, encoding="utf-8").read()
+        assert new == "[offset:+0]\n[00:01.00]<00:01.05>Hello <00:01.50>there <00:02.00>\n[00:03.00]my friend\n", repr(new)
+        assert open(os.path.join(home, ELRC_BACKUP, "Musik", "A", "s.lrc"), encoding="utf-8").read() == orig
+        s2 = os.stat(lp)
+        assert rec["sig"] == [9, s2.st_size, s2.st_mtime_ns] == song["sig"]
+        assert json.load(open(p))["lrc"] == {"size": s2.st_size, "mtime_ns": s2.st_mtime_ns}
+        assert [(l["t"], l["text"]) for l in parse_lrc(new)] == [(1.0, "Hello there"), (3.0, "my friend")]
+        assert apply_elrc(out, song, rec, print) is rec  # already done: untouched
+        open(lp, "w", encoding="utf-8").write("[00:01.00]Other text\n")  # lines no longer match: never written
+        song = scan_library([lib])[0]
+        assert write_elrc(song, json.load(open(p))) is None and open(lp).read() == "[00:01.00]Other text\n"
+        assert not [f for f in os.listdir(os.path.join(lib, "A")) if f.startswith(".")]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
 
 def new_checks():
     import tempfile, shutil
@@ -1518,6 +1626,7 @@ def self_check():
     assert "<00:01.40>2" in to_elrc([{"t": 1.0, "text": line, "words": full}])
     assert stats([0.1, -0.3], 4)["coverage"] == 0.5
     new_checks()
+    elrc_checks()
     # MDX STFT round trip (needs numpy; skipped where it is missing, run it on the NAS venv)
     try:
         import numpy as np

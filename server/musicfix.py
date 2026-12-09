@@ -573,8 +573,8 @@ def plan_track(t, mb_recs, lrclib=None, retime=None, known=None):
     if emb and sl and re.sub(r"\W+", "", re.sub(r"\[[^\]]*\]|<[^>]*>", "", clean_lrc(emb))).lower() != \
             re.sub(r"\W+", "", re.sub(r"\[[^\]]*\]|<[^>]*>", "", clean_lrc(sl))).lower():
         prob.append("emb_vs_sidecar_text_differ")
-    ly = decide_lyrics(title, (new.get("artist") or artists or [""])[0], (f["album"] or [""])[0], t["length"],
-                       emb, sl, st, lrclib)
+    art = (new.get("artist") or artists or [""])[0]
+    ly = decide_lyrics(title, art, (f["album"] or [""])[0], t["length"], emb, sl, st, lrclib)
     for i in ly["issues"]:
         prob.append("lyrics_" + i)
     timing_pending = ly["action"] == "pending"  # LRCLIB not asked: no lyric is touched, the song is looked at again next pass
@@ -601,7 +601,8 @@ def plan_track(t, mb_recs, lrclib=None, retime=None, known=None):
     fl = {}
     if ly["action"] == "write":
         text, srcn = ly["text"], ly["source"]
-        if not (srcn == "sidecar-txt" and st == text and not sl):  # a clean .txt can stay as it is
+        ours = bool(sl and WORDTAG.search(sl)) and clean_lrc(sl, title, art) == text  # word stamps on the same lines (lyricsalign): keep
+        if not (srcn == "sidecar-txt" and st == text and not sl) and not ours:  # a clean .txt can stay as it is
             if sl != text:
                 fl["write_lrc"] = text
             if sl and sl != text:
@@ -2130,6 +2131,12 @@ def self_check():
     t_["fields"].update(title=["Smooth Operator"], artist=["Sade"], albumartist=["Sade"], album=["Diamond Life"], date=["1984"], genre=["Soul"])
     pl_ = plan_track(t_, None, None, lambda *a: {"verdict": "replace", "median": 1.0, "off": 1.0, "text": gl})
     assert pl_["lyrics"]["decision"]["source"] != "lrclib-timing", pl_["lyrics"]["decision"]
+    # word stamps from lyricsalign on the decided lines stay
+    el = "[00:24.36]<00:24.40>Diamond <00:25.00>life <00:25.80>\n[00:27.00]<00:27.10>Lover <00:27.60>boy <00:28.00>\n"
+    t_["side"] = {"lrc": el}
+    assert "write_lrc" not in plan_track(t_, None, None)["lyrics"]["files"]
+    t_["side"] = {"lrc": "[ar:Sade]\n[00:24.36]Diamond life\n[00:27.00]Lover boy\n"}  # without word stamps: cleaned as before
+    assert plan_track(t_, None, None)["lyrics"]["files"].get("write_lrc") == "[00:24.36]Diamond life\n[00:27.00]Lover boy\n"
     assert clean_lrc(kinky, "Kinky Love", "Pale Saints") == "[00:22.01]Kinky love\n[00:24.66]Kinky, I'm mad\n", repr(clean_lrc(kinky))
     kg = ("[ti:Push The Limits]\n[ar:Enigma]\n[by:SpotiFLAC-Mobile (source: Kugou Direct)]\n\n"
           "[00:00.00]Push The Limits - Enigma (英格玛)\n[00:40.97]Lyrics by：Michael Cretu\n"

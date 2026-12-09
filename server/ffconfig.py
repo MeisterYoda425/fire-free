@@ -49,7 +49,7 @@ FEATURES = [
      "Playlist-Ordner werden einmal zu Albumordnern und Jellyfin-Playlists."),
     ("mix_erkennen", "Musik", "Mix-Playlists automatisch erkennen", "p", "aus", "probelauf", True,
      "Neue Ordner mit gemischten Songs werden zu Wiedergabelisten. Probelauf: nur vorschlagen und fragen."),
-    ("wortgenau", "Musik", "Wortgenaue Liedtexte", "s", "aus", "an", False, "Berechnet Zeiten je Wort (viel Rechenzeit); schreibt nur in den Ordner des Dienstes."),
+    ("wortgenau", "Musik", "Wortgenaue Liedtexte", "s", "aus", "an", False, "Berechnet Zeiten je Wort (viel Rechenzeit) und trägt sie in die .lrc ein (Symfonium); Originale im Ordner des Dienstes."),
     ("wortgenau_laden", "Musik", "Modelle für wortgenaue Liedtexte herunterladen", "s", "aus", "aus", True,
      "Lädt einmalig etwa 400 MB (Sprachmodell: CC-BY-NC, nur private Nutzung)."),
     ("umwandeln", "Videos umwandeln", "Videos umwandeln", "p", "aus", "an", True, "Macht Videos überall abspielbar; Originale bleiben in .originale."),
