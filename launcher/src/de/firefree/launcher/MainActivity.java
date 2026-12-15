@@ -240,7 +240,10 @@ public class MainActivity extends Activity {
         pf.addAction(Intent.ACTION_PACKAGE_REMOVED);
         pf.addDataScheme("package");
         registerReceiver(packages = new android.content.BroadcastReceiver() { // app installed/removed while home is open (hidden: onResume does it)
-            @Override public void onReceive(Context c, Intent i) { if (resumed) loadApps(); }
+            @Override public void onReceive(Context c, Intent i) {
+                if (i.getData() != null) TILES.remove(i.getData().getSchemeSpecificPart()); // an update may bring a new banner (old "Fladder" tile)
+                if (resumed) loadApps();
+            }
         }, pf);
     }
 
@@ -2134,6 +2137,8 @@ public class MainActivity extends Activity {
     static final String NO_APP = "Zum Abspielen bitte eine Jellyfin-App installieren";
 
     Intent titleIntent(String app, Jf.Item it) {
+        if (MediaApp.FIREFREE.equals(app)) // the own player: its public intent opens the title page
+            return new Intent("de.firefree.player.OPEN").setPackage(app).putExtra("id", it.id);
         if (MediaApp.MOONFIN.equals(app)) {
             String sid = jf.prefs.getString("sid", "");
             return new Intent(Intent.ACTION_VIEW, Uri.parse("moonfin://item?id=" + it.id + (sid.isEmpty() ? "" : "&serverId=" + sid) + "&userId=" + jf.user())).setPackage(app);

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.7
+
+- The own [Fire Free Player](https://github.com/MeisterYoda425/fire-free-app) is the preferred media app: when it is installed, OK on a film or episode opens its title page directly (an explicit choice in the settings stays).
+- After an app update the launcher drops the old tile picture, so a new banner shows at once.
+
 ## 1.0.6
 
 - OK gives immediate feedback (a short press) before an app, title or page opens; nothing replays when you come back.

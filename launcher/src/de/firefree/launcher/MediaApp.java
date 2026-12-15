@@ -6,9 +6,9 @@ import java.util.function.Predicate;
 
 /** Which Jellyfin app titles open in (setting "Medien-App"; empty = automatic). No Android imports: java -ea MediaApp. */
 final class MediaApp {
-    static final String MOONFIN = "org.moonfin.androidtv", JELLYFIN = "org.jellyfin.androidtv", WHOLPHIN = "com.github.damontecres.wholphin";
-    /** In order of preference. The first three can open a single title (MainActivity.titleIntent); the rest are just started. */
-    static final String[] KNOWN = {MOONFIN, JELLYFIN, WHOLPHIN, "dev.jdtech.jellyfin", "com.fredrikburmester.streamyfin", "org.jellyfin.mobile"};
+    static final String FIREFREE = "de.firefree.player", MOONFIN = "org.moonfin.androidtv", JELLYFIN = "org.jellyfin.androidtv", WHOLPHIN = "com.github.damontecres.wholphin";
+    /** In order of preference: the own Fire Free player first. The first four can open a single title (MainActivity.titleIntent); the rest are just started. */
+    static final String[] KNOWN = {FIREFREE, MOONFIN, JELLYFIN, WHOLPHIN, "dev.jdtech.jellyfin", "com.fredrikburmester.streamyfin", "org.jellyfin.mobile"};
 
     static List<String> candidates(Predicate<String> installed) {
         List<String> out = new ArrayList<>();
@@ -35,6 +35,8 @@ final class MediaApp {
         assert pick("", jf).equals(JELLYFIN) && pick(MOONFIN, jf).equals(JELLYFIN) && pick("", both).equals(MOONFIN) && pick(JELLYFIN, both).equals(JELLYFIN);
         assert pick("com.other", both).equals(MOONFIN) : "only known apps";
         assert next("", both).equals(MOONFIN) && next(MOONFIN, both).equals(JELLYFIN) && next(JELLYFIN, both).isEmpty() && next(WHOLPHIN, jf).equals(JELLYFIN);
+        Predicate<String> ff = p -> p.equals(FIREFREE) || p.equals(MOONFIN);
+        assert pick("", ff).equals(FIREFREE) && pick(MOONFIN, ff).equals(MOONFIN) : "own player first, an explicit choice stays";
         System.out.println("MediaApp OK");
     }
 }

@@ -31,4 +31,5 @@ desktop.ini
 dist/
 scripts/leak-patterns.local.txt
 jellyfin.local
+tmdb.local
 status.local
