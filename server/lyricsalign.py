@@ -2,7 +2,8 @@
 """lyricsalign.py - word-level timing for the EXISTING line lyrics, computed from the song itself. Fully local, CPU.
 
 Pipeline per song:  audio -> vocal stem (MDX-Net ONNX) -> CTC emissions (MMS-300m forced aligner, ONNX int8)
-                    -> per line: Viterbi forced alignment inside a window around the line's known start
+                    -> one banded Viterbi forced alignment over the whole song: each line's words must sit within BAND
+                       of its LRC time (soft cost outside the old window), a wildcard between lines takes ad-libs/backing vocals
                     -> per-word confidence -> reject rules -> json + enhanced LRC in an OUTPUT folder.
 
 `run` (the service) also puts the accepted word timing into the song's .lrc as enhanced LRC (write_elrc), only when the
@@ -31,18 +32,24 @@ PRE = 0.3            # window starts this long before the line's known start (s)
 POST = 0.1           # window ends this long after the next line's start (s)
 LAST_LINE_SPAN = 12.0  # window length for the last line (s)
 MAX_WINDOW = 30.0
-MIN_LINE_CONF = 0.12   # mean word confidence below -> whole line falls back to line timing
+MIN_LINE_CONF = 0.02   # mean word confidence below -> whole line falls back to line timing
 MIN_WORD_CONF = 0.04   # a word below this makes the line suspicious
-MAX_BAD_WORD_SHARE = 0.6
+MAX_BAD_WORD_SHARE = 1.0  # off: measured, the per-line mean is the better gate
 MAX_START_SHIFT = 6.0  # first word may not start more than this after the known line start (s)
 MIN_TOTAL_SPAN = 0.15  # aligned words must cover at least this many seconds
 OVERLAP_SLACK = 0.3    # output: a word may not start before the previous line's last word end minus this (s)
 MIN_ACCEPTED_LINES = 5   # song rejection: fewer accepted lines than this ...
 MIN_ACCEPTED_SHARE = 0.2  # ... or a smaller share of all lines
-MAX_OFFSET_IQR = 0.45    # spread of (first word start - line time) over accepted lines (s)
-MAX_OFFSET_MEDIAN = 0.25  # |median| of the same (s)
+MAX_OFFSET_IQR = 1.2     # spread of (first word start - line time) over accepted lines (s)
+BAND = 1.0               # song alignment: a line's words lie within [t - BAND, next line t + BAND]
+PRIOR_COST = 4.0         # ... and pay this log-prob per second outside the old window [t - PRE, next + POST]
+STAR_LP = -1.0           # log-prob per frame of the wildcard between lines (ad-libs, backing vocals, intros)
+MAX_GAP = 4.0            # a pause longer than this inside one line -> the line falls back (s)
+MAX_LINE_OUTLIER = 0.7   # a line whose offset is this far from the song's median offset is aligned again ...
+REALIGN = 0.6            # ... alone, in a window this much around (LRC time + median offset); else it falls back (s)
+MAX_CELLS = 3e8          # frames x states above this -> per-line windows (align_lines) to bound memory
 MIN_LATIN_SHARE = 0.5    # lyrics with a smaller share of Latin letters are skipped
-ALGO = "v1"              # changes -> every stored result is recomputed
+ALGO = "v2"              # changes -> every stored result is recomputed
 FRAME = 0.02           # wav2vec2 stride: 320 samples at 16 kHz
 
 # ============================================================ pure logic (no heavy imports)
@@ -428,11 +435,8 @@ def judge_song(res, live=False):
         return False, "zu-wenig-anteil %d/%d" % (len(acc), len(res))
     off = [l["off"] for l in acc]
     iqr = percentile(off, 75) - percentile(off, 25)
-    med = percentile(off, 50)
     if iqr > MAX_OFFSET_IQR:
         return False, "streuung %.2f" % iqr
-    if abs(med) > MAX_OFFSET_MEDIAN:
-        return False, "versatz %.2f" % med
     return True, ""
 
 
@@ -703,6 +707,140 @@ def align_lines(lines, emis, blank, vocab, duration, rom):
     return res
 
 
+def viterbi_band(lp, ext, blank, lo, hi, clo, chi):
+    """CTC Viterbi (numpy) where state s may only be used in frames lo[s]..hi[s] and pays PRIOR_COST per second outside
+    clo[s]..chi[s]. lp: T x V log-probs, ext: labels with blank at even positions. Returns state per frame or None."""
+    import numpy as np
+    T, S = lp.shape[0], len(ext)
+    NEG = np.float32(-1e30)
+    extn = np.array(ext)
+    skip_ok = np.array([i >= 2 and ext[i] != blank and ext[i] != ext[i - 2] for i in range(S)])
+    lo, hi = np.asarray(lo), np.asarray(hi)
+    clo, chi = np.asarray(clo, np.float32), np.asarray(chi, np.float32)
+    cost = np.float32(PRIOR_COST * FRAME)
+    prev = np.full(S, NEG, np.float32)
+    prev[0] = lp[0, ext[0]]
+    if S > 1 and lo[1] <= 0:
+        prev[1] = lp[0, ext[1]]
+    bp = np.zeros((T, S), np.int8)
+    for t in range(1, T):
+        c1 = np.concatenate(([NEG], prev[:-1]))
+        c2 = np.where(skip_ok, np.concatenate(([NEG, NEG], prev[:-2])), NEG)
+        st = np.stack([prev, c1, c2])
+        bp[t] = st.argmax(0)
+        prev = st.max(0) + lp[t, extn] - np.maximum(0, np.maximum(clo - t, t - chi)) * cost
+        prev[(lo > t) | (hi < t)] = NEG
+    end = S - 1 if S == 1 or prev[S - 1] >= prev[S - 2] else S - 2
+    if prev[end] < -1e29:
+        return None
+    path = [0] * T
+    s = end
+    for t in range(T - 1, -1, -1):
+        path[t] = s
+        s -= int(bp[t, s])
+    return path
+
+
+def align_song(lines, emis, blank, vocab, duration, rom):
+    """Whole-song forced alignment: STAR line1 STAR line2 ... STAR, each line's tokens banded around its LRC time.
+    Lines float a little (offset or sloppy LRC), never swap, and stray vocals go to the wildcard. Same result form as align_lines."""
+    import numpy as np
+    emis = np.asarray(emis, np.float32)
+    T, V = emis.shape
+    res, items = [], []
+    for i, ln in enumerate(lines):
+        entry = {"t": ln["t"], "text": ln["text"], "src": "line", "conf": None, "words": None}
+        res.append(entry)
+        units = split_units(ln["text"])
+        per_unit = [tokens_for(u, rom, vocab) for u in units]
+        toks = [x for tk in per_unit for x in tk]
+        if not toks or ln["t"] is None:
+            entry["why"] = "no-tokens" if not toks else "no-time"
+            continue
+        nxt = next((l["t"] for l in lines[i + 1:] if l["t"] is not None and l["t"] > ln["t"] + 0.05), None)
+        end = nxt if nxt is not None else ln["t"] + LAST_LINE_SPAN
+        items.append((i, units, [len(x) for x in per_unit], toks, ln["t"] - BAND, end + BAND, ln["t"] - PRE, end + POST))
+    S = 2 * (sum(len(x[3]) for x in items) + len(items) + 1) + 1
+    if not items or T * S > MAX_CELLS:
+        return res if not items else align_lines(lines, emis, blank, vocab, duration, rom)
+    lp = np.concatenate([emis, np.full((T, 1), STAR_LP, np.float32)], 1)
+    FAR = 1e9
+    ext, lo, hi, clo, chi, owner = [blank, V], [0, 0], [T, T], [-FAR, -FAR], [FAR, FAR], [None, None]
+    for n, (i, units, counts, toks, a, b, ca, cb) in enumerate(items):
+        for k, tk in enumerate(toks):
+            ext += [blank, tk]
+            lo += [0, max(0, int(a / FRAME))]
+            hi += [T, min(T, int(b / FRAME) + 1)]
+            clo += [-FAR, ca / FRAME]
+            chi += [FAR, cb / FRAME]
+            owner += [None, (n, k)]
+        ext += [blank, V]
+        lo += [0, 0]
+        hi += [T, T]
+        clo += [-FAR, -FAR]
+        chi += [FAR, FAR]
+        owner += [None, None]
+    ext.append(blank)
+    lo.append(0)
+    hi.append(T)
+    clo.append(-FAR)
+    chi.append(FAR)
+    owner.append(None)
+    path = viterbi_band(lp, ext, blank, lo, hi, clo, chi)
+    if path is None:
+        return align_lines(lines, emis, blank, vocab, duration, rom)
+    first, last, probs = {}, {}, {}
+    for t, s in enumerate(path):
+        o = owner[s]
+        if o is None:
+            continue
+        first.setdefault(o, t)
+        last[o] = t
+        probs.setdefault(o, []).append(math.exp(lp[t, ext[s]]))
+    prev_last = None
+    for n, (i, units, counts, toks, a, b, ca, cb) in enumerate(items):
+        entry, k0, ws = res[i], 0, []
+        for c in counts:
+            if not c:
+                continue
+            ks = [(n, k) for k in range(k0, k0 + c)]
+            k0 += c
+            ps = [sum(probs[k]) / len(probs[k]) for k in ks if k in probs]
+            ws.append({"s": first[ks[0]] * FRAME, "e": (last[ks[-1]] + 1) * FRAME, "c": sum(ps) / len(ps) if ps else 0.0}
+                      if ks[0] in first else None)
+        ok, why = judge_line(ws, lines[i]["t"], a, b)
+        if ok and any(y["s"] - x["e"] > MAX_GAP for x, y in zip(ws, ws[1:])):
+            ok, why = False, "gap"
+        if not ok:
+            entry["why"] = why
+            continue
+        full = fill_units(units, counts, ws)
+        entry["off"] = round(ws[0]["s"] - lines[i]["t"], 3)
+        clip_line(full, prev_last)
+        entry.update(src="words", conf=round(sum(w["c"] for w in ws) / len(ws), 3), words=full)
+        prev_last = full[-1]
+    offs = sorted(l["off"] for l in res if l["src"] == "words")
+    if len(offs) >= MIN_ACCEPTED_LINES:  # a line far off the song's usual offset was most likely put on the wrong singing
+        med = offs[len(offs) // 2]
+        for n, (i, units, counts, toks, a, b, ca, cb) in enumerate(items):
+            l = res[i]
+            if l["src"] == "words" and abs(l["off"] - med) > MAX_LINE_OUTLIER:
+                w0 = max(0.0, lines[i]["t"] + med - REALIGN)
+                w1 = cb - POST + med + REALIGN
+                f0, f1 = int(w0 / FRAME), min(int(w1 / FRAME) + 1, T)
+                p2 = viterbi_ctc(emis[f0:f1], toks, blank)
+                ws = words_from_path(p2, emis[f0:f1], toks, [c for c in counts if c], f0) if p2 else None
+                pw = next((x["words"][-1]["e"] for x in reversed(res[:i]) if x["src"] == "words"), 0.0)
+                nw = next((x["words"][0]["s"] for x in res[i + 1:] if x["src"] == "words"), 1e9)
+                if ws and judge_line(ws, lines[i]["t"], w0, w1)[0] and abs(ws[0]["s"] - lines[i]["t"] - med) <= MAX_LINE_OUTLIER \
+                        and ws[0]["s"] >= pw - OVERLAP_SLACK and ws[-1]["e"] <= nw + OVERLAP_SLACK:  # never cross a neighbour
+                    l.update(words=fill_units(units, counts, ws), off=round(ws[0]["s"] - lines[i]["t"], 3),
+                             conf=round(sum(w["c"] for w in ws) / len(ws), 3))
+                else:
+                    l.update(src="line", words=None, conf=None, why="ausreisser")
+    return res
+
+
 def reject_song(res, why):
     """The whole song stays line-timed."""
     for l in res:
@@ -816,7 +954,7 @@ def compute_song(path, lines, models, threads, rom=None, save_emis=None, rel="")
         os.makedirs(save_emis, exist_ok=True)
         __import__("numpy").save(os.path.join(save_emis, hashlib.sha1(rel.encode()).hexdigest()[:12]), emis.astype("float16"))
     t3 = time.time()
-    res = align_lines(lines, emis, blank, single, dur, rom)
+    res = align_song(lines, emis, blank, single, dur, rom)
     t4 = time.time()
     return res, dur, {"load": t1 - t0, "sep": t2 - t1, "emis": t3 - t2, "align": t4 - t3, "total": t4 - t0}
 
@@ -1142,7 +1280,12 @@ def write_elrc(song, doc, home=None):
         return None
     text = read_text(lp)
     lines = doc["lines"]
-    if "�" in text or not any(l.get("words") for l in lines) or \
+    if doc.get("plain"):  # song no longer accepted: take OUR old stamps out again (only where we put them in: backup exists)
+        if not _STAMP.search(text) or not os.path.exists(os.path.join(home or HOME, ELRC_BACKUP, *(os.path.splitext(song["key"])[0] + ".lrc").split("/"))):
+            return None
+    elif not any(l.get("words") for l in lines):
+        return None
+    if "�" in text or \
             [(l["t"], l["text"]) for l in parse_lrc(text)] != [(l["t"], l["text"]) for l in lines]:
         return None
     meta = [ln.strip() for ln in text.splitlines() if _META.match(ln.strip())]  # [offset:..], [ar:..] stay
@@ -1175,16 +1318,20 @@ def write_elrc(song, doc, home=None):
 
 def apply_elrc(out, song, rec, log):
     """After an accepted song: word stamps into its .lrc, then the new .lrc signature into the result file and the record."""
-    if rec.get("status") != "ok":
+    if rec.get("status") not in ("ok", "rejected"):
         return rec
     p = out_path(out, song)
     try:
-        doc = json.load(open(p, encoding="utf-8"))
+        if rec["status"] == "rejected":
+            doc = {"plain": True, "lines": [dict(l, words=None) for l in parse_lrc(read_text(song["lrc"]))]}
+        else:
+            doc = json.load(open(p, encoding="utf-8"))
         sig = write_elrc(song, doc, os.path.dirname(os.path.abspath(out)))  # out = <home>/words
         if not sig:
             return rec
-        doc["lrc"] = {"size": sig[1], "mtime_ns": sig[2]}
-        atomic_write(p, json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if rec["status"] == "ok":
+            doc["lrc"] = {"size": sig[1], "mtime_ns": sig[2]}
+            atomic_write(p, json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     except (OSError, ValueError, KeyError, TypeError) as e:
         log("Wort-LRC nicht geschrieben: %s (%s)" % (song["key"], e))
         return rec
@@ -1371,6 +1518,10 @@ def elrc_checks():
         assert json.load(open(p))["lrc"] == {"size": s2.st_size, "mtime_ns": s2.st_mtime_ns}
         assert [(l["t"], l["text"]) for l in parse_lrc(new)] == [(1.0, "Hello there"), (3.0, "my friend")]
         assert apply_elrc(out, song, rec, print) is rec  # already done: untouched
+        song["sig"] = rec["sig"]
+        rej = apply_elrc(out, song, {"status": "rejected", "sig": song["sig"]}, print)  # no longer accepted: our stamps go out
+        assert open(lp, encoding="utf-8").read() == "[offset:+0]\n[00:01.00]Hello there\n[00:03.00]my friend\n"
+        assert rej["sig"] != rec["sig"] and apply_elrc(out, dict(song, sig=rej["sig"]), rej, print) is rej
         open(lp, "w", encoding="utf-8").write("[00:01.00]Other text\n")  # lines no longer match: never written
         song = scan_library([lib])[0]
         assert write_elrc(song, json.load(open(p))) is None and open(lp).read() == "[00:01.00]Other text\n"
@@ -1381,7 +1532,7 @@ def elrc_checks():
 
 def new_checks():
     import tempfile, shutil
-    assert (PRE, POST, MIN_LINE_CONF, MIN_WORD_CONF, MAX_BAD_WORD_SHARE) == (0.3, 0.1, 0.12, 0.04, 0.6)
+    assert (PRE, POST, MIN_LINE_CONF, MIN_WORD_CONF, MAX_BAD_WORD_SHARE) == (0.3, 0.1, 0.02, 0.04, 1.0)
     # Latin transliteration: German umlauts and sharp s, typographic apostrophe
     vocab = {c: i + 2 for i, c in enumerate("abcdefghijklmnopqrstuvwxyz'")}
     assert latin_fold("Größe Mädchen über Straße Ærø") == "grosse madchen uber strasse aero"
@@ -1398,9 +1549,8 @@ def new_checks():
     assert judge_song(good, live=True)[1] == "live-aufnahme"
     assert judge_song(acc([0.0], 4))[1].startswith("zu-wenige")                                   # < 5 accepted
     assert judge_song(acc([0.0], 5) + [{"t": 1.0, "src": "line", "words": None}] * 30)[1].startswith("zu-wenig-anteil")  # < 20 %
-    assert judge_song(acc([0.0, 0.0, 0.0, 1.0, 1.0, 1.0], 12))[1].startswith("streuung")        # IQR 1.0 > .45
-    assert judge_song(acc([0.4, 0.45, 0.35], 9))[1].startswith("versatz")                       # |median| .4 > .25
-    assert judge_song(acc([-0.3], 9))[1].startswith("versatz")
+    assert judge_song(acc([0.0, 0.0, 0.0, 2.0, 2.0, 2.0], 12))[1].startswith("streuung")        # IQR 2.0 > 1.2
+    assert judge_song(acc([0.4, 0.45, 0.35], 9)) == (True, "")  # a constant offset is the LRC's, the words are still right
     r = reject_song(acc([0.0], 6), "x")
     assert all(l["src"] == "line" and l["words"] is None for l in r)
     # live / non-Latin
@@ -1590,6 +1740,17 @@ def self_check():
     ws = words_from_path(viterbi_ctc(lp, [1, 2, 2], 0, use_numpy=False), lp, [1, 2, 2], [1, 2], 10)
     assert abs(ws[0]["s"] - 12 * FRAME) < 1e-9 and abs(ws[0]["e"] - 14 * FRAME) < 1e-9
     assert ws[1]["s"] > ws[0]["e"] and 0.9 < ws[0]["c"] < 0.93
+    try:  # whole-song alignment (needs numpy): a line sung 0.8 s late is found, a stray syllable between lines goes to the wildcard
+        import numpy as np
+        lp = np.full((300, 6), math.log(0.02), np.float32)
+        lp[:, 0] = math.log(0.9)
+        for k, f in ((1, 90), (2, 100), (5, 150), (3, 200), (4, 210)):  # a@1.8 b@2.0, stray x@3.0, c@4.0 d@4.2
+            lp[f:f + 4, k], lp[f:f + 4, 0] = math.log(0.9), math.log(0.02)
+        voc = {"a": 1, "b": 2, "c": 3, "d": 4, "x": 5}
+        r = align_song([{"t": 1.0, "text": "a b"}, {"t": 4.0, "text": "c d"}], lp, 0, voc, 6.0, None)
+        assert [w["s"] for w in r[0]["words"]] == [1.8, 2.0] and [w["s"] for w in r[1]["words"]] == [4.0, 4.2], r
+    except ImportError:
+        pass
     # windows
     lines = [{"t": 10.0, "text": "a"}, {"t": 14.0, "text": "b"}, {"t": None, "text": "c"}, {"t": 20.0, "text": "d"}]
     w = line_windows(lines, 100.0)
@@ -1597,7 +1758,7 @@ def self_check():
     # reject rules
     good = [{"s": 10.2, "e": 10.6, "c": 0.8}, {"s": 10.7, "e": 11.2, "c": 0.7}]
     assert judge_line(good, 10.0, 9.2, 14.6) == (True, "")
-    assert judge_line([dict(x, c=0.1) for x in good], 10.0, 9.2, 14.6)[0] is False          # low conf
+    assert judge_line([dict(x, c=0.01) for x in good], 10.0, 9.2, 14.6)[0] is False          # low conf
     assert judge_line([good[1], good[0]], 10.0, 9.2, 14.6)[1] == "non-monotonic"
     assert judge_line([dict(good[0], s=8.0), good[1]], 10.0, 9.2, 14.6)[1] == "outside-window"
     assert judge_line(good, 10.0, 9.2, 14.6) == (True, "")  # overlapping the previous line is no longer a reason to reject
