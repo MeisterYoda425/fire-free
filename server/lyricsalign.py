@@ -49,7 +49,7 @@ MAX_LINE_OUTLIER = 0.7   # a line whose offset is this far from the song's media
 REALIGN = 0.6            # ... alone, in a window this much around (LRC time + median offset); else it falls back (s)
 MAX_CELLS = 3e8          # frames x states above this -> per-line windows (align_lines) to bound memory
 MIN_LATIN_SHARE = 0.5    # lyrics with a smaller share of Latin letters are skipped
-ALGO = "v2"              # changes -> every stored result is recomputed
+ALGO = "v3"              # changes -> every stored result is recomputed
 FRAME = 0.02           # wav2vec2 stride: 320 samples at 16 kHz
 
 # ============================================================ pure logic (no heavy imports)
@@ -624,7 +624,8 @@ class Emitter:
         self.in_name = self.sess.get_inputs()[0].name
         self.vocab = json.load(open(vocab_path, encoding="utf-8"))
         self.blank = self.vocab.get("<blank>", self.vocab.get("<pad>", 0))
-        self.single = {k: v for k, v in self.vocab.items() if len(k) == 1}
+        self.bar = self.vocab.get("|")  # wav2vec2 word delimiter: our forced path has none, so it counts as blank
+        self.single = {k.lower(): v for k, v in self.vocab.items() if len(k) == 1 and k != "|"}
 
     def emissions(self, wav, chunk_s=30.0, overlap_s=2.0):
         np = self.np
@@ -652,6 +653,9 @@ class Emitter:
             if pos + size >= n:
                 break
             pos += step
+        if self.bar is not None:
+            res[:, self.blank] = np.logaddexp(res[:, self.blank], res[:, self.bar])
+            res[:, self.bar] = -1e4
         return res
 
 
@@ -930,6 +934,37 @@ def lower_priority(nice=19):
         pass
 
 
+LANG_MODELS = {"en": ("en.onnx", "en_vocab.json", -0.04)}  # language -> (aligner, vocab, word shift s); measured 16.12.2026
+_EN = set("the you and i me my your it is to a in on that what don't i'm be we all so love oh baby like know".split())
+_DE = set("ich du und der die das nicht ist ein eine mich dich mir dir wir sie es auf mit für was wie noch so zu".split())
+
+
+def song_lang(text):
+    """'en' / 'de' when the lyric's common words clearly say so, else '?'."""
+    ws = re.findall(r"[a-zäöüß']+", text.lower().replace("’", "'"))
+    e, d = sum(w in _EN for w in ws), sum(w in _DE for w in ws)
+    return "en" if e > 1.5 * d and e >= 5 else "de" if d > 1.5 * e and d >= 5 else "?"
+
+
+def pick_aligner(models, text):
+    """(aligner, vocab, word shift): the language's own large model when its files are there, else the default one."""
+    d, m = os.path.dirname(models[1]), LANG_MODELS.get(song_lang(text))
+    if m and all(os.path.exists(os.path.join(d, f)) for f in m[:2]):
+        return os.path.join(d, m[0]), os.path.join(d, m[1]), m[2]
+    return models[1], models[2], 0.0
+
+
+def shift_words(res, sec):
+    """Move every word stamp (and the line offset) by sec: a model's measured constant lateness."""
+    for l in res:
+        for w in l.get("words") or []:
+            for k in ("s", "e"):
+                if w.get(k) is not None:
+                    w[k] = round(max(0.0, w[k] + sec), 3)
+        if "off" in l:
+            l["off"] = round(l["off"] + sec, 3)
+
+
 def compute_song(path, lines, models, threads, rom=None, save_emis=None, rel=""):
     """audio + parsed lrc lines -> (result lines, duration, timings). Models are opened for this song only and released after it
     (no arena, no session kept: memory stays at one song's working set). models = (separator.onnx, aligner.onnx, vocab.json)."""
@@ -944,7 +979,8 @@ def compute_song(path, lines, models, threads, rom=None, save_emis=None, rel="")
     t2 = time.time()
     wav16 = _resample(voc, 44100, 16000)
     del voc
-    em = Emitter(models[1], models[2], threads)
+    aligner, vocab, shift = pick_aligner(models, " ".join(l["text"] for l in lines))
+    em = Emitter(aligner, vocab, threads)
     emis = em.emissions(wav16)
     blank, single = em.blank, em.single
     del em, wav16
@@ -955,6 +991,7 @@ def compute_song(path, lines, models, threads, rom=None, save_emis=None, rel="")
         __import__("numpy").save(os.path.join(save_emis, hashlib.sha1(rel.encode()).hexdigest()[:12]), emis.astype("float16"))
     t3 = time.time()
     res = align_song(lines, emis, blank, single, dur, rom)
+    shift_words(res, shift)
     t4 = time.time()
     return res, dur, {"load": t1 - t0, "sep": t2 - t1, "emis": t3 - t2, "align": t4 - t3, "total": t4 - t0}
 
@@ -1709,6 +1746,14 @@ def self_check():
     assert abs(ls[0]["t"] - 7.57) < 1e-9 and abs(ls[3]["t"] - 120.5) < 1e-9
     assert parse_lrc("a\nb")[0]["t"] is None
     assert fmt_t(61.234) == "[01:01.23]" and fmt_t(5, "<>") == "<00:05.00>"
+    # per-language aligner: English lyric -> en model only when its files exist; shift moves words and offset
+    assert song_lang("I know you love me baby, and I don't know what to do") == "en"
+    assert song_lang("Ich weiß nicht, was du mir sagst, und ich bin noch so müde") == "de"
+    assert song_lang("la la la") == "?"
+    assert pick_aligner(("s.onnx", os.path.join("nirgends", "m.onnx"), "v.json"), "you and me and my love so I know it")[2] == 0.0
+    r = [{"off": 0.5, "words": [{"w": "a", "s": 0.02, "e": 0.3}]}, {"words": None}]
+    shift_words(r, -0.04)
+    assert r[0]["words"][0] == {"w": "a", "s": 0.0, "e": 0.26} and r[0]["off"] == 0.46, r
     # word stamps: syllables, end stamps, plain start stamps
     wl = parse_word_stamps("[00:24.155]v1:<00:24.155>When <00:24.535><00:24.535>your <00:24.936><00:24.936>heart's <00:25.331>"
                            "<00:25.331>in <00:25.575><00:25.575>some<00:25.891><00:25.891>one <00:26.116>")

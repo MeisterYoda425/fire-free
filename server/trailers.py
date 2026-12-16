@@ -1399,6 +1399,11 @@ LYRIC_MODELS = {  # file -> (address with a fixed version, sha256). The aligner 
                         "2eb5c3d2f6db2ef476aa7a7e1e5800145973e9064eb5292b1b9b8ada1207712a"),
     "vocab.json": ("https://huggingface.co/onnx-community/mms-300m-1130-forced-aligner-ONNX/resolve/2100fb247d8e43962eef24491597fbeb8b469531/vocab.json",
                    "0ff83fc9d044537f7c72d92db15b04917f1e50cada799957963bca61e4305971"),
+    # English songs: wav2vec2-large-960h-lv60-self (Apache-2.0), clearly more exact than the aligner above (lyricsalign.LANG_MODELS)
+    "en.onnx": ("https://huggingface.co/linandrea/wav2vec2-large-960h-lv60-self-onnx/resolve/20eaa6d7ea9cd7abb5460b4a697010ca3562377d/onnx/model.onnx",
+                "581a140ecbe710e3cc7727a5faf9355f90d65d70771ed2d20f34a7add65e845c"),
+    "en_vocab.json": ("https://huggingface.co/linandrea/wav2vec2-large-960h-lv60-self-onnx/resolve/20eaa6d7ea9cd7abb5460b4a697010ca3562377d/vocab.json",
+                      "4178db26b3c7570f6a47f14ac6a1c7b32950b8c2800fb097287e53776934f1c5"),
 }
 _SETUP_AT = [0.0]
 
@@ -1428,7 +1433,7 @@ def lyrics_setup():
     models, site = os.path.join(LYRIC_HOME, "models"), os.path.join(LYRIC_HOME, "site")
     try:
         os.makedirs(models, exist_ok=True)
-        log("▶ Wortgenaue Texte: Modelle werden geladen (etwa 400 MB, einmalig)")
+        log("▶ Wortgenaue Texte: Modelle werden geladen (etwa 1,7 GB, einmalig)")
         for name, (url, sha) in LYRIC_MODELS.items():
             if not os.path.exists(os.path.join(models, name)):
                 fetch_checked(url, os.path.join(models, name), sha)
