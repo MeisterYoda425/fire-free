@@ -1247,7 +1247,8 @@ def classify(song, text):
     lines = parse_lrc(text)
     if not lines:
         return dict(base, status="skipped", why="kein-text"), lines, h
-    if not any(l["t"] is not None for l in lines):
+    # all lines on one stamp (e.g. every line [00:00.00]) is plain text in LRC dress: no usable line times to align against
+    if len({l["t"] for l in lines if l["t"] is not None}) < max(1, len(lines) / 2):
         return dict(base, status="skipped", why="nicht-synchron"), lines, h
     if latin_share(" ".join(l["text"] for l in lines)) < MIN_LATIN_SHARE:
         return dict(base, status="skipped", why="nicht-lateinisch"), lines, h
@@ -1750,6 +1751,9 @@ def self_check():
     assert song_lang("I know you love me baby, and I don't know what to do") == "en"
     assert song_lang("Ich weiß nicht, was du mir sagst, und ich bin noch so müde") == "de"
     assert song_lang("la la la") == "?"
+    _s = {"sig": [1, 2, 3], "rel": "A/x.flac"}
+    assert classify(_s, "[00:00.00]Eins zwei\n[00:00.00]Drei vier\n[00:00.00]Fünf\n")[0]["why"] == "nicht-synchron"
+    assert classify(_s, "[00:01.00]Eins zwei\n[00:03.00]Drei vier\n[00:05.00]Fünf\n")[0] is None
     assert pick_aligner(("s.onnx", os.path.join("nirgends", "m.onnx"), "v.json"), "you and me and my love so I know it")[2] == 0.0
     r = [{"off": 0.5, "words": [{"w": "a", "s": 0.02, "e": 0.3}]}, {"words": None}]
     shift_words(r, -0.04)
