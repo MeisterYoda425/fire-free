@@ -45,6 +45,7 @@ try:
 except ImportError:
     auditfix = None
 import ffconfig  # next to this file (settings.ini, chosen folders, guard)
+import lyricsearch  # next to this file (GET /lyrics/search over the .lrc files)
 import mixfind  # next to this file (mix playlists found automatically)
 import watchdog  # next to this file (library counts, conversion lengths)
 
@@ -1049,6 +1050,14 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/words/"):  # word-timed lyrics of one Jellyfin audio item, read-only like the other status GETs
             code, body = words_for(path[len("/words/"):])
             self._send(code, "application/json; charset=utf-8" if code == 200 else "text/plain; charset=utf-8", body)
+        elif path == "/lyrics/search":  # lyrics search, open + read-only like /words; [] while the index is still being built
+            qs = urllib.parse.parse_qs(self.path.partition("?")[2])
+            q = (qs.get("q") or [""])[0][:100]
+            try:
+                lim = int((qs.get("limit") or ["20"])[0])
+            except ValueError:
+                lim = 20
+            self._send(200, "application/json; charset=utf-8", json.dumps(lyricsearch.search(q, lim), ensure_ascii=False))
         else:
             self._send(404, "text/plain; charset=utf-8", "nicht gefunden")
 
@@ -3214,6 +3223,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, on_term)
     load_status()
     reload_config(first=True)
+    lyricsearch.refresh(LYRIC_ROOTS)
     if ffconfig.CUR.on("statusseite"):
         start_status_server()
     if not URL or not KEY:  # the status page says what is missing; nothing else runs until the container is started again
@@ -3238,6 +3248,7 @@ if __name__ == "__main__":
             if any(ffconfig.CUR.on(k) for k in ("trailer", "titelmusik", "musikvideos", "musikvideos_4k")):
                 update_ytdlp()
             run_once()
+            lyricsearch.refresh(LYRIC_ROOTS)  # new .lrc files of this pass
             wait = INTERVAL
         except Exception as e:
             err("Durchlauf", "abgebrochen (neuer Versuch in 10 Min.)", e)

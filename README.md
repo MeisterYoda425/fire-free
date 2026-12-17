@@ -1,47 +1,81 @@
+<div align="center">
+
+<img src="docs/logo.png" width="96" alt="Fire Free Logo">
+
 # Fire Free
 
-[![Release](https://img.shields.io/github/v/release/MeisterYoda425/fire-free)](https://github.com/MeisterYoda425/fire-free/releases/latest)
+**Ein ruhiger, werbefreier Startbildschirm für den Amazon Fire TV, mit Trailern, Titelmusik und deiner eigenen Jellyfin-Bibliothek.**
+
+[![Release](https://img.shields.io/github/v/release/MeisterYoda425/fire-free?label=Download&color=ff5a1f)](https://github.com/MeisterYoda425/fire-free/releases/latest)
 [![Lizenz: MIT](https://img.shields.io/github/license/MeisterYoda425/fire-free)](LICENSE)
 [![Downloads](https://img.shields.io/github/downloads/MeisterYoda425/fire-free/total)](https://github.com/MeisterYoda425/fire-free/releases)
+![Fire OS 8](https://img.shields.io/badge/Fire%20OS-8-333)
 
-Ein ruhiger, werbefreier Startbildschirm für den **Amazon Fire TV** (entwickelt und getestet auf dem Fire TV 4K Max, Fire OS 8), bedient mit der Fernbedienung aus etwa drei Metern Abstand. Apps und eigene Filme stehen im Mittelpunkt, Amazons Werbung nicht.
+<img src="docs/screenshots/home-wheel.png" alt="Startseite: Trailer läuft groß im Vorschlagsrad">
 
-Fire Free funktioniert **ohne Server und ohne Konto** als reiner Launcher. Wer einen eigenen [Jellyfin](https://jellyfin.org)-Server hat, kann ihn koppeln und bekommt dazu Weiterschauen, Vorschläge, Trailer, Titelmusik und Musik-Reihen.
+</div>
+
+Fire Free ersetzt Amazons Startseite auf dem **Fire TV** (entwickelt und getestet auf dem Fire TV 4K Max, Fire OS 8). Bedient wird er mit der Fernbedienung aus etwa drei Metern Abstand. Im Mittelpunkt stehen deine Apps und deine Filme, nicht Amazons Werbung.
+
+Fire Free funktioniert **ohne Server und ohne Konto** als reiner Launcher. Wer einen eigenen [Jellyfin](https://jellyfin.org)-Server hat, kann ihn koppeln und bekommt Weiterschauen, Vorschläge, Trailer, Titelmusik und Musik-Reihen dazu. Passend dazu gibt es den [Fire Free Player](https://github.com/MeisterYoda425/fire-free-app) für Fernseher, Handy und Android Auto.
 
 > English summary at the end of this file.
 
-## Screenshots
+---
 
-![Startseite: Trailer läuft groß im Vorschlagsrad](docs/screenshots/home-wheel.png)
+## So sieht es aus
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/home-apps.png" alt="Startseite mit Apps"></td>
+<td width="50%"><img src="docs/screenshots/home-rows.png" alt="Weiterschauen und Vorschläge"></td>
+</tr>
+<tr>
+<td align="center"><b>Startseite</b><br><sub>Großes Rad, darunter deine Apps</sub></td>
+<td align="center"><b>Weiterschauen und Vorschläge</b><br><sub>Die gewählte Karte klappt auf</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/music-row.png" alt="Musik-Reihen"></td>
+<td><img src="docs/screenshots/all-apps.png" alt="Alle Apps"></td>
+</tr>
+<tr>
+<td align="center"><b>Musik-Reihen</b><br><sub>Oft gehört, Musik für dich, Musikvideo-Kanal</sub></td>
+<td align="center"><b>Alle Apps</b><br><sub>Kacheln in der Farbe ihres Symbols</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/search.png" alt="Suche"></td>
+<td><img src="docs/screenshots/ambient.png" alt="Ruhemodus"></td>
+</tr>
+<tr>
+<td align="center"><b>Suche</b><br><sub>Filme, Serien, Folgen und Musik, mit Genres</sub></td>
+<td align="center"><b>Ruhemodus</b><br><sub>Uhr, Wetter, was als Nächstes kommt</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/settings-home.png" alt="Einstellungen"></td>
+<td><img src="docs/screenshots/home-fix.png" alt="Home-Taste wieder verbinden"></td>
+</tr>
+<tr>
+<td align="center"><b>Einstellungen</b><br><sub>Fire-TV-Verknüpfungen und jede Reihe einzeln</sub></td>
+<td align="center"><b>Nach einem Update</b><br><sub>Hilft, die Home-Taste wieder zu verbinden</sub></td>
+</tr>
+</table>
+
+<sub>Die Inhalte auf den Bildern stammen aus einer privaten Jellyfin-Bibliothek. Fire Free bringt selbst keine Medien mit.</sub>
+
+## Was es kann
 
 | | |
 |---|---|
-| ![Startseite mit Apps und Weiterschauen](docs/screenshots/home-apps.png)<br>Startseite: Apps und „Weiterschauen“ | ![Musik-Reihen](docs/screenshots/music-row.png)<br>Musik-Reihen, die gewählte Karte klappt auf |
-| ![Aufgeklappte Filmkarte](docs/screenshots/unfold-film.png)<br>Filmkarte mit Infos, unten der Musikvideo-Kanal | |
-| ![Karten-Menü](docs/screenshots/card-menu.png)<br>Menü-Taste auf einer Karte: Merken, gehört/gesehen | ![Schnellmenü](docs/screenshots/quick-menu.png)<br>Schnellmenü: Einschlaftimer, Ruhemodus, Überrasch mich |
-| ![Alle Apps](docs/screenshots/all-apps.png)<br>Alle Apps | ![Einstellungen](docs/screenshots/settings-home.png)<br>Einstellungen |
-| ![Suche](docs/screenshots/search.png)<br>Suche mit Genres | ![Ruhemodus](docs/screenshots/ambient.png)<br>Ruhemodus |
-
-<sub>Die Inhalte auf den Bildern stammen aus einer privaten Jellyfin-Bibliothek; Fire Free bringt selbst keine Medien mit.</sub>
-## Was es kann
-
-- **Startseite ohne Werbung**: Apps-Reihe (Favoriten vorne, App-Kacheln in der Farbe ihres Symbols), eine Seite „Alle Apps“, Suche, Verknüpfungen zu den Fire-TV-Einstellungen. Glas-Optik, schwarzer Hintergrund, große Schrift.
-- **Home-Taste führt zu Fire Free**: Fire OS ignoriert fremde Launcher. Ein kleiner Bedienungshilfen-Dienst („Home-Dienst“) fängt die Home-Taste ab und leitet sie an Fire Free um. Nach Updates schaltet Fire Free ihn selbst wieder ein.
-- **Rad mit Trailern** (mit Jellyfin): großes Bild über den ganzen Schirm, Titel wechseln von selbst, nach ein paar Sekunden läuft der Trailer, mit Ton einstellbar.
-- **Titelmusik**: Theme-Songs der Serien und Filme, nur wenn du einen Titel auswählst, leise und mit Ein- und Ausblenden.
-- **Reihen** (mit Jellyfin): Weiterschauen, Neu, Vorschläge, Merkliste, **Musik für dich** (zufällige Alben), Zuletzt gehört, Oft gehört. Jede Reihe lässt sich einzeln ausschalten.
-- **Karten-Menü** (Menü-Taste auf einem Titel): Merken / Aus Merkliste, Als gesehen markieren, Nicht mehr vorschlagen, Trailer abspielen. Bei Apps: Favorit, Ausblenden, Deinstallieren.
-- **Schnellmenü** (Menü-Taste in der oberen Leiste): Einschlaftimer, Titelmusik und Trailer an/aus, Ruhemodus, Aktualisieren.
-- **Einschlaftimer** (15 bis 90 Minuten): hält die Wiedergabe an und zeigt danach eine schwarze Uhr.
-- **Ruhemodus**: nach einer einstellbaren Zeit werden Bilder aus deiner Bibliothek abgedunkelt mit Uhr gezeigt (oder nur die Uhr), die Uhr wandert gegen Einbrennen.
-- **Karten klappen auf** und zeigen Infos zum gewählten Titel; auf Wunsch öffnet OK eine **Detailseite** (Besetzung, Reihe, Staffeln, Ähnliches).
-- **Musikvideo-Kanal**, **Filmabend** (drei Vorschläge nach Zeit und Stimmung) und **Jahresrückblick**.
-- **Musik im Ruhemodus** mit Cover und Liedtext; mit dem optionalen Server sogar Wort für Wort.
-- **Updates am Fernseher**: Einstellungen › Update lädt die neue Version von GitHub, geprüft mit Prüfsumme und Signatur; die Installation bestätigst du selbst.
-- **Medien-App wählbar**: Moonfin, Jellyfin oder eine andere installierte App.
-- **Datenrate live**: aktuelle Netzwerkgeschwindigkeit in der oberen Leiste (abschaltbar).
-- **Einstellungen**: Gruppe „Startseite“ (Reihen, Rad, Trailer-Verzögerung und -Ton, Musik-Lautstärke, Uhr, Ruhemodus ...) und Gruppe „Fire Free“.
-- Bewegung wird abgeschaltet, wenn das System Animationen entfernt.
+| 🏠 **Startseite ohne Werbung** | Apps-Reihe mit Favoriten vorne, „Alle Apps“, Suche und Verknüpfungen zu den Fire-TV-Einstellungen. Glas-Optik, schwarzer Hintergrund, große Schrift. |
+| 🔘 **Home-Taste führt zu Fire Free** | Ein kleiner Bedienungshilfen-Dienst leitet die Home-Taste um. Nach Updates schaltet Fire Free ihn selbst wieder ein. Fehlt dafür das Recht, zeigt er, wo man ihn einschaltet. |
+| 🎬 **Rad mit Trailern** | Großes Bild über den ganzen Schirm. Die Titel wechseln von selbst, nach ein paar Sekunden läuft der Trailer, der Ton ist einstellbar. |
+| 🎵 **Titelmusik** | Theme-Songs von Serien und Filmen, leise und mit Ein- und Ausblenden, nur wenn du einen Titel auswählst. |
+| 📚 **Reihen** | Weiterschauen, Neu, Vorschläge, Merkliste, Musik für dich, Zuletzt gehört und Oft gehört. Jede Reihe lässt sich einzeln ausschalten. |
+| 🃏 **Karten** | Karten klappen mit Infos auf, OK öffnet eine Detailseite. Die Menü-Taste bietet Merken, Gesehen, Nicht mehr vorschlagen und Trailer, bei Apps Favorit, Ausblenden und Deinstallieren. |
+| 🌙 **Einschlaftimer & Ruhemodus** | Der Timer hält die Wiedergabe nach 15 bis 90 Minuten an. Der Ruhemodus zeigt Bilder aus deiner Bibliothek mit Uhr, und die Uhr wandert gegen Einbrennen. |
+| 🍿 **Extras** | Musikvideo-Kanal, Filmabend (drei Vorschläge nach Zeit und Stimmung), Jahresrückblick, Musik im Ruhemodus mit Liedtext. |
+| ⬆️ **Updates am Fernseher** | Einstellungen › Update lädt die neue Version von GitHub und prüft Prüfsumme und Signatur. Die Installation bestätigst du selbst. |
+| ⚙️ **Anpassbar** | Medien-App wählbar (Fire Free Player, Moonfin, Jellyfin …), Datenrate live in der Leiste, Bewegung aus, wenn das System Animationen abschaltet. |
 
 ## Voraussetzungen
 
@@ -133,7 +167,7 @@ Zum Verteilen `launcher\build\fire-free.apk` als `fire-free.apk` zusammen mit `i
 ## FAQ
 
 **Die Home-Taste führt nach einem Update wieder zu Amazon.**
-Fire OS hat den Home-Dienst abgeschaltet. Fire Free einmal öffnen (Apps → Fire Free), dann schaltet es ihn wieder ein. Hilft das nicht: `install-firetv.ps1` erneut laufen lassen.
+Fire OS hat den Home-Dienst abgeschaltet. Fire Free einmal öffnen (Apps → Fire Free): mit dem Recht aus `install-firetv.ps1` schaltet es ihn selbst wieder ein, sonst zeigt es „Home-Taste wieder verbinden“ mit einem Knopf direkt zu den Bedienungshilfen. Hilft das nicht: `install-firetv.ps1` erneut laufen lassen.
 
 **Brauche ich Jellyfin?** Nein. Ohne Jellyfin sind Rad, Trailer, Titelmusik und Reihen leer bzw. aus; Apps, Suche, Einstellungen, Ruhemodus und Einschlaftimer funktionieren.
 

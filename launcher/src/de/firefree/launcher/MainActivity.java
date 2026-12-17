@@ -159,6 +159,42 @@ public class MainActivity extends Activity {
         net.execute(() -> Updater.find(app, prefs));
     }
 
+    // ---- "Home-Taste wieder verbinden": Fire OS switches the HomeService off after an update; with WRITE_SECURE_SETTINGS
+    // (adb shell pm grant de.firefree.launcher android.permission.WRITE_SECURE_SETTINGS) ensureEnabled fixes it silently and no card shows.
+    boolean homeFixShown;
+
+    /** Background thread, after ensureEnabled: asks the card to show when the service is still off and we cannot switch it on ourselves. */
+    void checkHomeFix() {
+        if (checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED) return;
+        boolean on;
+        try {
+            on = HomeFix.serviceOn(android.provider.Settings.Secure.getString(getContentResolver(), android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
+                    android.provider.Settings.Secure.getInt(getContentResolver(), android.provider.Settings.Secure.ACCESSIBILITY_ENABLED, 0), getPackageName(), HomeService.class.getName());
+        } catch (RuntimeException e) { return; }
+        ui.post(() -> {
+            boolean changed = HomeFix.versionChanged(prefs.getLong("seenCode", 0), ownCode());
+            if (on) { prefs.edit().putLong("seenCode", ownCode()).apply(); return; }
+            if (HomeFix.show(false, changed, prefs.getLong("fixLater", 0), System.currentTimeMillis())) showHomeFix();
+        });
+    }
+
+    void showHomeFix() {
+        if (homeFixShown || !resumed || panel != null || detail != null || review != null || ambientOn) return; // retried on the next resume
+        homeFixShown = true;
+        prefs.edit().putLong("seenCode", ownCode()).apply();
+        Panel p = openPanel("Home-Taste wieder verbinden",
+                "Nach einem Update schaltet Fire OS die Home-Taste für Fire Free aus.\n\nBedienungshilfen → Fire Free → Ein");
+        panelRow(p, "Einstellungen öffnen", null, () -> {
+            try { startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
+            catch (Exception e) {
+                try { startActivity(new Intent(android.provider.Settings.ACTION_SETTINGS)); }
+                catch (Exception e2) { toast("Einstellungen lassen sich nicht öffnen."); }
+            }
+        });
+        panelRow(p, "Später", null, () -> prefs.edit().putLong("fixLater", System.currentTimeMillis()).apply());
+        p.focus();
+    }
+
     // ---- "Update" row (Einstellungen > Fire Free); state lives here because refreshPage rebuilds the rows
     String updValue, updDesc;
     boolean updBusy;
@@ -204,6 +240,19 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ lifecycle
 
+    /** Runs every screen at the 960 dp the layout is designed for, whatever density the stick reports (213/240/320/640 dpi). */
+    static Context designScaled(Context base) {
+        android.util.DisplayMetrics m = base.getResources().getDisplayMetrics();
+        int dpi = TileArt.designDpi(m.widthPixels, m.heightPixels, m.densityDpi);
+        if (dpi == m.densityDpi) return base;
+        android.content.res.Configuration c = new android.content.res.Configuration(base.getResources().getConfiguration());
+        c.densityDpi = dpi;
+        return base.createConfigurationContext(c);
+    }
+
+    @Override
+    protected void attachBaseContext(Context base) { super.attachBaseContext(designScaled(base)); }
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -211,7 +260,7 @@ public class MainActivity extends Activity {
         new Thread(() -> HomeService.ensureEnabled(getApplicationContext(), true)).start();
         // Card sizes so whole cards fill the row between the 56 dp side margins: 6 apps, 4 wide cards, 8 posters.
         int avail = getResources().getDisplayMetrics().widthPixels - 2 * dp(56), gap = dp(16);
-        appW = (avail + gap) / 6 - gap;
+        appW = TileArt.tileWidth(getResources().getDisplayMetrics().widthPixels, getResources().getDisplayMetrics().density, 6);
         wideW = (avail + gap) / 4 - gap;
         fifthW = (avail + gap) / 5 - gap; // settings: 5 per row
         posterW = (avail + gap) / 8 - gap;
@@ -288,7 +337,7 @@ public class MainActivity extends Activity {
         resumed = true;
         if (detail != null) detail.resume();
         wxAnim();
-        new Thread(() -> HomeService.ensureEnabled(getApplicationContext())).start(); // also here; may pause briefly, never on the UI thread
+        new Thread(() -> { HomeService.ensureEnabled(getApplicationContext()); checkHomeFix(); }).start(); // also here; may pause briefly, never on the UI thread
         if (!sleepAmbient && (screenWasOff || bootPending)) openAfterWake();
         bootPending = false;
         refreshUsage();
@@ -1857,7 +1906,7 @@ public class MainActivity extends Activity {
         List<Jf.Item> mine = new ArrayList<>(), fresh = new ArrayList<>();
         for (String k : new String[] {"resume", "next"})
             for (Jf.Item it : Jf.parse(rowJson.get(k)))
-                if (seen.add(it.id)) { if (ctxOn) ctx.items.addView(mediaCard(it, false, true)); if (!isBlocked(it, nope)) mine.add(it); }
+                if (seen.add(it.id) && (it.seriesId == null || seen.add("s:" + it.seriesId))) { if (ctxOn) ctx.items.addView(mediaCard(it, false, true)); if (!isBlocked(it, nope)) mine.add(it); }
         if (ctxOn && ctx.items.getChildCount() == 0) {
             if (pending > 0) {
                 for (int i = 0; i < 4; i++) { // loading: quiet placeholder tiles in the real card size
@@ -2435,6 +2484,7 @@ public class MainActivity extends Activity {
         });
         v.setBackground(null); // the picture fills the tile; RoundImage shows a dark tile until it is ready
         Bitmap ready = TILES.get(ai.packageName);
+        if (ready != null && ready.getWidth() != w) ready = null; // screen/density changed: bake again at the new size
         if (ready != null) { // baked before (home row): the Apps page shows every tile at once
             img.set(ready, false);
         } else Img.POOL.execute(() -> { // banner/icon decode + baking off the main thread
@@ -2457,25 +2507,39 @@ public class MainActivity extends Activity {
         Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(out);
         Drawable banner = null;
+        // the hand-made ICON_ART list is only a fallback: bad banners are recognised automatically (badBanner)
         int res = ICON_ART.contains(ai.packageName) ? 0 : ai.banner != 0 ? ai.banner : ai.applicationInfo.banner;
         if (res != 0) {
             try {
-                banner = pm.getResourcesForApplication(ai.applicationInfo).getDrawableForDensity(res, android.util.DisplayMetrics.DENSITY_XXXHIGH, null);
+                banner = pm.getResourcesForApplication(ai.applicationInfo).getDrawableForDensity(res, TileArt.bannerDpi(w), null);
             } catch (Exception ignored) {}
         }
-        if (banner != null && banner.getIntrinsicWidth() > 0 && banner.getIntrinsicHeight() > 0) {
-            float s = Math.max(w / (float) banner.getIntrinsicWidth(), h / (float) banner.getIntrinsicHeight());
-            int bw = Math.round(banner.getIntrinsicWidth() * s), bh = Math.round(banner.getIntrinsicHeight() * s);
-            banner.setBounds((w - bw) / 2, (h - bh) / 2, (w + bw) / 2, (h + bh) / 2);
+        if (banner != null && !bannerIsBad(banner)) {
+            int[] r = TileArt.bannerRect(banner.getIntrinsicWidth(), banner.getIntrinsicHeight(), w, h);
+            banner.setBounds(r[0], r[1], r[2], r[3]);
             banner.draw(c);
             return out;
         }
+        if (android.os.Build.VERSION.SDK_INT >= 26 && icon instanceof android.graphics.drawable.AdaptiveIconDrawable) {
+            android.graphics.drawable.AdaptiveIconDrawable ad = (android.graphics.drawable.AdaptiveIconDrawable) icon;
+            Drawable bg = copyOf(ad.getBackground()), fg = copyOf(ad.getForeground());
+            if (bg != null && fg != null) { // both layers at full size: background fills the tile, foreground (108 dp frame, 66 dp safe zone) centred
+                int back = edgeColor(bg);
+                if (back != 0) c.drawColor(back);
+                else { bg.setBounds(0, (h - w) / 2, w, (h + w) / 2); bg.draw(c); } // gradient/pattern: cover, never stretched
+                int f = Math.round(h * 1.05f);
+                fg.setBounds((w - f) / 2, (h - f) / 2, (w + f) / 2, (h + f) / 2);
+                fg.draw(c);
+                return out;
+            }
+        }
         int edge = edgeColor(icon);
+        int nativePx = icon instanceof android.graphics.drawable.BitmapDrawable ? ((android.graphics.drawable.BitmapDrawable) icon).getBitmap().getWidth() : 0;
         if (edge != 0) { // the icon brings its own background (e.g. Moonfin): continue it over the whole tile, icon big
             c.drawColor(edge);
-            Drawable d = icon.getConstantState() != null ? icon.getConstantState().newDrawable().mutate() : icon;
-            int s = Math.round(h * .92f);
-            d.setBounds((w - s) / 2, (h - s) / 2, (w + s) / 2, (h + s) / 2);
+            Drawable d = copyOf(icon);
+            int[] r = TileArt.fitRect(d.getIntrinsicWidth(), d.getIntrinsicHeight(), TileArt.iconBox(h, nativePx, true), w, h);
+            d.setBounds(r[0], r[1], r[2], r[3]);
             d.draw(c);
             return out;
         }
@@ -2488,11 +2552,45 @@ public class MainActivity extends Activity {
         bgp.setDither(true);
         bgp.setShader(new android.graphics.LinearGradient(0, 0, w, h, light, deep, android.graphics.Shader.TileMode.CLAMP));
         c.drawRect(0, 0, w, h, bgp);
-        Drawable d = icon.getConstantState() != null ? icon.getConstantState().newDrawable().mutate() : icon; // the shared icon keeps its bounds
-        int s = Math.round(h * .6f);
-        d.setBounds((w - s) / 2, (h - s) / 2, (w + s) / 2, (h + s) / 2);
+        Drawable d = copyOf(icon); // the shared icon keeps its bounds
+        int[] r = TileArt.fitRect(d.getIntrinsicWidth(), d.getIntrinsicHeight(), TileArt.iconBox(h, nativePx, false), w, h);
+        d.setBounds(r[0], r[1], r[2], r[3]);
         d.draw(c);
         return out;
+    }
+
+    static Drawable copyOf(Drawable d) {
+        return d == null ? null : d.getConstantState() != null ? d.getConstantState().newDrawable().mutate() : d;
+    }
+
+    /** Samples the banner at 64 x 36 and asks TileArt whether the icon tile would look better (wrong aspect, tiny, empty, small logo on a white plate). */
+    static boolean bannerIsBad(Drawable shared) {
+        int bw = shared.getIntrinsicWidth(), bh = shared.getIntrinsicHeight();
+        int nativeW = shared instanceof android.graphics.drawable.BitmapDrawable ? ((android.graphics.drawable.BitmapDrawable) shared).getBitmap().getWidth() : 0;
+        if (bw <= 0 || bh <= 0 || !TileArt.fillsTile(bw, bh)) return true;
+        Drawable d = copyOf(shared);
+        Bitmap b = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888);
+        d.setBounds(0, 0, 64, 36);
+        d.draw(new Canvas(b));
+        int[] edge = new int[2 * (64 + 36)];
+        int n = 0;
+        for (int x = 0; x < 64; x++) { edge[n++] = b.getPixel(x, 0); edge[n++] = b.getPixel(x, 35); }
+        for (int y = 0; y < 36; y++) { edge[n++] = b.getPixel(0, y); edge[n++] = b.getPixel(63, y); }
+        long er = 0, eg = 0, eb = 0, ea = 0;
+        for (int p : edge) { er += Color.red(p); eg += Color.green(p); eb += Color.blue(p); ea += Color.alpha(p); }
+        int cr = (int) (er / n), cg = (int) (eg / n), cb = (int) (eb / n);
+        int flat = 0;
+        for (int p : edge) if (Color.alpha(p) > 200 && Math.abs(Color.red(p) - cr) + Math.abs(Color.green(p) - cg) + Math.abs(Color.blue(p) - cb) < 40) flat++;
+        boolean lightFlat = flat > n * .9 && ea / n > 200 && (cr + cg + cb) / 3 > 215;
+        int clear = 0, opaque = 0, differs = 0;
+        for (int x = 0; x < 64; x++) for (int y = 0; y < 36; y++) {
+            int p = b.getPixel(x, y);
+            if (Color.alpha(p) < 40) { clear++; continue; }
+            opaque++;
+            if (Math.abs(Color.red(p) - cr) + Math.abs(Color.green(p) - cg) + Math.abs(Color.blue(p) - cb) > 60) differs++;
+        }
+        b.recycle();
+        return TileArt.badBanner(bw, bh, nativeW, clear / (64 * 36.0), opaque == 0 ? 0 : differs / (64 * 36.0), lightFlat);
     }
 
     /** The launcher icon at the highest density the app ships, so it stays sharp at tile size on a 1080p TV. */

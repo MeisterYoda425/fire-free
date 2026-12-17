@@ -47,6 +47,9 @@ public class MusicVideoActivity extends Activity {
     String currentId;
 
     @Override
+    protected void attachBaseContext(android.content.Context base) { super.attachBaseContext(MainActivity.designScaled(base)); }
+
+    @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         jf = new Jf(this);

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="de.firefree.launcher"
-    android:versionCode="10007"
-    android:versionName="1.0.7">
+    android:versionCode="10008"
+    android:versionName="1.0.8">
 
     <!-- targetSdk 28: no package-visibility rules, so the app list works without QUERY_ALL_PACKAGES -->
     <uses-sdk android:minSdkVersion="25" android:targetSdkVersion="28" />
@@ -55,6 +55,11 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
+        </receiver>
+
+        <!-- video "Auf Fernseher weiter" while the player is closed: the player asks us (home app) to start it; the receiver checks the sender -->
+        <receiver android:name=".PlayRelay" android:exported="true">
+            <intent-filter><action android:name="de.firefree.launcher.PLAY" /></intent-filter>
         </receiver>
 
         <!-- answer of the installer session started by Updater (confirm dialog, failure, success) -->
