@@ -181,6 +181,15 @@ def split_units(line):
 
 _TRANSLIT = {"ß": "ss", "æ": "ae", "œ": "oe", "ø": "o", "đ": "d", "ð": "d", "þ": "th", "ł": "l", "ı": "i", "ħ": "h",
              "’": "'", "‘": "'", "`": "'", "´": "'"}
+# Arabic script -> Latin, letter by letter as uroman writes it (the aligner was trained on uroman text), U+0621..063A and U+0641..0652
+_TRANSLIT.update(zip(map(chr, range(0x621, 0x63B)), "' a a w i y a b a t th j h kh d th r z s sh s d t z ' gh".split()))
+_TRANSLIT.update(zip(map(chr, range(0x641, 0x653)), "f q k l m n h w a y n n n a u i".split() + ["", ""]))
+_TRANSLIT.update({"ـ": "", "ٰ": "a", "ٱ": "a", "پ": "p", "چ": "tch", "ژ": "j", "ڤ": "v", "ڨ": "q", "ک": "k", "گ": "g", "ی": "y", "ے": "ye"})
+MAX_ARABIC_WORD = 4.0  # s; before a long instrumental the last word otherwise "lasts" until the next line
+
+
+def is_arabic(c):
+    return "\u0600" <= c <= "\u06ff"
 
 
 def latin_fold(s):
@@ -416,11 +425,11 @@ def is_live(*names):
 
 
 def latin_share(text):
-    """Share of Latin-script letters among all letters."""
+    """Share of letters the aligner can read (Latin or Arabic script, see _TRANSLIT) among all letters."""
     let = [c for c in text if c.isalpha()]
     if not let:
         return 0.0
-    return sum(1 for c in let if ord(c) < 0x250 or unicodedata.name(c, "").startswith("LATIN")) / len(let)
+    return sum(1 for c in let if ord(c) < 0x250 or is_arabic(c) or unicodedata.name(c, "").startswith("LATIN")) / len(let)
 
 
 def judge_song(res, live=False):
@@ -965,6 +974,13 @@ def shift_words(res, sec):
             l["off"] = round(l["off"] + sec, 3)
 
 
+def cap_arabic(res):
+    for l in res:
+        for w in l.get("words") or []:
+            if any(map(is_arabic, w["w"])):
+                w["e"] = min(w["e"], w["s"] + MAX_ARABIC_WORD)
+
+
 def compute_song(path, lines, models, threads, rom=None, save_emis=None, rel=""):
     """audio + parsed lrc lines -> (result lines, duration, timings). Models are opened for this song only and released after it
     (no arena, no session kept: memory stays at one song's working set). models = (separator.onnx, aligner.onnx, vocab.json)."""
@@ -992,6 +1008,7 @@ def compute_song(path, lines, models, threads, rom=None, save_emis=None, rel="")
     t3 = time.time()
     res = align_song(lines, emis, blank, single, dur, rom)
     shift_words(res, shift)
+    cap_arabic(res)
     t4 = time.time()
     return res, dur, {"load": t1 - t0, "sep": t2 - t1, "emis": t3 - t2, "align": t4 - t3, "total": t4 - t0}
 
@@ -1276,6 +1293,8 @@ def prepare(songs, st, out, log):
     todo = []
     for s in songs:
         rec = st["songs"].get(s["key"])
+        if rec is not None and rec.get("why") == "nicht-lateinisch":
+            rec = None  # cheap to decide again: a script may have become readable since (Arabic, 22.12.2026)
         if rec is not None and not (rec["status"] == "error" and rec.get("fails", 0) < MAX_FAILS):
             continue
         if rec is None:
@@ -1599,6 +1618,10 @@ def new_checks():
         assert not is_live(t), t
     assert is_live(None, "Concerto (Unplugged)")
     assert latin_share("Hello wörld") == 1.0 and latin_share("Звезда по имени Солнце") == 0.0 and latin_share("夜に駆ける") == 0.0
+    assert latin_fold("شَمس الغلطان") == "shams alghltan" and latin_share("شمس") == 1.0
+    capped = [{"words": [{"w": "شمس", "s": 1.0, "e": 23.0}, {"w": "la", "s": 1.0, "e": 9.0}]}, {"words": None}]
+    cap_arabic(capped)
+    assert [w["e"] for w in capped[0]["words"]] == [5.0, 9.0]
     assert latin_share("Utada ひかる") > 0.5 and latin_share("123 !!") == 0.0
     # clipping across lines
     prev = {"w": "x", "s": 10.0, "e": 12.0}

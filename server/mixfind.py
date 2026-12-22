@@ -21,7 +21,8 @@ import time
 import ffconfig  # next to this file
 import musicfix  # next to this file
 
-MIN_SONGS, MIN_AGE = 8, 3600
+MIN_SONGS, MIN_AGE = 5, 900  # s without a change: the folder is copied completely
+AUDIO = musicfix.AUDIO + (".opus", ".ogg")
 PL = "@pl/"  # marks tracks that lie in the playlist-album library while planning
 SIDE = (".lrc", ".txt", ".jpg", ".jpeg", ".png", ".webp")
 NOTICES = []  # for the status page
@@ -82,7 +83,11 @@ def read_facts(path):
 
 
 def audio_in(d):
-    return sorted(f for f in os.listdir(d) if f.lower().endswith(musicfix.AUDIO) and not f.startswith("."))
+    return sorted(f for f in os.listdir(d) if f.lower().endswith(AUDIO) and not f.startswith("."))
+
+
+def newest_in(d, files):
+    return max([os.path.getmtime(d)] + [os.path.getmtime(os.path.join(d, f)) for f in files])
 
 
 def scan(root, st, facts=read_facts, now=None):
@@ -97,14 +102,14 @@ def scan(root, st, facts=read_facts, now=None):
             continue
         try:
             files = audio_in(d)
-            sub = any(f.lower().endswith(musicfix.AUDIO) for s in os.listdir(d) if not s.startswith(".") and not ffconfig.skip_dir(s)
+            sub = any(f.lower().endswith(AUDIO) for s in os.listdir(d) if not s.startswith(".") and not ffconfig.skip_dir(s)
                       and os.path.isdir(os.path.join(d, s)) for _, _, fs in os.walk(os.path.join(d, s)) for f in fs)
-            newest = max([os.path.getmtime(d)] + [os.path.getmtime(os.path.join(d, f)) for f in files])
+            newest = newest_in(d, files)
         except OSError:
             continue
         if now - newest < MIN_AGE or not files:
             continue
-        sig = [len(files), int(newest), sub]
+        sig = [len(files), int(newest), sub, MIN_SONGS]
         hit = cache.get(d)
         if not (isinstance(hit, dict) and hit.get("sig") == sig):
             tr = [x for x in (facts(os.path.join(d, f)) for f in files) if x] if not sub and len(files) >= MIN_SONGS else [{}] * len(files)
@@ -113,6 +118,24 @@ def scan(root, st, facts=read_facts, now=None):
         out.append({"pfad": d, "name": name, "n": hit["n"], "mix": hit["mix"], "grund": hit["grund"]})
     for d in [k for k in cache if os.path.dirname(k) == root and not os.path.isdir(k)]:
         del cache[d]
+    return out
+
+
+def settled(roots, now=None):
+    """{top folder: newest mtime} of all folders at least MIN_AGE unchanged (same rule as scan). Tells whether a scan could find anything new."""
+    now, out = now or time.time(), {}
+    for root in roots:
+        try:
+            dirs = [e.path for e in os.scandir(root) if e.is_dir()]
+        except OSError:
+            continue
+        for d in dirs:
+            try:
+                m = newest_in(d, audio_in(d))
+            except OSError:
+                continue
+            if now - m >= MIN_AGE:
+                out[d] = m
     return out
 
 
@@ -167,7 +190,7 @@ def tracks_of(root, mark="", read=None):
         if os.path.relpath(d, root).split(os.sep)[0] in musicfix.SKIP_TOP:
             continue
         for f in sorted(fs):
-            if f.lower().endswith(musicfix.AUDIO):
+            if f.lower().endswith(AUDIO):
                 t = read(root, os.path.join(d, f))
                 if not t["err"]:
                     out.append(t)
@@ -386,7 +409,7 @@ def self_check():
         "Beethoven": [T("Beethoven: Symphonies", f"Dirigent {i}", "Beethoven") for i in rng],
         "DJ Mix": [T(f"T {i}", f"Band {i}", "", "mb-1") for i in rng],  # one MusicBrainz release
         "Live": [T("Live", "A")] * 6 + [T("Live in Rom", "A")] * 3 + [T("Live in Ulm", "A")] * 3,  # folder named like the main album
-        "Kurz": [T(f"Album {i}", f"Band {i}") for i in range(7)],
+        "Kurz": [T(f"Album {i}", f"Band {i}") for i in range(4)],
         "Zwei": [T(f"LP {i % 2}", "A") for i in rng],
     }
     for k, v in yes.items():
@@ -455,7 +478,13 @@ def self_check():
     go = lambda mode: run(mode, [root], [plr], home, api, logs.append, LJ, SJ, mf, lambda: None, facts, read)  # noqa: E731
     tree = lambda: sorted(os.path.relpath(os.path.join(d, f), td).replace(os.sep, "/") for d, _, fs in os.walk(td) for f in fs if "home" not in d)  # noqa: E731
     try:
+        late = os.path.join(root, "Mein Mix", audio_in(os.path.join(root, "Mein Mix"))[0])  # a file rewritten later keeps the folder waiting
+        was = os.stat(late)
+        os.utime(late)
+        assert os.path.join(root, "Mein Mix") not in settled([root])
+        os.utime(late, ns=(was.st_atime_ns, was.st_mtime_ns))
         t0 = tree()
+        assert os.path.join(root, "Mein Mix") in settled([root, "/gibt-es-nicht"]) and os.path.join(root, "Neu") not in settled([root])
         assert go("probelauf") == 0 and tree() == t0 and not calls, "a Probelauf changes nothing and asks nobody"
         assert [(x["name"], x["n"], x["entscheidung"]) for x in NOTICES] == [("Mein Mix", 9, None)] and "würde als Wiedergabeliste gelten: Mein Mix (9 Songs)" in logs[-1]
         k = len(logs)
@@ -475,7 +504,7 @@ def self_check():
         assert "Musik-Playlists/Doppelt - Mein Mix/0 s.flac" in t1 and "Musik-Playlists/Doppelt - Mein Mix/2 s.flac" in t1 and "Musik-Playlists/Doppelt - Mein Mix/cover.jpg" in t1
         assert not os.path.exists(mix) and not [x for x in NOTICES if x["name"] == "Mein Mix"] and LJ(os.path.join(home, "mixes.json"), {})["job"] is None
         k = len(made)
-        assert go("an") == 0 and len(made) == k and "Musik/Neu/n0.flac" in tree()  # nothing twice; the fresh folder waits an hour
+        assert go("an") == 0 and len(made) == k and "Musik/Neu/n0.flac" in tree()  # nothing twice; the fresh folder waits
         assert len([1 for l in musicfix._jsonl(os.path.join(td, "Musik-Moves.jsonl"))]) == 8  # 7 songs + 1 lrc, for restore_tags
         undo(home, logs.append)
         media = lambda t: [x for x in t if x.startswith(("Musik/", "Musik-Playlists/"))]  # noqa: E731

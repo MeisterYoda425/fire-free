@@ -53,6 +53,7 @@ URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
 KEY = os.environ.get("JELLYFIN_API_KEY", "")
 MAX_H = 1080  # set_config() takes MAX_HEIGHT / INTERVAL_HOURS from the settings
 INTERVAL = 24 * 3600.0
+MIX_EVERY = 600  # s between two looks for new mix folders while the next pass is still far away
 try:
     UID, GID = (int(x) for x in os.environ.get("OWNER", "568:568").split(":"))
 except ValueError:
@@ -407,22 +408,25 @@ def heartbeat_loop(every=600, stop=None):
         log(heartbeat_text())
 
 
-def status_snapshot(now=None):
-    """Everything the status page shows (German labels; read-only, nothing sensitive)."""
+def status_snapshot(now=None, full=True):
+    """Everything the status page shows (German labels; read-only). full=False (nobody signed in): nothing that names a title.
+    Without a password there is nothing to sign in to: the page then shows its messages as always, but no lists."""
     now = now or time.time()
+    shut = not full and controls_on()
     gb = lambda d: round((d.get("bytes_before", 0) - d.get("bytes_after", 0)) / 1e9, 1)
     wort = lyrics_progress(now)
     with STATE_LOCK:
         z = [{"key": k, "label": l, "sitzung": SESSION.get(k, 0), "gesamt": TOTAL.get(k, 0)} for k, l in COUNTERS]
         z.append({"key": "gb", "label": "Speicher durch Umwandlung gespart (GB)", "sitzung": gb(SESSION), "gesamt": gb(TOTAL)})
+        steps = [s.snapshot(now) for s in sorted(STAGES.values(), key=_order)] + ([wort] if wort else [])
         return {"zeit": int(now), "gestartet": int(STARTED),
-                "stufen": [s.snapshot(now) for s in sorted(STAGES.values(), key=_order)] + ([wort] if wort else []), "zaehler": z,
-                "ereignisse": list(EVENTS)[::-1], "fehler": list(ERRORS)[::-1],
-                "waechter": [{"art": n["art"], "id": n["id"] if controls_on() else None, "text": n["text"]} for n in watchdog.NOTICES],
-                "steuerung": control_state(), "einstellungen": settings_view(), "pruefungen": list(CHECKS),
-                "hinweise": [scrub(x) for x in saved_config().errors],
+                "stufen": [dict(s, item=None) for s in steps] if shut else steps, "zaehler": z,
+                "ereignisse": [] if shut else list(EVENTS)[::-1], "fehler": [] if shut else list(ERRORS)[::-1],
+                "waechter": [] if shut else [{"art": n["art"], "id": n["id"] if controls_on() else None, "text": n["text"]} for n in watchdog.NOTICES],
+                "steuerung": control_state(full), "einstellungen": settings_view(), "pruefungen": list(CHECKS),
+                "hinweise": [] if shut else [scrub(x) for x in saved_config().errors],
                 "mix": [dict(id=mediafix.job_id(x["pfad"]), name=x["name"], n=x["n"], grund=x["grund"], entscheidung=x["entscheidung"])
-                        for x in mixfind.NOTICES] if controls_on() else []}
+                        for x in mixfind.NOTICES] if full and controls_on() else []}
 
 
 # ---------- Einstellungen (ffconfig.py) ----------
@@ -695,13 +699,13 @@ def take_flag(path):
         return False
 
 
-def control_state():
-    """For the page. Without STATUS_PASSWORD only {'aktiv': False}: no file names, no titles."""
+def control_state(full=True):
+    """For the page. Without STATUS_PASSWORD only {'aktiv': False}; not signed in: "gesperrt", no file names, no titles."""
     if not controls_on():
         return {"aktiv": False, "einrichten": True} if setup_open() else {"aktiv": False}
     return {"aktiv": True, "automatik": auto_on(), "angefordert": os.path.exists(RUN_NOW), "pausiert": mediafix.paused(), "fenster": os.environ.get("CONVERT_HOURS", "23-7"),
-            "offen": mediafix.window_open(), "warteschlange": list(mediafix.QUEUE),
-            "titel": sorted(([i, n] for i, n in KNOWN_TITLES.items()), key=lambda t: t[1].lower())}
+            "offen": mediafix.window_open(), "gesperrt": not full, "warteschlange": list(mediafix.QUEUE) if full else [],
+            "titel": sorted(([i, n] for i, n in KNOWN_TITLES.items()), key=lambda t: t[1].lower()) if full else []}
 
 
 def drain_renew():
@@ -767,46 +771,54 @@ PAGE = r"""<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Fire Free · Dienst</title>
 <style>
-:root{color-scheme:dark;--a:#7FB4F5;--b:#6FE0CF;--mute:#8b8f94;--line:#1b1d20}
+/* Same look as launcher and player (Ui.java, Dim.java): black, cards #1C1C1E, white pills, orange corner only in the logo */
+:root{color-scheme:dark;--card:#1C1C1E;--line:#2A2A2C;--mute:#B0B0B0;--logo:#FF6A2B;--bad:#FF6B6B}
 *{box-sizing:border-box}
-body{margin:0;background:#000;color:#fff;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
-main{max-width:760px;margin:0 auto;padding:40px 16px 64px}
-h1{font-size:28px;font-weight:300;letter-spacing:.01em;margin:0}
-h2{font-size:12px;font-weight:500;letter-spacing:.14em;text-transform:uppercase;color:var(--mute);margin:48px 0 16px}
+body{margin:0;background:#000;color:#fff;font:16px/1.5 Roboto,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:760px;margin:0 auto;padding:32px 16px 64px}
+h1{font-size:30px;font-weight:700;letter-spacing:-.03em;margin:0;line-height:1.2}
+h1::after{content:"";display:inline-block;width:9px;height:11px;margin-left:3px;vertical-align:14px;background:var(--logo);clip-path:polygon(0 0,100% 50%,0 100%)}
+h2{font-size:20px;font-weight:700;margin:40px 0 12px}
 .sub{color:var(--mute);font-size:14px;margin-top:6px}
-.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#444;margin-right:8px}
-.dot.on{background:var(--b);box-shadow:0 0 8px var(--b)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#555;margin-right:8px}
+.dot.on{background:#fff}
+#stages,#mix,#checks,#events,#errors,#counts,#set:not(:empty),#dirs:not(:empty),#queue:not(:empty){background:var(--card);border-radius:14px;padding:4px 16px}
 .st{padding:14px 0;border-top:1px solid var(--line)}
-.st:last-child{border-bottom:1px solid var(--line)}
 .row{display:flex;justify-content:space-between;gap:12px;align-items:baseline;flex-wrap:wrap}
-.nm{font-weight:400}.mu{color:var(--mute);font-size:14px}
-.bar{height:2px;background:#16181b;margin-top:10px}
-.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--a),var(--b));transition:width .6s}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:28px 24px}
-.num{font-size:34px;font-weight:200;line-height:1.1}
+.nm{font-weight:500}.mu{color:var(--mute);font-size:14px}
+.bar{height:4px;border-radius:2px;background:#3A3A3C;margin-top:10px;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:2px;background:#fff;transition:width .6s}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:20px 24px}
+#counts{padding:16px}
+.num{font-size:30px;font-weight:700;line-height:1.1}
 .lab{font-size:13px;color:var(--mute)}
-.ev{padding:8px 0;border-top:1px solid var(--line);font-size:14px;display:flex;gap:14px}
+.ev{padding:10px 0;border-top:1px solid var(--line);font-size:14px;display:flex;gap:14px}
+.st:first-child,.ev:first-child,.opt:first-child,h3:first-child+.opt,h3+.opt{border-top:0}
 .ev time{color:var(--mute);flex:none;font-variant-numeric:tabular-nums}
 .ev span{overflow-wrap:anywhere}
-.bad span{color:#f0a0a0}
-.none{color:var(--mute);font-size:14px}
-.alarm{border:1px solid #5c2626;background:#160808;color:#f2a8a8;padding:12px 14px;margin:20px 0 0;font-size:14px;display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+.bad span{color:var(--bad)}
+.none{color:var(--mute);font-size:14px;padding:10px 0}
+.alarm{border-radius:14px;background:#3A1A1C;color:#FFB4B4;padding:12px 16px;margin:20px 0 0;font-size:14px;display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}
 .alarm span{overflow-wrap:anywhere}
-button{background:none;color:#fff;border:1px solid #33363a;padding:6px 14px;font:inherit;font-size:13px;cursor:pointer}
-button:hover{border-color:var(--b)}button:disabled{opacity:.4;cursor:default}
-input,select{background:#000;color:#fff;border:1px solid #33363a;padding:6px 10px;font:inherit;font-size:14px;max-width:100%}
+button{background:#2A2A2C;color:#fff;border:0;border-radius:999px;min-height:36px;padding:6px 16px;font:inherit;font-size:14px;font-weight:500;cursor:pointer;transition:background .16s}
+button:hover{background:#3A3A3C}button:disabled{opacity:.4;cursor:default}
+#go{background:#fff;color:#000}#go:hover{background:#E8E8EC}
+input,select{background:#2A2A2C;color:#fff;border:0;border-radius:999px;min-height:36px;padding:6px 14px;font:inherit;font-size:14px;max-width:100%}
+input[type=checkbox]{min-height:0;accent-color:#fff}
 .ctl{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
 #msg,#smsg{color:var(--mute);font-size:13px;min-height:20px}
 .tag{color:var(--mute);font-size:13px}
-#set h3,#dirs h3{font-size:15px;font-weight:400;margin:28px 0 4px}
-.opt{padding:10px 0;border-top:1px solid var(--line);display:flex;gap:16px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+#set h3,#dirs h3{font-size:16px;font-weight:700;margin:24px 0 4px}
+#set h3:first-child,#dirs h3:first-child{margin-top:12px}
+.opt{padding:12px 0;border-top:1px solid var(--line);display:flex;gap:16px;justify-content:space-between;align-items:center;flex-wrap:wrap}
 .opt>div:first-child{flex:1 1 260px;min-width:0;overflow-wrap:anywhere}
 .opt .ctl{margin:0}
 label.dir{display:flex;gap:10px;align-items:baseline;padding:6px 0;overflow-wrap:anywhere;font-size:14px}
 label.dir input{flex:none}
-button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--b);outline-offset:2px}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #fff;outline-offset:2px}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style></head><body><main>
-<h1>Fire Free</h1>
+<h1 aria-label="Fire Free">fire free</h1>
 <div class="sub"><span id="live" class="dot"></span><span id="sub">Verbinde …</span></div>
 <div id="notes"></div>
 <h2>Jetzt</h2><div id="stages"></div>
@@ -950,6 +962,8 @@ function render(d){
     $('pz').onclick=()=>act(sc.pausiert?'fortsetzen':'pausieren');
     $('pzs').textContent=(sc.pausiert?'pausiert · ':'')+'Neu kodieren: '+sc.fenster+(sc.offen?' (jetzt offen)':' (jetzt zu)');
     const q=$('queue');q.replaceChildren();
+    if(sc.gesperrt){const b=el('button',null,'Anmelden, um Titel, Warteschlange und Meldungen zu sehen');b.type='button';
+      b.onclick=async()=>{await fetch('status.json?anmelden',{cache:'no-store'}).catch(()=>null);tick()};q.append(b)}
     for(const j of sc.warteschlange){const r=el('div','ev'),b=el('button',null,'Diese Datei zuerst');b.type='button';b.onclick=()=>act('zuerst',j.id);
       r.append(el('span',null,j.name+' · '+j.art),b);r.style.justifyContent='space-between';q.append(r)}
     if(CTL.n!==sc.titel.length){CTL.n=sc.titel.length;CTL.t=sc.titel;titles(CTL.t);$('tf').oninput=()=>titles(CTL.t);
@@ -1044,7 +1058,15 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self._send(200, "text/html; charset=utf-8", PAGE)
         elif path == "/status.json":
-            self._send(200, "application/json; charset=utf-8", json.dumps(status_snapshot(), ensure_ascii=False))
+            auth = self.headers.get("Authorization")
+            full = bool(auth) and controls_on() and password_ok(auth)
+            login = controls_on() and "anmelden" in self.path  # the page's "Anmelden" button: makes the browser ask
+            if (auth or login) and controls_on() and not full:
+                with AUTH_LOCK:
+                    time.sleep(AUTH_DELAY)  # no guessing here either
+            if login and not full:
+                return self._send(401, "text/plain; charset=utf-8", "Anmeldung nötig", {"WWW-Authenticate": 'Basic realm="Fire Free", charset="UTF-8"'})
+            self._send(200, "application/json; charset=utf-8", json.dumps(status_snapshot(full=full), ensure_ascii=False))
         elif path == "/health":
             self._send(200, "text/plain; charset=utf-8", "ok")
         elif path.startswith("/words/"):  # word-timed lyrics of one Jellyfin audio item, read-only like the other status GETs
@@ -1539,7 +1561,13 @@ def ffmpeg_args():
 
 def update_ytdlp():
     # YouTube changes often; a stale yt-dlp is the usual reason downloads start failing
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "yt-dlp[default]"], capture_output=True, timeout=600)
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "yt-dlp[default]"], capture_output=True, text=True, timeout=600)
+        why = (r.stderr or "").strip()[-200:] if r.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        why = type(e).__name__
+    if why:  # the pass goes on with the installed version
+        log(f"yt-dlp nicht aktualisiert, weiter mit der vorhandenen Version: {why}")
 
 
 def download(url, target, searched=False):
@@ -3096,6 +3124,14 @@ def _self_check():
         assert post({"aktion": "zuerst", "id": "q1"})[0] == 200 and mediafix.PRIORITY == ["q1"]
         assert post({"aktion": "annehmen", "id": "Filme"})[0] == 404
         st = control_state()
+        STAGES["Leck"] = Progress("Leck", None, logf=lambda m: None)
+        STAGES["Leck"].item = "Alien (1979)"
+        EVENTS.append({"text": "Alien fertig"}), ERRORS.append({"text": "Alien defekt"})
+        watchdog.NOTICES.append({"art": "test", "id": "x", "text": "Alien fehlt"})
+        assert json.dumps(status_snapshot()).count("Alien") >= 4
+        shut = status_snapshot(full=False)
+        STAGES.pop("Leck"), EVENTS.pop(), ERRORS.pop(), watchdog.NOTICES.pop()
+        assert shut["steuerung"]["gesperrt"] and "Alien" not in json.dumps(shut) and not shut["steuerung"]["warteschlange"] and not shut["mix"]
         assert st["aktiv"] and st["titel"] == [["abc123", "Alien"]] and st["warteschlange"][0]["name"] == "A.avi"
         settings_checks(post)
         assert basic_ok("Basic " + base64.b64encode(b"u:pa:ss").decode(), "pa:ss") and not basic_ok("Basic !!!", "x") and not basic_ok(None, "x") and not basic_ok("Bearer x", "x")
@@ -3208,20 +3244,43 @@ def _self_check():
     os.remove(t.name)
 
 
-if __name__ == "__main__":
-    TESTING[0] = True
+MIX_SEEN = [None]
+
+
+def quick_mix():
+    """Between two passes: a new, completely copied folder becomes a playlist within minutes instead of on the next day."""
+    c = ffconfig.CUR
+    if not c.active("mix_erkennen") or not c.roots["musik"] or not musicfix.have_mutagen():
+        return
+    now = mixfind.settled(c.roots["musik"])
+    if now == MIX_SEEN[0]:
+        return
+    MIX_SEEN[0] = now
     try:
+        n = mixfind.run(c.get("mix_erkennen"), c.roots["musik"], c.roots["playlists"], HOME, api, log, load_json, save_json, move_folder, wait_scan)
+        if n:
+            count("playlists", n)
+    except Exception as e:
+        err("Mix-Playlists", "Schritt abgebrochen", e)
+
+
+if __name__ == "__main__":
+    if "--self-check" in sys.argv:
+        TESTING[0] = True
         self_check()
-    except ConnectionError as e:  # the local test server hiccuped: no reason not to start the service
-        print("self_check: network test skipped:", e, flush=True)
-    TESTING[0] = False
-    for _d in (STAGES, SESSION, TOTAL, EVENTS, ERRORS):
-        _d.clear()
+        sys.exit()
+    try:  # own process: a failed (or timing-sensitive) test is reported, it never keeps the service from starting
+        _test = subprocess.run([sys.executable, "-u", os.path.abspath(__file__), "--self-check"], capture_output=True, text=True, timeout=600)
+        _why = (_test.stderr or "").strip().splitlines()[-1:] or ["Fehler"] if _test.returncode else []
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _why = [type(e).__name__]
     # yt-dlp needs the JS runtime (deno, installed in the venv) for YouTube's HD formats; without it on PATH
     # YouTube only hands out low-resolution streams.
     os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
     signal.signal(signal.SIGTERM, on_term)
     load_status()
+    if _why:
+        err("Selbsttest", "fehlgeschlagen, der Dienst läuft trotzdem", _why[0][:200])
     reload_config(first=True)
     lyricsearch.refresh(LYRIC_ROOTS)
     if ffconfig.CUR.on("statusseite"):
@@ -3253,7 +3312,10 @@ if __name__ == "__main__":
         except Exception as e:
             err("Durchlauf", "abgebrochen (neuer Versuch in 10 Min.)", e)
             wait = 600
-        WAKE_MAIN.wait(wait if auto_on() or wait == 600 else None)
+        end = time.time() + wait if auto_on() or wait == 600 else float("inf")
+        while (left := end - time.time()) > 0 and not WAKE_MAIN.wait(min(MIX_EVERY, left)):
+            if wait != 600 and auto_on():
+                quick_mix()
         # Restart only between two conversions: one can take days (it sleeps outside CONVERT_HOURS), and waiting for it
         # here would stop all passes. Busy -> next pass with the code already loaded.
         mediafix.want("Neustart")  # no NEW conversion from now on, else back-to-back ones would never leave a gap

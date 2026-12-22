@@ -964,9 +964,8 @@ def read_tags(path):
     ext = path.rsplit(".", 1)[-1].lower()
     keys = ["title", "artist", "albumartist", "artists", "date", "comment", "album", "genre", "isrc", "lyrics"]
     out = {k: [] for k in keys}
-    if ext == "flac":
-        from mutagen.flac import FLAC as F
-        f = F(path)
+    if ext in ("flac", "opus", "ogg"):  # Vorbis comments; opus/ogg are only read (mixfind), never written
+        f = mutagen.File(path)
         tg = f.tags or {}
         for k in FLAC:
             out[k] = _s(tg.get(k))
