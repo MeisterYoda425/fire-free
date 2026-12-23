@@ -1260,7 +1260,7 @@ def remove_result(out, key):
 def classify(song, text):
     """Cheap decisions before any audio work -> (record-or-None, lines, hash). Record = final answer (skipped / rejected)."""
     h = lyrics_hash(text)
-    base = {"sig": song["sig"], "h": h, "out": None}
+    base = {"sig": song["sig"], "h": h, "out": None, "ar": 1}
     lines = parse_lrc(text)
     if not lines:
         return dict(base, status="skipped", why="kein-text"), lines, h
@@ -1295,6 +1295,15 @@ def prepare(songs, st, out, log):
         rec = st["songs"].get(s["key"])
         if rec is not None and rec.get("why") == "nicht-lateinisch":
             rec = None  # cheap to decide again: a script may have become readable since (Arabic, 22.12.2026)
+        if rec is not None and "ar" not in rec:  # once per result from before Arabic was readable: its Arabic lines were left out
+            try:
+                rec["ar"] = 1
+                if rec["status"] in ("ok", "rejected") and any(map(is_arabic, read_text(s["lrc"]))):
+                    remove_result(out, s["key"])
+                    del st["songs"][s["key"]]
+                    rec = None
+            except OSError:
+                pass
         if rec is not None and not (rec["status"] == "error" and rec.get("fails", 0) < MAX_FAILS):
             continue
         if rec is None:
@@ -1402,7 +1411,7 @@ def make_processor(out, models, threads, rom):
         res, dur, tm = compute_song(song["audio"], lines, models, threads, rom, None, song["rel"])
         ok, why = judge_song(res)
         n_w = sum(1 for l in res if l["src"] == "words")
-        rec = {"sig": song["sig"], "h": h, "out": None, "aligned": n_w, "lines": len(res), "secs": round(tm["total"], 1),
+        rec = {"sig": song["sig"], "h": h, "out": None, "ar": 1, "aligned": n_w, "lines": len(res), "secs": round(tm["total"], 1),
                "peak_mb": peak_mb(), "dur": round(dur, 1)}
         if not ok:
             return dict(rec, status="rejected", why=why)
@@ -1618,6 +1627,16 @@ def new_checks():
         assert not is_live(t), t
     assert is_live(None, "Concerto (Unplugged)")
     assert latin_share("Hello wörld") == 1.0 and latin_share("Звезда по имени Солнце") == 0.0 and latin_share("夜に駆ける") == 0.0
+    with tempfile.TemporaryDirectory() as td:  # results from before Arabic was readable are made again, once
+        old, songs = {"status": "ok", "h": "x", "sig": [1, 2, 3]}, []
+        for k, line in (("ar", "شمس la vie"), ("fr", "la vie")):
+            with open(os.path.join(td, k + ".lrc"), "w", encoding="utf-8") as f:
+                f.write("[00:01.00]%s\n[00:05.00]%s\n" % (line, line))
+            songs.append({"key": k, "rel": k + ".flac", "lrc": os.path.join(td, k + ".lrc"), "sig": [1, 2, 3]})
+        st = {"songs": {k: dict(old) for k in ("ar", "fr")}}
+        assert [s["key"] for s in prepare(songs, st, td, lambda m: None)] == ["ar"] and list(st["songs"]) == ["fr"]
+        st["songs"]["ar"] = dict(old, ar=1)
+        assert prepare(songs, st, td, lambda m: None) == []
     assert latin_fold("شَمس الغلطان") == "shams alghltan" and latin_share("شمس") == 1.0
     capped = [{"words": [{"w": "شمس", "s": 1.0, "e": 23.0}, {"w": "la", "s": 1.0, "e": 9.0}]}, {"words": None}]
     cap_arabic(capped)

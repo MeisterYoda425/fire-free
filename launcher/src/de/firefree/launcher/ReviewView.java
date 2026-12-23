@@ -49,7 +49,7 @@ final class ReviewView extends FrameLayout {
         LayoutParams ld = new LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
         ld.setMargins(dp(96), 0, 0, dp(56));
         addView(dots, ld);
-        text("…", 20, 0xFFB0B0B8, false, stage);
+        text("…", 20, 0xFFB0B0B0, false, stage);
         frame.run();
     }
 
@@ -83,7 +83,7 @@ final class ReviewView extends FrameLayout {
 
     void failed(String msg) {
         stage.removeAllViews();
-        text(msg, 20, 0xFFB0B0B8, false, stage);
+        text(msg, 20, 0xFFB0B0B0, false, stage);
     }
 
     void show(int i) {
@@ -95,9 +95,9 @@ final class ReviewView extends FrameLayout {
             if (g != gen || ended) return;
             YearReview.Card c = cards.get(at);
             stage.removeAllViews();
-            TextView k = text(c.kicker, 15, 0xFFB0B0B8, false, stage);
+            TextView k = text(c.kicker, 15, 0xFFB0B0B0, false, stage);
             k.setLetterSpacing(.12f);
-            TextView h = text(c.head, i == 0 ? 96 : 44, 0xFFF2F2F4, false, stage);
+            TextView h = text(c.head, i == 0 ? 96 : 44, 0xFFFFFFFF, false, stage);
             h.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
             h.setMaxWidth(dp(640));
             ((LinearLayout.LayoutParams) h.getLayoutParams()).topMargin = dp(14);

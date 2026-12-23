@@ -22,7 +22,7 @@ final class BarItem extends View {
     static final int HOME = 0, SEARCH = 1, APPS = 2, SETTINGS = 3;
     static final float STROKE_DP = 1.6f, GLYPH_DP = 22f, DISC_DP = 42f;
     static final PathInterpolator EASE = new PathInterpolator(.2f, 0f, 0f, 1f); // calm, no overshoot
-    static final int INK = 0xFFF2F2F4, INK2 = 0xFFA4A4AE, DARK = 0xFF0B0B0E;
+    static final int INK = 0xFFFFFFFF, INK2 = 0xFFB0B0B0, DARK = 0xFF0B0B0E;
 
     private final int glyph;
     private final float d;
@@ -90,7 +90,7 @@ final class BarItem extends View {
         float r = DISC_DP * d / 2, k = Accent.k;
         disc.setShadowLayer(12 * d, 0, 2 * d, (Accent.a & 0xFFFFFF) | 0x70000000);
         disc.setShader(new LinearGradient(w / 2f - r, 0, w / 2f + r, 2 * r, mix(0xFFF7F9FC, Accent.a, .14f * k), mix(0xFFD3E2F6, Accent.a, .30f * k), Shader.TileMode.CLAMP));
-        mark.setShader(new LinearGradient(w / 2f - 8 * d, 0, w / 2f + 8 * d, 0, Accent.a, Accent.b, Shader.TileMode.CLAMP));
+        mark.setColor(INK); // white like the player's selected tab
     }
     @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); Accent.listen(onAccent); }
     @Override protected void onDetachedFromWindow() { super.onDetachedFromWindow(); Accent.unlisten(onAccent); }

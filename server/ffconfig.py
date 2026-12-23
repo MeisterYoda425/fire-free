@@ -35,7 +35,6 @@ FEATURES = [
     ("filmordner", "Filme und Serien", "Filmordner anlegen", "p", "aus", "an", True, "Verschiebt lose Filme in eigene Ordner."),
     ("aufraeumen", "Filme und Serien", "Bibliothek aufräumen (umbenennen)", "p", "aus", "an", True,
      "Benennt Filme und Serien einmal nach Jellyfins Schema um; ein Rückgängig-Skript wird geschrieben."),
-    ("audit", "Filme und Serien", "Audit-Reparatur", "p", "aus", "an", True, "Nur wenn auditfix.py vorhanden ist; startet über die Datei auditfix-apply."),
     ("ignore_datei", "Filme und Serien", "Leere .ignore im Hauptordner entfernen", "p", "aus", "an", True,
      "Eine leere .ignore im Bibliotheksordner blendet in Jellyfin alles aus."),
     ("musikvideos", "Musikvideos", "Musikvideos laden", "p", "aus", "an", True, "Sucht offizielle Videos zu deinen Songs und legt die Bibliothek Musikvideos an."),
@@ -236,7 +235,7 @@ def parse(text, legacy=False, env=None, home=None, mounts=None):
     funk, werte, ordner = sec("funktionen"), sec("werte"), sec("ordner")
     for s, names in ((funk, BY_KEY), (werte, VALUES), (ordner, AREA_KEYS + ["nicht_anfassen"])):
         for k in s:
-            if k not in names:
+            if k not in names and k != "audit":  # "audit" was a switch until 22.12.2026: still in older settings.ini files
                 c.errors.append(f"settings.ini: unbekannter Eintrag {k!r} (Tippfehler?)")
     for f in FEATURES:
         key, allowed = f[0], ("aus", "an") if f[3] == "s" else ("aus", "probelauf", "an")

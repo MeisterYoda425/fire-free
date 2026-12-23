@@ -42,7 +42,7 @@ final class Card extends Drawable {
         c.drawRoundRect(r, radius, radius, line);
     }
 
-    /** Thin progress line: a faint track and the accent gradient (#7FB4F5 -> #6FE0CF) up to `frac`; frac < 0 = track only. */
+    /** Thin progress line: a faint track and white (as in the player) up to `frac`; frac < 0 = track only. */
     static final class Bar extends android.view.View {
         private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG), fillP = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF b = new RectF();
@@ -53,7 +53,7 @@ final class Card extends Drawable {
         void set(float f) { if (f != frac) { frac = f; invalidate(); } }
 
         @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
-            fillP.setShader(new LinearGradient(0, 0, w, 0, 0xFF7FB4F5, 0xFF6FE0CF, Shader.TileMode.CLAMP));
+            fillP.setColor(0xFFFFFFFF);
         }
 
         @Override protected void onDraw(Canvas c) {

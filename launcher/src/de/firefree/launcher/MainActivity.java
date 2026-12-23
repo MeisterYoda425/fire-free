@@ -57,7 +57,7 @@ import org.json.JSONObject;
  * hero text, apps row in the middle, and below it what you can continue in the focused app.
  */
 public class MainActivity extends Activity {
-    static final int BG = 0xFF000000, INK = 0xFFF2F2F4, INK2 = 0xFFB0B0B8, TILE = 0xFF1C1C21;
+    static final int BG = 0xFF000000, INK = 0xFFFFFFFF, INK2 = 0xFFB0B0B0, TILE = 0xFF1C1C1E;
     static final String[] DEFAULT_FAVS = {"org.smarttube.stable", "org.smarttube.beta"}; // behind the media app
     static final String SET = "com.amazon.tv.settings.v2";
     static final String[][] SETTINGS = {
@@ -992,7 +992,7 @@ public class MainActivity extends Activity {
             view.setOrientation(LinearLayout.VERTICAL);
             view.setClipChildren(false);
             view.setTag(this);
-            label = text(15, INK, true);
+            label = text(20, INK, true); // the player's row title (Dim.T_ROW)
             label.setPadding(dp(56), 0, 0, 0);
             HorizontalScrollView hs = new FocusRow(MainActivity.this);
             hs.setHorizontalScrollBarEnabled(false);
@@ -1904,14 +1904,25 @@ public class MainActivity extends Activity {
         ctx.label.setText("Weiterschauen" + (serverDown ? "  ·  Server nicht erreichbar, gespeicherter Stand" : ""));
         Set<String> seen = new HashSet<>(), nope = blocked();
         List<Jf.Item> mine = new ArrayList<>(), fresh = new ArrayList<>();
-        for (String k : new String[] {"resume", "next"})
-            for (Jf.Item it : Jf.parse(rowJson.get(k)))
-                if (seen.add(it.id) && (it.seriesId == null || seen.add("s:" + it.seriesId))) { if (ctxOn) ctx.items.addView(mediaCard(it, false, true)); if (!isBlocked(it, nope)) mine.add(it); }
+        List<Jf.Item> cands = Jf.parse(rowJson.get("resume"));
+        int nRes = cands.size();
+        cands.addAll(Jf.parse(rowJson.get("next")));
+        int n = cands.size();
+        String[] cId = new String[n], cSer = new String[n], cDate = new String[n];
+        boolean[] cRes = new boolean[n];
+        for (int i = 0; i < n; i++) { Jf.Item it = cands.get(i); cId[i] = it.id; cSer[i] = it.seriesId; cDate[i] = it.date; cRes[i] = i < nRes; }
+        for (int i : ContinueRow.pick(cId, cSer, cDate, cRes, 16)) { // one per series, the newer of half-watched and next-up wins
+            Jf.Item it = cands.get(i);
+            seen.add(it.id);
+            if (it.seriesId != null) seen.add("s:" + it.seriesId);
+            if (ctxOn) ctx.items.addView(mediaCard(it, false, true));
+            if (!isBlocked(it, nope)) mine.add(it);
+        }
         if (ctxOn && ctx.items.getChildCount() == 0) {
             if (pending > 0) {
                 for (int i = 0; i < 4; i++) { // loading: quiet placeholder tiles in the real card size
                     View ph = new View(this);
-                    ph.setBackground(round(TILE, 6));
+                    ph.setBackground(round(TILE, 10));
                     ph.setAlpha(.6f);
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(wideW, wideW * 9 / 16);
                     lp.setMarginEnd(dp(16));
@@ -1953,7 +1964,8 @@ public class MainActivity extends Activity {
         s.items.removeAllViews();
         List<Jf.Item> list = rowOn(key) ? Jf.parse(rowJson.get(key)) : new ArrayList<>();
         if (key.equals("latest") || key.equals("suggest")) { Set<String> nope = blocked(); list.removeIf(it -> isBlocked(it, nope)); }
-        if (key.equals("upcoming")) { Set<String> once = new HashSet<>(); list.removeIf(it -> !once.add(seriesOrId(it))); } // each series once
+        if (key.equals("upcoming")) { Set<String> once = new HashSet<>(); list.removeIf(it -> !once.add(seriesOrId(it))); // each series once
+            if (list.size() < 3) list.clear(); } // one or two lonely posters look broken: no row then
         for (Jf.Item it : list) s.items.addView(mediaCard(it, true, true));
         s.view.setVisibility(list.isEmpty() ? View.GONE : View.VISIBLE);
         restoreFocus(s, f);
@@ -1975,14 +1987,14 @@ public class MainActivity extends Activity {
     View mediaCard(Jf.Item it, boolean poster, boolean lazy) {
         int w = poster ? posterW : wideW, h = it.isSquare() ? posterW : poster ? posterW * 3 / 2 : wideW * 9 / 16; // album covers are square
         FrameLayout card = new FrameLayout(this);
-        RoundImage img = new RoundImage(this, dp(6));
+        RoundImage img = new RoundImage(this, dp(10));
         card.addView(img, new FrameLayout.LayoutParams(-1, -1));
         Jf.Pic pic = poster ? Jf.poster(it, 320) : Jf.landscape(it, 400);
         if (lazy) Img.later(img, pic); else Img.into(img, pic);
         if (!poster) {
             View shade = new View(this);
             GradientDrawable sg = new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xCC000000, 0x00000000});
-            sg.setCornerRadii(new float[] {0, 0, 0, 0, dp(6), dp(6), dp(6), dp(6)}); // matches the image's rounded bottom
+            sg.setCornerRadii(new float[] {0, 0, 0, 0, dp(10), dp(10), dp(10), dp(10)}); // matches the image's rounded bottom
             shade.setBackground(sg);
             card.addView(shade, new FrameLayout.LayoutParams(-1, h / 2, Gravity.BOTTOM));
             TextView t = text(13, INK, true);
@@ -2009,7 +2021,7 @@ public class MainActivity extends Activity {
         if (poster && it.caption != null) { // collections: "2 von 4 gesehen" at the foot of the poster
             View shade = new View(this);
             GradientDrawable sg = new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xDD000000, 0x00000000});
-            sg.setCornerRadii(new float[] {0, 0, 0, 0, dp(6), dp(6), dp(6), dp(6)});
+            sg.setCornerRadii(new float[] {0, 0, 0, 0, dp(10), dp(10), dp(10), dp(10)});
             shade.setBackground(sg);
             card.addView(shade, new FrameLayout.LayoutParams(-1, Math.min(h, dp(72)), Gravity.BOTTOM));
             TextView t = text(13, INK, true);
@@ -2472,7 +2484,7 @@ public class MainActivity extends Activity {
         // Full-bleed art like the Fire TV home: the app's own TV banner, or its big icon on its own colour. No name on
         // the tile: the hero shows it large as soon as the tile is focused, and screen readers read the description.
         FrameLayout v = new FrameLayout(this);
-        RoundImage img = new RoundImage(this, dp(6));
+        RoundImage img = new RoundImage(this, dp(10));
         v.addView(img, new FrameLayout.LayoutParams(-1, -1));
         v.setTag(ri);
         v.setContentDescription(name);
@@ -2873,7 +2885,7 @@ public class MainActivity extends Activity {
         ambNowLabel = (TextView) ambNowCard.getChildAt(0);
         LinearLayout nr = new LinearLayout(this);
         nr.setGravity(Gravity.CENTER_VERTICAL);
-        ambNowThumb = new RoundImage(this, dp(6));
+        ambNowThumb = new RoundImage(this, dp(10));
         nr.addView(ambNowThumb, new LinearLayout.LayoutParams(dp(96), dp(54)));
         LinearLayout nc = new LinearLayout(this);
         nc.setOrientation(LinearLayout.VERTICAL);
@@ -2891,7 +2903,7 @@ public class MainActivity extends Activity {
         ambNewCard = ambCard("Neu in deiner Bibliothek");
         LinearLayout pr = new LinearLayout(this);
         for (int i = 0; i < 3; i++) {
-            ambPosters[i] = new RoundImage(this, dp(6));
+            ambPosters[i] = new RoundImage(this, dp(10));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(62), dp(93));
             if (i > 0) lp.leftMargin = dp(12);
             pr.addView(ambPosters[i], lp);
@@ -3689,7 +3701,7 @@ public class MainActivity extends Activity {
         String where = s.optString("DeviceName");
         int h = dp(64), w = wideW * 2 + dp(16);
         FrameLayout bar = new FrameLayout(this);
-        RoundImage img = new RoundImage(this, dp(6));
+        RoundImage img = new RoundImage(this, dp(10));
         bar.addView(img, new FrameLayout.LayoutParams(h, h));
         Img.into(img, Jf.poster(it, 160));
         LinearLayout col = new LinearLayout(this);
@@ -4376,9 +4388,9 @@ public class MainActivity extends Activity {
 
     /** Card chrome: rounded, focus ring as foreground (banners can't cover it), eased zoom + lift on focus. */
     void decorate(View v, int w, int h, Runnable onFocus) {
-        Glass pane = new Glass(dp(6), 0x14FFFFFF);
+        Glass pane = new Glass(dp(10), 0x14FFFFFF);
         v.setBackground(pane);
-        GradientDrawable ring = round(0, 6);
+        GradientDrawable ring = round(0, 10);
         v.setForeground(ring);
         // no setClipToOutline: per-card clip masks were the GPU's biggest cost; images round themselves (RoundImage)
         v.setFocusable(true);

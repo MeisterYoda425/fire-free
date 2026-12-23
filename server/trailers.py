@@ -40,10 +40,6 @@ import library_tidy  # next to this file
 import movie_folders  # next to this file
 import musicvideos
 import mvremux  # next to this file (VP9 mp4 -> mkv, lossless)
-try:
-    import auditfix  # next to this file (one-time repair of one particular library; not part of the public version)
-except ImportError:
-    auditfix = None
 import ffconfig  # next to this file (settings.ini, chosen folders, guard)
 import lyricsearch  # next to this file (GET /lyrics/search over the .lrc files)
 import mixfind  # next to this file (mix playlists found automatically)
@@ -73,12 +69,10 @@ AV1_STATE = os.path.join(HOME, "av1-checked.json")  # videos already checked for
 SPLIT_FLAG = os.path.join(HOME, "playlists-split")  # exists: move playlist-only albums to their own library once
 PLAYLIST_FLAG = os.path.join(HOME, "playlists-apply")  # exists: turn the music playlist folders into playlists once
 TIDY_FLAG = os.path.join(HOME, "tidy-apply")  # exists: rename the libraries once on the next pass (library_tidy.py)
-AUDITFIX_FLAG = os.path.join(HOME, "auditfix-apply")  # content "dry" (plan only) or "apply": one-time audit repair (auditfix.py)
 MVREMUX_FLAG = os.path.join(HOME, "musicvideos-remux")  # content "dry" (count only) or "apply": music videos VP9 mp4 -> mkv; stays for later passes
 MVREMUX_UNDO = os.path.join(HOME, "musicvideos-remux-undo")  # exists: put the original mp4 files back (journal below)
 MVREMUX_JOURNAL = os.path.join(HOME, "musicvideos-remux.jsonl")  # one line per swap, written before it
 MVREMUX_USERDATA = os.path.join(HOME, "musicvideos-userdata.json")  # played/favourite/position of every user, saved before the first swap
-AUDITFIX_UNDO = os.path.join(HOME, "auditfix-undo")  # exists: undo the audit repair from /data/auditfix-undo.jsonl
 WATCHDOG_STATE = os.path.join(HOME, "watchdog.json")  # last good item count per library, duration cache, open alarms
 PAUSE_FILE = os.path.join(HOME, "convert-paused")  # exists: "Umwandlung pausieren" on the status page
 RUN_NOW = os.path.join(HOME, "jetzt-starten")  # "Jetzt kompletten Durchlauf starten": survives the restart between passes
@@ -194,7 +188,6 @@ COUNTERS = [
     ("crops", "Schwarze Ränder entfernt"), ("themes", "Titelmusiken"), ("videos", "Musikvideos"),
     ("videos4k", "Musikvideos in 4K oder ersetzt"), ("conv_remux", "Dateien umgepackt"), ("conv_audio", "Dateien mit neuer Tonspur"),
     ("conv_video", "Dateien neu kodiert"), ("tracks", "Musikdateien repariert (Tags, Texte)"), ("playlists", "Playlists"),
-    ("audit", "Audit-Korrekturen"),
 ]
 _saved_at = [0.0]
 
@@ -450,7 +443,7 @@ def saved_config():
 def settings_view():
     s, c = saved_config(), ffconfig.CUR
     return [{"key": f[0], "gruppe": f[1], "name": f[2], "art": f[3], "risiko": f[6], "hilfe": f[7], "wert": s.get(f[0]), "fest": f[0] in s.fixed,
-             "spaeter": s.get(f[0]) != c.get(f[0])} for f in ffconfig.FEATURES if f[0] != "audit" or auditfix]
+             "spaeter": s.get(f[0]) != c.get(f[0])} for f in ffconfig.FEATURES]
 
 
 def do_settings(body):
@@ -463,7 +456,7 @@ def do_settings(body):
                          "aktiv": {a: ffconfig.CUR.roots[a] for a in ffconfig.AREA_KEYS}, "fest": [k[7:] for k in s.fixed if k.startswith("ordner:")]}
     if act == "funktion":
         f, v = ffconfig.BY_KEY.get(key) if isinstance(key, str) else None, body.get("wert")
-        if not f or (key == "audit" and not auditfix) or v not in (("aus", "an") if f[3] == "s" else ("aus", "probelauf", "an")):
+        if not f or v not in (("aus", "an") if f[3] == "s" else ("aus", "probelauf", "an")):
             return 400, "unbekannte Einstellung", None
         s, name = saved_config(), f[2].lstrip("· ")
         if key in s.fixed:
@@ -2350,39 +2343,6 @@ def tags_once():
     return n_all
 
 
-def auditfix_once():
-    """The audit repair (auditfix.py), started by the flag file AUDITFIX_FLAG, as the app's user. "dry" only writes
-    reports/auditfix-plan.txt. The music part waits (flag comes back as "apply:music") while musicfix is still writing tags.
-    AUDITFIX_UNDO reverses the journal. Runs before the other stages."""
-    if os.path.exists(AUDITFIX_UNDO) and ffconfig.CUR.on("audit"):
-        os.remove(AUDITFIX_UNDO)
-        auditfix.undo("/data/auditfix-undo.jsonl", log)
-        api("/Library/Refresh", "POST")
-        return
-    if not os.path.exists(AUDITFIX_FLAG):
-        return
-    with open(AUDITFIX_FLAG) as f:
-        mode, _, only = f.read().strip().lower().partition(":")
-    os.remove(AUDITFIX_FLAG)  # the music part comes back below if it has to wait
-    if mode not in ("dry", "apply"):
-        err("Audit-Reparatur", "Flag-Datei", f"Inhalt {mode!r} ist weder dry noch apply, nichts getan")
-        return
-    if ffconfig.CUR.dry("audit"):
-        mode = "dry"
-    res = auditfix.run(log, api, mode, HOME, (UID, GID), (ffmpeg_args()[1:] or ["ffmpeg"])[0], wait_scan,
-                       only=[x for x in only.split(",") if x] or None)
-    if mode == "apply":
-        count("audit", len(res["moves"]))
-        log(f"✓ Audit-Reparatur ({mode}): {len(res['moves'])} Umbenennungen/Verschiebungen")
-    if mode == "apply" and res["moves"]:  # the path-keyed state files follow the renames (as in tidy_once)
-        for state in (CROPPED, TRIMMED, OUTRO):
-            old = load_json(state, {})
-            save_json(state, {moved(k, res["moves"]) if not os.path.exists(k) else k: v for k, v in old.items()})
-    if res["pending"]:
-        with open(AUDITFIX_FLAG, "w") as f:
-            f.write("apply:" + ",".join(res["pending"]))
-
-
 LIBRARY_ROOTS = ("Filme", "Serien", "Musik", "Musik-Playlists", "Musikvideos", "Hoerspiele", "Bücher")
 
 
@@ -2415,15 +2375,15 @@ def watchdog_loop(every=3600, stop=None):
             err("Wächter", "Prüfung abgebrochen", e)
 
 
-GUARD_KEYS = {"Audit-Reparatur": "audit", "Playlist-Alben": "mixplaylists", "Aufräumen": "aufraeumen", "Playlists": "mixplaylists"}
-GUARDS = {"Audit-Reparatur": (AUDITFIX_UNDO, AUDITFIX_FLAG), "Playlist-Alben": (SPLIT_FLAG,), "Aufräumen": (TIDY_FLAG,),
+GUARD_KEYS = {"Playlist-Alben": "mixplaylists", "Aufräumen": "aufraeumen", "Playlists": "mixplaylists"}
+GUARDS = {"Playlist-Alben": (SPLIT_FLAG,), "Aufräumen": (TIDY_FLAG,),
           "Playlists": (PLAYLIST_FLAG,)}
 
 
 def guard_on(what):
     """The feature behind a flag-file step is switched on (an unknown step: yes)."""
     key = GUARD_KEYS.get(what)
-    return not key or (ffconfig.CUR.active(key) and (key != "audit" or auditfix is not None))
+    return not key or ffconfig.CUR.active(key)
 
 
 def guarded(what, flags, fn):
@@ -2454,10 +2414,6 @@ def run_once():
             watchdog_once()
     except Exception as e:
         err("Wächter", "Prüfung abgebrochen", e)
-    try:
-        guarded("Audit-Reparatur", (AUDITFIX_UNDO, AUDITFIX_FLAG), auditfix_once)
-    except Exception as e:
-        err("Audit-Reparatur", "Schritt abgebrochen", e)
     try:
         guarded("Playlist-Alben", (SPLIT_FLAG,), split_once)
     except Exception as e:
@@ -2966,8 +2922,6 @@ def _self_check():
         os.rename, shutil.copytree = real_rename, real_copytree
     musicvideos.self_check()
     mediafix.self_check()
-    if auditfix:
-        auditfix.self_check()
     musicfix.self_check()
     # sources_for: every Jellyfin link first (deduplicated), searches last; no TMDB id -> no KinoCheck call
     assert re.search(title_rx({"Name": "Der Pianist", "OriginalTitle": "The Pianist"}), "The Pianist - Trailer", re.I)

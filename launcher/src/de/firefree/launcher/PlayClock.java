@@ -12,7 +12,8 @@ final class PlayClock {
     String track = "";
     boolean paused, has;
     private long base, at;
-    private long lastReported = -1;
+    private long lastReported = -1, shown = -1;
+    private static final long BACK = 3000 * MS; // the other player was still loading: wait for it instead of stepping back
 
     /** ageMs: how old the reported position already is (it only changes with the player's own check-ins). */
     void sync(String id, long ticks, boolean isPaused, long nowMs, long ageMs) {
@@ -21,6 +22,7 @@ final class PlayClock {
         boolean stale = !other && !isPaused && !paused && ticks == lastReported; // same report as before: no news, keep counting
         lastReported = ticks;
         if (other || isPaused != paused || isPaused) {
+            shown = -1;
             track = id;
             has = true;
             paused = isPaused;
@@ -33,9 +35,12 @@ final class PlayClock {
         if (Math.abs(diff) > JITTER) { base = fresh; at = nowMs; }
     }
 
-    void clear() { has = false; track = ""; lastReported = -1; }
+    void clear() { has = false; track = ""; lastReported = shown = -1; }
 
-    long ticks(long nowMs) { return paused ? base : base + Math.max(0, nowMs - at) * MS; }
+    long ticks(long nowMs) {
+        long v = paused ? base : base + Math.max(0, nowMs - at) * MS;
+        return shown = v < shown && shown - v < BACK ? shown : v;
+    }
 
     public static void main(String[] x) {
         PlayClock c = new PlayClock();
@@ -55,6 +60,10 @@ final class PlayClock {
         assert c.ticks(23000) == 2500 * MS && c.track.equals("b");
         c.sync("b", 40_000 * MS, true, 24000, 0);                 // seek while paused
         assert c.ticks(30000) == 40_000 * MS;
+        c.sync("d", 0, false, 31000, 0);
+        assert c.ticks(33000) == 2000 * MS;
+        c.sync("d", 1000 * MS, false, 33000, 0);                  // it had loaded for a second: waits, no step back
+        assert c.ticks(33000) == 2000 * MS && c.ticks(33500) == 2000 * MS && c.ticks(35000) == 3000 * MS;
         c.clear();
         assert !c.has;
         System.out.println("PlayClock OK");

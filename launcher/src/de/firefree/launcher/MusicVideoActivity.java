@@ -74,8 +74,8 @@ public class MusicVideoActivity extends Activity {
         caption = new LinearLayout(this);
         caption.setOrientation(LinearLayout.VERTICAL);
         caption.setAlpha(0f);
-        title = text(30, 0xFFF2F2F4, true);
-        sub = text(18, 0xFFB0B0B8, false);
+        title = text(30, 0xFFFFFFFF, true);
+        sub = text(18, 0xFFB0B0B0, false);
         sub.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
         title.setSingleLine(true);
         sub.setSingleLine(true);
@@ -91,7 +91,7 @@ public class MusicVideoActivity extends Activity {
         black = new View(this);
         black.setBackgroundColor(0xFF000000);
         root.addView(black, new FrameLayout.LayoutParams(-1, -1));
-        note = text(18, 0xFFB0B0B8, false);
+        note = text(18, 0xFFB0B0B0, false);
         note.setAlpha(0f);
         root.addView(note, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
         setContentView(root);

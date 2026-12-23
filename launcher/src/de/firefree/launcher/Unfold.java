@@ -83,7 +83,7 @@ final class Unfold extends LinearLayout {
         this.card = card;
         this.items = items;
         cw = cwNow;
-        radius = a.dp(6) * 1.1f;
+        radius = a.dp(10) * 1.1f;
         info = side[1];
         left = side[0] == 1;
         int pw = Math.round(cw) + info, ph = Math.round(h * 1.1f);

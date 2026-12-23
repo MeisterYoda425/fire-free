@@ -54,7 +54,7 @@ final class Detail extends FrameLayout {
     }
 
     static final DecelerateInterpolator EASE = new DecelerateInterpolator(1.6f);
-    static final int INK = 0xFFF2F2F4, INK2 = 0xFFB0B0B8;
+    static final int INK = 0xFFFFFFFF, INK2 = 0xFFB0B0B0;
     static final ExecutorService POOL = Executors.newFixedThreadPool(3);
     static final Handler MAIN = new Handler(Looper.getMainLooper());
 
@@ -231,7 +231,7 @@ final class Detail extends FrameLayout {
         meta.setLetterSpacing(.03f);
         meta.setText(metaOf(it, null));
         head.addView(meta, margins(new LinearLayout.LayoutParams(-2, -2), 12));
-        overview = text(16, 0xFFD6D6DC, false);
+        overview = text(16, 0xFFD0D0D6, false);
         overview.setLineSpacing(0, 1.3f);
         overview.setMaxLines(5);
         overview.setEllipsize(TextUtils.TruncateAt.END);
@@ -490,10 +490,10 @@ final class Detail extends FrameLayout {
         LinearLayout c = new LinearLayout(getContext());
         c.setOrientation(LinearLayout.VERTICAL);
         FrameLayout box = new FrameLayout(getContext());
-        RoundImage img = new RoundImage(getContext(), dp(6));
+        RoundImage img = new RoundImage(getContext(), dp(10));
         Img.into(img, Jf.poster(it, 360));
         box.addView(img, new LayoutParams(-1, -1));
-        ring(box, 6);
+        ring(box, 10);
         Press.click(box, 1.06f, .95f, click);
         box.setContentDescription(name);
         c.addView(box, new LinearLayout.LayoutParams(dp(wDp), dp(hDp)));
@@ -511,10 +511,10 @@ final class Detail extends FrameLayout {
         LinearLayout c = new LinearLayout(getContext());
         c.setOrientation(LinearLayout.VERTICAL);
         FrameLayout box = new FrameLayout(getContext());
-        RoundImage img = new RoundImage(getContext(), dp(6));
+        RoundImage img = new RoundImage(getContext(), dp(10));
         Img.into(img, Jf.img(ep, ep.id, "Primary", ep.primaryTag, "maxWidth=640"));
         box.addView(img, new LayoutParams(-1, -1));
-        ring(box, 6);
+        ring(box, 10);
         Press.click(box, 1.06f, .95f, () -> host.play(ep));
         box.setContentDescription(ep.name);
         c.addView(box, new LinearLayout.LayoutParams(dp(220), dp(124)));
@@ -593,9 +593,9 @@ final class Detail extends FrameLayout {
         boolean primary = c.getTag() != null;
         GradientDrawable g = new GradientDrawable();
         g.setCornerRadius(dp(23));
-        g.setColor(focus ? 0xFFF2F2F4 : primary ? 0x2EFFFFFF : 0x12FFFFFF);
+        g.setColor(focus ? 0xFFFFFFFF : primary ? 0x2EFFFFFF : 0x12FFFFFF);
         c.setBackground(g);
-        c.setTextColor(focus ? 0xFF101014 : primary ? INK : INK2);
+        c.setTextColor(focus ? 0xFF000000 : primary ? INK : INK2);
     }
 
     TextView text(int sp, int color, boolean bold) {

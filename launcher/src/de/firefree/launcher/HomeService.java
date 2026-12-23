@@ -77,14 +77,19 @@ public class HomeService extends AccessibilityService {
         return true; // consumed: Fire OS never sees Home, so the Amazon screen never flashes
     }
 
+    String lastWindow = ""; // package of the window that was in front before
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent e) {
         if (e.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+        String before = lastWindow;
+        lastWindow = String.valueOf(e.getPackageName());
         // only the Amazon home screen itself; its settings menu lives in the same package and must stay usable.
         // Amazon opens that menu through its home activity, so Fire Free pauses the bounce briefly when it opens it.
         if (System.currentTimeMillis() < allowAmazonUntil) return;
         if (e.getPackageName() != null && AMAZON_HOME.contentEquals(e.getPackageName())
-                && e.getClassName() != null && e.getClassName().toString().contains("HomeActivity")) goHome(this, false);
+                && e.getClassName() != null && e.getClassName().toString().contains("HomeActivity"))
+            goHome(this, !before.startsWith("com.amazon.tv.")); // out of Amazon's own menus: keep the page; from anywhere else only a Home press leads here
     }
 
     @Override

@@ -66,7 +66,7 @@ final class Jf {
     String rowPath(String key) {
         String u = "userId=" + user();
         switch (key) {
-            case "resume": return "/UserItems/Resume?" + u + "&Limit=16&MediaTypes=Video" + FIELDS;
+            case "resume": return "/UserItems/Resume?" + u + "&Limit=16&IncludeItemTypes=Movie,Episode" + FIELDS; // no music videos in "Weiterschauen"
             case "next":   return "/Shows/NextUp?" + u + "&Limit=16&EnableResumable=false" + FIELDS;
             case "latest": return "/Items/Latest?" + u + "&Limit=20&IncludeItemTypes=Movie,Series" + FIELDS;
             case "fav":    return "/Items?" + u + "&Filters=IsFavorite&IncludeItemTypes=Movie,Series,MusicAlbum&Recursive=true"
@@ -84,9 +84,32 @@ final class Jf {
     }
 
     String fetchRow(String key) throws Exception {
-        String json = key.equals("sets") ? boxSets() : key.equals("musicRecent") ? playedAlbums("DatePlayed") : key.equals("musicTop") ? playedAlbums("PlayCount") : http("GET", rowPath(key), null);
+        String json = key.equals("next") ? datedNextUp() : key.equals("sets") ? boxSets() : key.equals("musicRecent") ? playedAlbums("DatePlayed") : key.equals("musicTop") ? playedAlbums("PlayCount") : http("GET", rowPath(key), null);
         write(cacheFile(key), json);
         return json;
+    }
+
+    /** NextUp with each episode stamped "FfDate" = when its series was last watched, so ContinueRow can weigh it against Resume. */
+    private String datedNextUp() throws Exception {
+        JSONObject n = new JSONObject(http("GET", rowPath("next"), null));
+        JSONArray a = n.optJSONArray("Items");
+        if (a == null || a.length() == 0) return n.toString();
+        java.util.Map<String, String> played = new java.util.HashMap<>();
+        try {
+            JSONArray ps = new JSONObject(http("GET", "/Items?userId=" + user() + "&IncludeItemTypes=Episode&Recursive=true&Filters=IsPlayed"
+                    + "&SortBy=DatePlayed&SortOrder=Descending&Limit=60&EnableImages=false", null)).optJSONArray("Items");
+            for (int i = 0; ps != null && i < ps.length(); i++) {
+                JSONObject o = ps.getJSONObject(i), ud = o.optJSONObject("UserData");
+                String s = o.optString("SeriesId", "");
+                if (!s.isEmpty() && ud != null && !played.containsKey(s)) played.put(s, ud.optString("LastPlayedDate", ""));
+            }
+        } catch (Exception ignored) {} // optional: undated next-ups just go last
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject o = a.getJSONObject(i);
+            String d = played.get(o.optString("SeriesId", ""));
+            if (d != null) o.put("FfDate", d);
+        }
+        return n.toString();
     }
 
     /**
@@ -435,6 +458,7 @@ final class Jf {
     // ---- Items
     static final class Item {
         String id, name, type, series, seriesId, overview, artist, albumId, albumTag, caption;
+        String date = ""; // "last watched" for the continue row: UserData.LastPlayedDate, or FfDate on a next-up
         boolean isAlbum() { return "MusicAlbum".equals(type); }
         /** Music is square art: album, artist, track. */
         boolean isSquare() { return isAlbum() || "MusicArtist".equals(type) || "Audio".equals(type); }
@@ -485,6 +509,8 @@ final class Jf {
         JSONArray gn = o.optJSONArray("Genres");
         for (int i = 0; gn != null && i < gn.length(); i++) it.genres.add(gn.optString(i));
         it.seriesId = o.optString("SeriesId", null);
+        JSONObject lud = o.optJSONObject("UserData");
+        it.date = o.optString("FfDate", lud == null ? "" : lud.optString("LastPlayedDate", ""));
         it.albumId = o.optString("AlbumId", null);
         it.albumTag = o.optString("AlbumPrimaryImageTag", null);
         it.overview = o.optString("Overview", "");

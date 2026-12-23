@@ -35,7 +35,7 @@ import java.util.Random;
  */
 public class FilmAbendActivity extends Activity {
     static final DecelerateInterpolator EASE = new DecelerateInterpolator(1.6f);
-    static final int INK = 0xFFF2F2F4, INK2 = 0xFFB0B0B8;
+    static final int INK = 0xFFFFFFFF, INK2 = 0xFFB0B0B0;
 
     final Handler ui = new Handler();
     Jf jf;
@@ -223,9 +223,9 @@ public class FilmAbendActivity extends Activity {
         boolean chosen = c.getTag() != null;
         GradientDrawable g = new GradientDrawable();
         g.setCornerRadius(dp(23));
-        g.setColor(focus ? 0xFFF2F2F4 : chosen ? 0x2EFFFFFF : 0x12FFFFFF);
+        g.setColor(focus ? 0xFFFFFFFF : chosen ? 0x2EFFFFFF : 0x12FFFFFF);
         c.setBackground(g);
-        c.setTextColor(focus ? 0xFF101014 : chosen ? INK : INK2);
+        c.setTextColor(focus ? 0xFF000000 : chosen ? INK : INK2);
     }
 
     void refreshChips() {
@@ -315,11 +315,11 @@ public class FilmAbendActivity extends Activity {
         col.setClipChildren(false);
         FrameLayout box = new FrameLayout(this);
         box.setClipChildren(false);
-        RoundImage poster = new RoundImage(this, dp(8));
+        RoundImage poster = new RoundImage(this, dp(10));
         Img.into(poster, Jf.poster(it, 720));
         box.addView(poster, new FrameLayout.LayoutParams(-1, -1));
         GradientDrawable ring = new GradientDrawable();
-        ring.setCornerRadius(dp(8));
+        ring.setCornerRadius(dp(10));
         ring.setColor(0);
         box.setForeground(ring);
         box.setFocusable(true);

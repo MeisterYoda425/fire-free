@@ -137,7 +137,7 @@ def main():
                     {"Id": "p", "Name": "Privat", "Type": "Movie", "Path": px("video/Privat/x.avi"), "LocalTrailerCount": 0, "ProductionYear": 2001}]
         t0 = tree(media)
         keys = [l.split('"')[1] for l in open(os.path.join(HERE, "ffconfig.py"), encoding="utf-8") if l.startswith('    ("') and l.count('", "') >= 5]
-        assert len(keys) == 27, keys
+        assert len(keys) == 26, keys
         block = """
 import subprocess, socket, urllib.request
 def deny(*a, **k): raise AssertionError(('network/process', a))
@@ -265,7 +265,6 @@ T.mvremux.run = rec('remux', 0)
 T.musicfix.run = rec('musicfix', 0)
 T.intros_once = rec('intros'); T.outros_once = rec('outros'); T.bars_once = rec('bars', 0)
 T.themes_once = rec('themes', 0)
-T.auditfix.run = rec('audit', lambda: {'moves': [], 'pending': []})
 T.library_tidy.fetch_items = rec('fetch', lambda: {})
 class P: ops = []
 T.library_tidy.plan = rec('tidyplan', P); T.library_tidy.write_plan = rec('tidywrite'); T.library_tidy.apply = rec('tidyapply')
@@ -275,7 +274,7 @@ T.mediafix.find_files.__globals__['os'] = os
 for f in FLAGS:
     open(T.__dict__[f], 'w').write('dry' if f == 'AUDITFIX_FLAG' else 'apply')
 T.run_once()
-left = sorted(f for f in os.listdir(T.HOME) if f in ('tidy-apply', 'playlists-apply', 'auditfix-apply', 'musicvideos-remux', 'playlists-split'))
+left = sorted(f for f in os.listdir(T.HOME) if f in ('tidy-apply', 'playlists-apply', 'musicvideos-remux', 'playlists-split'))
 S = '/data/Serien/S/a.avi'
 paths = [T.target_for(i) for i in items] + [T.theme_target(i) for i in items]
 M = T.mediafix
@@ -320,7 +319,7 @@ def compare(td, old, base):
         assert out[a][0] == out[b][0], "\n".join(sorted(set(out[a][0]) ^ set(out[b][0])))
         for k in out[a][1]:
             assert out[a][1][k] == out[b][1][k], (k, out[a][1][k], out[b][1][k])
-    assert any('"musicfix"' in c for c in out[1][0]) and any('"remux"' in c for c in out[1][0]) and any('"download"' in c for c in out[1][0]) and any('"audit"' in c for c in out[3][0]), out[1][0]
+    assert any('"musicfix"' in c for c in out[1][0]) and any('"remux"' in c for c in out[1][0]) and any('"download"' in c for c in out[1][0]), out[1][0]
     print(f"compare: {len(out[1][0])} and {len(out[3][0])} recorded calls identical, {len(out[1][1])} facts identical")
 
 
