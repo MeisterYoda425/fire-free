@@ -1397,6 +1397,37 @@ def lyrics_env():
     return env
 
 
+_WATCH = [0.0, False]  # asked at, answer
+
+
+def someone_watches(ask=None, clock=time.time):
+    """True while a video plays on any device: the heavy background work then stops, so streams start and jump quickly.
+    Jellyfin runs in its own container, so `nice` in this one does not help it. No answer = nobody watches."""
+    if clock() - _WATCH[0] >= 5:
+        try:
+            _WATCH[1] = any((s.get("NowPlayingItem") or {}).get("MediaType") == "Video" and not (s.get("PlayState") or {}).get("IsPaused")
+                            for s in (ask or api)("/Sessions") or [])
+        except Exception:
+            _WATCH[1] = False
+        _WATCH[0] = clock()
+    return _WATCH[1]
+
+
+mediafix.WATCHING[0] = someone_watches
+
+
+def lyrics_hold(p, held, want):
+    """Stops or continues the child; returns whether it is stopped now."""
+    if want == held or not hasattr(signal, "SIGSTOP"):
+        return held
+    try:
+        p.send_signal(signal.SIGSTOP if want else signal.SIGCONT)
+    except OSError:
+        return held
+    log("⏸ Wortgenaue Texte: angehalten, es wird ein Video geschaut" if want else "▶ Wortgenaue Texte: läuft weiter")
+    return want
+
+
 def lyrics_terminate(wait=8.0):
     """End the child (service stop / restart). SIGTERM first, SIGKILL after `wait`; never raises."""
     LYRICS_STOP.set()
@@ -1406,6 +1437,8 @@ def lyrics_terminate(wait=8.0):
     try:
         if p.poll() is None:
             p.terminate()
+            if hasattr(signal, "SIGCONT"):
+                p.send_signal(signal.SIGCONT)  # a stopped child ends only when it runs
             try:
                 p.wait(wait)
             except Exception:
@@ -1477,7 +1510,9 @@ def lyrics_loop(popen=subprocess.Popen, waitf=None, clock=time.time, first_wait=
             if waitf(min(3600, 60 * 2 ** fails)):
                 return
             continue
+        held = False
         while LYRICS_PROC[0].poll() is None:
+            held = lyrics_hold(LYRICS_PROC[0], held, someone_watches())
             if waitf(5) or not ffconfig.CUR.on("wortgenau"):
                 lyrics_terminate()
                 return
@@ -2775,6 +2810,9 @@ def lyrics_checks():
                     self.returncode = self.rcs
                 return self.returncode
 
+            def send_signal(self, n):
+                self.signals = getattr(self, "signals", []) + [n]
+
             def terminate(self):
                 self.killed = True
                 self.returncode = -15
@@ -2810,6 +2848,16 @@ def lyrics_checks():
         assert len(started) >= 2 and 60 <= [w for w in waits if w > 100][0] <= 3600  # crash: back-off, not 6 h
         run_loop([FakeProc(0)], 2, mem=1 * 1024 ** 3)
         assert not started and waits == [0, 600]  # too little memory: nothing started, main loop untouched
+        # a playing video holds the background work, a paused one or music does not; no answer = go on
+        v = lambda kind, still: [{"NowPlayingItem": {"MediaType": kind}, "PlayState": {"IsPaused": still}}, {}]
+        for t_, (ans, want) in enumerate(((v("Video", False), True), (v("Video", True), False), (v("Audio", False), False), (None, False))):
+            assert someone_watches(lambda path: ans, lambda: 1e12 + 10 * t_) is want
+        assert someone_watches(lambda path: 1 / 0, lambda: 1e12 + 90) is False
+        _WATCH[0] = 0.0
+        if hasattr(signal, "SIGSTOP"):
+            pr_ = FakeProc(0)
+            assert lyrics_hold(pr_, False, True) and lyrics_hold(pr_, True, True) and not lyrics_hold(pr_, True, False)
+            assert pr_.signals == [signal.SIGSTOP, signal.SIGCONT]
         # stop while the child runs: it is terminated
         LYRICS_STOP.clear()
         pr_ = FakeProc(0)

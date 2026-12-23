@@ -342,6 +342,9 @@ def window_open(now=None):
     return in_window(hours_setting(), local_hour(now))
 
 
+WATCHING = [lambda: False]  # set by the service: True while somebody watches a video
+
+
 def paused():
     return bool(PAUSE_FILE) and os.path.exists(PAUSE_FILE)
 
@@ -773,7 +776,7 @@ def convert(exe, path, owner, plan, info, tick=None, pending=None, intent=None):
     try:
         name = os.path.basename(path)
         night = plan["kind"] == "video"  # re-encoding only in the night window, remux / audio any time
-        run_ffmpeg(cmd, timeout, info["duration"], tick, gate=lambda: not paused() and (not night or window_open()),
+        run_ffmpeg(cmd, timeout, info["duration"], tick, gate=lambda: not paused() and not WATCHING[0]() and (not night or window_open()),
                    note=lambda m: _LOG[0](f"{m}: {name}"))
         if not os.path.isfile(tmp) or os.path.getsize(tmp) < 1024:
             raise RuntimeError("ffmpeg wrote no usable file")
