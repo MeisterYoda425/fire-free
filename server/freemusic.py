@@ -24,7 +24,7 @@ KINDS = (("FLAC", "flac"), ("WAV", "wav"), ("AIFF", "aif aiff"), ("M4A", "m4a"),
 def _open(url):
     r = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "fire-free"}), timeout=60)
     host = urllib.parse.urlparse(r.geturl()).hostname or ""
-    if host != "archive.org" and not host.endswith(".archive.org"):
+    if host not in ("archive.org", "itunes.apple.com") and not host.endswith((".archive.org", ".mzstatic.com")):  # mzstatic: the covers of iTunes
         r.close()
         raise OSError("fremder Server")
     return r
@@ -101,11 +101,38 @@ def cover(m):
     l = [f for f in m.get("files", []) if ext(f) in ("jpg", "jpeg", "png") and "thumb" not in (f.get("name", "") + f.get("format", "")).lower()
          and "spectrogram" not in f.get("name", "").lower() and "spectrogram" not in f.get("format", "").lower() and int(f.get("size") or 0) < 10**7
          and os.path.splitext(f["name"])[0] not in songs]
-    l.sort(key=lambda f: (not re.search(r"cover|front|folder", f["name"], re.I), f["name"]))
+    l.sort(key=lambda f: (not re.search(r"cover|front|folder", f["name"], re.I), -int(f.get("size") or 0)))  # the biggest one
     return l[0]["name"] if l else next((f["name"] for f in m.get("files", []) if f.get("name") == "__ia_thumb.jpg"), None)  # the small tile is better than nothing
 
 
-def load(ident, root, get=_json, opener=_open, owner=None, only=None, flat=False):
+def _same(s):
+    """Letters and digits only, without "(LP)", "[Deluxe]", "- EP", "- Single"."""
+    return re.sub(r"[\W_]+", "", re.sub(r"[(\[].*?[)\]]| - (EP|Single)$", "", str(s))).lower()
+
+
+def store_cover(artist, album, title=None, get=_json):
+    """Address of the big cover (1200 px) in the iTunes catalogue, only for the same artist and the same album (or song), else None."""
+    for what, field in ((album, "collectionName"), (title, "trackName")):
+        if not what or not _same(what) or not _same(artist):
+            continue
+        d = get("https://itunes.apple.com/search?" + urllib.parse.urlencode({"term": f"{artist} {re.sub(r'[(].*?[)]', '', what)}", "entity": "song", "limit": 25}))
+        for r in d.get("results", []):
+            if _same(r.get("artistName", "")) == _same(artist) and _same(r.get(field, "")) == _same(what) and "100x100" in r.get("artworkUrl100", ""):
+                return r["artworkUrl100"].replace("100x100", "1200x1200")
+    return None
+
+
+def lyrics(path, title, artist, album):
+    """Text for the .lrc beside the song, or None. LRCLIB only answers for the same length, so a live take gets no wrong text."""
+    import musicfix
+    import mutagen
+    dur, net = mutagen.File(path).info.length, musicfix.Net(None, None, None)
+    d = net.lrclib_synced(title, artist, album, dur)
+    raw = d["text"] if isinstance(d, dict) else net.lrclib(title, artist, album, dur)
+    return musicfix.clean_lrc(raw, title, artist) if raw and raw != musicfix.LRCLIB_PENDING else None
+
+
+def load(ident, root, get=_json, opener=_open, owner=None, only=None, flat=False, words=lyrics, big=store_cover):
     """Loads one item, or only its file `only`, into `root`/artist/title (flat: `root`/artist - title, like the playlist music).
     Returns the paths of the songs. A half file never gets its final name."""
     m = get(BASE + "/metadata/" + ident)
@@ -126,6 +153,7 @@ def load(ident, root, get=_json, opener=_open, owner=None, only=None, flat=False
         out = os.path.join(folder, f"{n:02d} - {title}.{ext(f)}")
         paths.append(out)
         if os.path.exists(out):
+            write_words(words, out, title, artist, album)
             continue
         with LOCK:
             STATE[key] = {"titel": title if only else album, "text": f"lädt {k} von {len(wanted)}"}
@@ -156,22 +184,43 @@ def load(ident, root, get=_json, opener=_open, owner=None, only=None, flat=False
             for x in (".part", ".tags.part"):
                 if os.path.exists(out + x):
                     os.remove(out + x)
-    pic = cover(m)
-    if pic and not any(x.startswith("folder.") for x in os.listdir(folder)):
-        out = os.path.join(folder, "folder." + ext({"name": pic}))
-        try:
-            with opener(f"{BASE}/download/{ident}/{urllib.parse.quote(pic)}") as r, open(out + ".part", "wb") as w:
-                shutil.copyfileobj(r, w)
-            os.replace(out + ".part", out)
-        except OSError:  # the music is what counts
-            if os.path.exists(out + ".part"):
-                os.remove(out + ".part")
+        write_words(words, out, title, artist, album)
+    if not any(x.startswith("folder.") for x in os.listdir(folder)):
+        pics, pic = [], cover(m)
+        try:  # a concert has no cover in a shop
+            url = None if "etree" in _list(meta.get("collection")) else big(artist, album, title if only else None)
+            pics += [(url, "jpg")] if url else []
+        except Exception:
+            pass
+        pics += [(f"{BASE}/download/{ident}/{urllib.parse.quote(pic)}", ext({"name": pic}))] if pic else []
+        for url, e in pics:
+            out = os.path.join(folder, "folder." + e)
+            try:
+                with opener(url) as r, open(out + ".part", "wb") as w:
+                    shutil.copyfileobj(r, w)
+                os.replace(out + ".part", out)
+                break
+            except OSError:  # the music is what counts
+                if os.path.exists(out + ".part"):
+                    os.remove(out + ".part")
     if owner:
         for d in (folder,) if flat else (os.path.dirname(folder), folder):
             os.chown(d, *owner)
         for x in os.listdir(folder):
             os.chown(os.path.join(folder, x), *owner)
     return paths
+
+
+def write_words(words, song, title, artist, album):
+    out = os.path.splitext(song)[0] + ".lrc"
+    try:
+        text = None if os.path.exists(out) else words(song, title, artist, album)
+        if text:
+            with open(out + ".part", "w", encoding="utf-8") as w:
+                w.write(text)
+            os.replace(out + ".part", out)
+    except Exception:  # without lyrics the song still plays; the daily run asks again
+        pass
 
 
 def enqueue(ident, title, playlist=None, user=None):
@@ -293,6 +342,10 @@ def self_check():
     assert [f["name"] for f in tracks({"files": [{"name": "b.mp3"}, {"name": "a.mp3"}, {"name": "x.txt"}]})] == ["a.mp3", "b.mp3"]
     assert free(ok) and not free({"collection": ["etree", "stream_only"]}) and not free({"collection": "opensource_audio"})
     assert not free({"collection": "netlabels"}) and free({"collection": "netlabels", "licenseurl": "http://creativecommons.org/licenses/by/4.0/"})
+    hit = {"artistName": "Proleter", "collectionName": "Curses from Past Times", "trackName": "April Showers", "artworkUrl100": "http://x/100x100bb.jpg"}
+    shop = lambda u: {"results": [hit]}
+    assert store_cover("ProleteR", "Curses From Past Times (LP)", get=shop) == "http://x/1200x1200bb.jpg" and store_cover("Andere", "Curses From Past Times", get=shop) is None
+    assert store_cover("ProleteR", "Sampler", "April Showers", get=shop) and store_cover("ProleteR", "Sampler", get=shop) is None
     seen = []
     docs = [{"identifier": "a1", "title": "T", "creator": "C", "collection": ["etree"], "item_size": 5000000, "format": ["Flac"]}, {"identifier": "../b", "collection": ["etree"]},
             {"identifier": "c1", "collection": ["etree", "stream_only"]}]
@@ -305,9 +358,13 @@ def self_check():
     old, SPARE = SPARE, 0
     try:
         with tempfile.TemporaryDirectory() as d:
-            assert len(load("a1", d, get=lambda u: m, opener=lambda u: io.BytesIO(b"abc"))) == 2
+            assert len(load("a1", d, get=lambda u: m, opener=lambda u: io.BytesIO(b"abc"), words=lambda p, t, *a: "[00:01.00]x" if t == "zwei" else None)) == 2
             got = sorted(os.path.relpath(os.path.join(p, f), d).replace(os.sep, "/") for p, _, fs in os.walk(d) for f in fs)
-            assert got == ["A B/Live 1/01 - zwei.flac", "A B/Live 1/02 - eins.flac"], got  # nothing leaves the folder
+            assert got == ["A B/Live 1/01 - zwei.flac", "A B/Live 1/01 - zwei.lrc", "A B/Live 1/02 - eins.flac"], got  # nothing leaves the folder
+        with tempfile.TemporaryDirectory() as d:
+            cc, asked = {"creator": "A", "title": "B", "collection": "netlabels", "licenseurl": "http://creativecommons.org/licenses/by/4.0/"}, []
+            load("a1", d, get=lambda u: dict(m, metadata=cc), opener=lambda u: asked.append(u) or io.BytesIO(b"abc"), words=lambda *a: None, big=lambda *a: "http://big/1200x1200.jpg")
+            assert "http://big/1200x1200.jpg" in asked and os.path.exists(os.path.join(d, "A", "B", "folder.jpg"))
         with tempfile.TemporaryDirectory() as d:
             for bad in (dict(m, metadata={"collection": "opensource_audio"}), dict(m, files=[dict(m["files"][1], md5="0")])):
                 try:
