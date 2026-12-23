@@ -620,6 +620,33 @@ def ensure_threads():
 
 # ---------- Steuerung (nur mit STATUS_PASSWORD) ----------
 ACTIONS = ("pausieren", "fortsetzen", "zuerst", "neu_suchen", "annehmen", "starten")  # fixed allow-list
+ADMINS = {}  # hash of a token -> valid until; saves asking Jellyfin for every search
+
+
+def jellyfin_admin(token, ask=None):
+    """Does this Jellyfin token belong to an administrator?"""
+    if not re.fullmatch(r"[0-9a-f]{32}", token or ""):
+        return False
+    key = hashlib.sha256(token.encode()).hexdigest()
+    if ADMINS.get(key, 0) > time.time():
+        return True
+    try:
+        if ask:
+            me = ask(token)
+        else:
+            req = urllib.request.Request(URL + "/Users/Me", headers={"Authorization": f'MediaBrowser Token="{token}"', "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                me = json.loads(r.read(200000))
+    except Exception:
+        return False
+    if (me.get("Policy") or {}).get("IsAdministrator") is not True:
+        return False
+    if len(ADMINS) > 50:
+        ADMINS.clear()
+    ADMINS[key] = time.time() + 600
+    return True
+
+
 MAX_BODY = 2048
 KNOWN_TITLES = {}  # Jellyfin id -> title of the last pass: the only ids "Trailer neu suchen" accepts
 RENEW_PENDING = set()  # ids whose renewed-state entry was removed; trailers_once applies it to its in-memory copy
@@ -885,7 +912,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <div class="ctl" style="margin-top:20px"><input id="tf" placeholder="Titel suchen" autocomplete="off"><select id="ts"></select><button id="tb" type="button">Trailer neu suchen</button></div>
 <div id="msg"></div></div>
 <div id="freebox" hidden><h2>Freie Musik</h2>
-<p class="mu">Freigegebene Konzerte und Alben in FLAC aus dem Internet Archive. Kostenlos und erlaubt.</p>
+<p class="mu">Freigegebene Konzerte und Alben (FLAC, MP3 und andere) aus dem Internet Archive. Kostenlos und erlaubt.</p>
 <form class="ctl" id="ff"><input id="fq" type="search" placeholder="Künstler oder Titel" aria-label="Freie Musik suchen"><button>Suchen</button><span id="fm" class="mu"></span></form>
 <div id="fs"></div><div id="fr"></div></div>
 <div id="mixbox" hidden><h2>Mix-Playlists</h2><div id="mix"></div></div>
@@ -1024,7 +1051,7 @@ function render(d){
     $('ff').onsubmit=async e=>{e.preventDefault();$('fm').textContent='sucht …';const j=await post('frei_suchen',null,$('fq').value);$('fm').textContent=j.text||'';
       $('fr').replaceChildren(...((j.daten||{}).treffer||[]).map(x=>{const d=el('div','ctl'),b=el('button',null,'Laden');b.type='button';b.setAttribute('aria-label',x.titel+' laden');
         b.onclick=async()=>{b.disabled=true;const a=await post('frei_laden',x.id,x.titel);b.textContent=a.ok?'Geladen wird':'Laden';b.disabled=!!a.ok;$('fm').textContent=a.text||'';tick()};
-        d.append(b,el('span',null,x.titel),el('span','mu',[x.von,x.art,x.mb+' MB'].filter(Boolean).join(' · ')));return d}))};
+        d.append(b,el('span',null,x.titel),el('span','mu',[x.von,x.art,x.format,x.mb+' MB'].filter(Boolean).join(' · ')));return d}))};
     $('logbox').hidden=sc.gesperrt||!(sc.protokoll||[]).length;
     const lg=()=>{const q=$('lf').value.trim().toLowerCase();$('log').replaceChildren(...(sc.protokoll||[]).filter(x=>!q||x.toLowerCase().includes(q)).map(x=>el('div','lab',x)))};$('lf').oninput=lg;lg();
     $('gos').textContent=(sc.angefordert?'angefordert · ':'')+(sc.automatik?'Durchläufe automatisch: an'+(sc.naechster?' · nächster '+new Date(sc.naechster*1000).toLocaleString('de-DE',{weekday:'short',hour:'2-digit',minute:'2-digit'}):''):'Durchläufe automatisch: aus (nur über diesen Knopf)');
@@ -1154,8 +1181,34 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
             self._send(404, "text/plain; charset=utf-8", "nicht gefunden")
 
 
+    CORS = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type, X-Jellyfin-Token", "Access-Control-Allow-Methods": "POST"}
+
+    def do_OPTIONS(self):  # only /frei is called from the apps' own pages; it is protected by the token, never by a cookie
+        ok = self.path == "/frei"
+        self._send(204 if ok else 404, "text/plain; charset=utf-8", "", self.CORS if ok else None)
+
+    def free_music(self):
+        """POST /frei: free music for the apps. An administrator's Jellyfin token opens it; it is checked at Jellyfin and never kept or logged."""
+        reply = lambda code, text, data=None: self._send(code, "application/json; charset=utf-8", json.dumps({"text": text, "daten": data}, ensure_ascii=False), self.CORS)
+        try:
+            n = int(self.headers.get("Content-Length", ""))
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if 0 < n <= MAX_BODY else None
+        except (ValueError, OSError, RecursionError):
+            body = None
+        if not isinstance(body, dict):
+            return reply(400, "ungültige Anfrage")
+        if not jellyfin_admin(self.headers.get("X-Jellyfin-Token", "")):
+            return reply(401, "Nur für Administratoren.")
+        if body.get("aktion") == "stand":
+            return reply(200, "", {"frei": freemusic.state()})
+        if body.get("aktion") not in ("frei_suchen", "frei_laden"):
+            return reply(400, "unbekannte Aktion")
+        return reply(*do_settings(body))
+
     def do_POST(self):
         self.close_connection = True
+        if self.path == "/frei":
+            return self.free_music()
         reply = lambda code, text, extra=None: self._send(code, "application/json; charset=utf-8", json.dumps({"text": text}, ensure_ascii=False), extra)
         path = self.path.split("?")[0]
         first = path == "/passwort" and setup_open()
@@ -3155,6 +3208,10 @@ def _self_check():
         assert post({"aktion": "starten", "stufe": "../x"})[0] == 400 and post({"aktion": "starten", "stufe": "mixe"})[0] == 200
         assert wanted_pass() == "mixe" and take_flag(RUN_NOW) and wanted_pass() is None
         assert control_state(False)["protokoll"] == []  # nobody signed in: no titles
+        tok = "ab" * 16
+        assert not jellyfin_admin("x", ask=lambda t: {"Policy": {"IsAdministrator": True}}) and not jellyfin_admin(tok, ask=lambda t: {"Policy": {}})
+        assert jellyfin_admin(tok, ask=lambda t: {"Policy": {"IsAdministrator": True}}) and jellyfin_admin(tok, ask=lambda t: 1 / 0)  # known for ten minutes
+        ADMINS.clear()
         waits_ = []  # automatic off: the word-lyrics gate opens only for the button (the flag), once
         assert lyrics_gate(lambda s_: waits_.append(s_) or False, 5, lambda: False) is False and waits_ == [3600]
         assert not os.path.exists(LYRICS_NOW)

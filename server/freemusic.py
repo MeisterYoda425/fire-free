@@ -1,5 +1,5 @@
 """Free music from the Internet Archive: concert recordings the artists released (etree) and albums under Creative
-Commons (netlabels), as FLAC. Only what may be passed on for free is ever offered or loaded; load() checks it again."""
+Commons (netlabels), in the best format there is. Only what may be passed on for free is ever offered or loaded; load() checks it again."""
 import hashlib
 import json
 import os
@@ -16,6 +16,7 @@ SPARE = 20 * 10**9  # bytes that stay free on the disk
 JOBS = queue.Queue()
 STATE = {}  # identifier -> {"titel", "text"}, shown on the page
 LOCK = threading.Lock()
+KINDS = (("FLAC", "flac"), ("WAV", "wav"), ("AIFF", "aif aiff"), ("M4A", "m4a"), ("Opus", "opus"), ("OGG", "ogg"), ("MP3", "mp3"), ("AAC", "aac"), ("WMA", "wma"))  # best first
 
 
 def _open(url):
@@ -44,25 +45,38 @@ def free(meta):
     return "etree" in c or ("netlabels" in c and "creativecommons.org/" in str(meta.get("licenseurl", "")))
 
 
+def kind(i):
+    """Name of the best format an answer lists ("VBR MP3", "Ogg Vorbis", "24bit Flac" ...), "" without music."""
+    have = " ".join(map(str, _list(i.get("format")))).lower()
+    return next((k for k, _ in KINDS if k.lower() in have or k == "WAV" and "wave" in have or k == "M4A" and "apple lossless" in have), "")
+
+
 def search(q, get=_json):
     words = " ".join(re.findall(r"\w+", q)[:8])  # no operators from outside
     words = re.sub(r"\b(AND|OR|NOT|TO)\b", lambda m: m[0].lower(), words)
     if not words:
         return []
-    query = f'({words}) AND collection:(etree OR netlabels) AND NOT collection:stream_only AND format:(FLAC OR "24bit Flac")'
-    fields = ("identifier", "title", "creator", "year", "licenseurl", "collection", "item_size")
+    query = f'({words}) AND collection:(etree OR netlabels) AND NOT collection:stream_only'
+    fields = ("identifier", "title", "creator", "year", "licenseurl", "collection", "item_size", "format")
     d = get(BASE + "/advancedsearch.php?" + urllib.parse.urlencode(
         [("q", query), ("rows", 40), ("output", "json"), ("sort[]", "downloads desc")] + [("fl[]", f) for f in fields]))
     return [{"id": i["identifier"], "titel": str(i.get("title", ""))[:200], "von": ", ".join(map(str, _list(i.get("creator"))))[:120],
-             "jahr": str(i.get("year", "")), "mb": int(i.get("item_size") or 0) // 10**6, "art": "Konzert" if "etree" in _list(i.get("collection")) else "Album"}
-            for i in d["response"]["docs"] if ID.fullmatch(i.get("identifier", "")) and free(i)]
+             "jahr": str(i.get("year", "")), "mb": int(i.get("item_size") or 0) // 10**6, "art": "Konzert" if "etree" in _list(i.get("collection")) else "Album", "format": kind(i)}
+            for i in d["response"]["docs"] if ID.fullmatch(i.get("identifier", "")) and free(i) and kind(i)]
 
 
 def tracks(m):
-    """The FLAC files of an item in order; the 16-bit set when both exist."""
-    l = [f for f in m.get("files", []) if f.get("name", "").lower().endswith(".flac") and "flac" in f.get("format", "").lower()]
-    small = [f for f in l if not f["format"].lower().startswith("24")]
-    return sorted(small or l, key=lambda f: f["name"])[:150]
+    """The songs of an item in order, once each, in the best format; the 16-bit set when 24 bit is there too."""
+    for _, ends in KINDS:
+        l = [f for f in m.get("files", []) if ext(f) in ends.split()]
+        if l:
+            small = [f for f in l if not f.get("format", "").lower().startswith(("24", "64kbps"))]
+            return sorted(small or l, key=lambda f: f["name"])[:150]
+    return []
+
+
+def ext(f):
+    return f.get("name", "").rpartition(".")[2].lower()
 
 
 def name(s, spare="Unbekannt"):
@@ -82,7 +96,7 @@ def load(ident, root, get=_json, opener=_open, owner=None):
     os.makedirs(folder, exist_ok=True)
     for n, f in enumerate(files, 1):
         title = name(f.get("title") or os.path.splitext(os.path.basename(f["name"]))[0], f"Titel {n}")
-        out = os.path.join(folder, f"{n:02d} - {title}.flac")
+        out = os.path.join(folder, f"{n:02d} - {title}.{ext(f)}")
         if os.path.exists(out):
             continue
         with LOCK:
@@ -95,20 +109,25 @@ def load(ident, root, get=_json, opener=_open, owner=None):
                     w.write(b)
             if f.get("md5") and h.hexdigest() != f["md5"]:
                 raise OSError("Datei kam beschädigt an")
-            try:
+            try:  # tags go into a copy that must still open afterwards: some Ogg files break when they are changed
                 import mutagen
-                t = mutagen.File(out + ".part")
-                if t is not None:
-                    t.update({"title": title, "artist": artist, "albumartist": artist, "album": album, "tracknumber": str(n)})
-                    if meta.get("year") or meta.get("date"):
-                        t["date"] = str(meta.get("year") or meta.get("date"))[:10]
-                    t.save()
+                shutil.copyfile(out + ".part", out + ".tags.part")
+                t = mutagen.File(out + ".tags.part", easy=True)
+                if t.tags is None:
+                    t.add_tags()
+                t.update({"title": title, "artist": artist, "album": album, "tracknumber": str(n)})
+                if meta.get("year") or meta.get("date"):
+                    t["date"] = str(meta.get("year") or meta.get("date"))[:10]
+                t.save()
+                if abs(mutagen.File(out + ".tags.part").info.length - mutagen.File(out + ".part").info.length) < 1:
+                    os.replace(out + ".tags.part", out + ".part")
             except Exception:  # without tags the song still plays; file and folder names carry them
                 pass
             os.replace(out + ".part", out)
         finally:
-            if os.path.exists(out + ".part"):
-                os.remove(out + ".part")
+            for x in (".part", ".tags.part"):
+                if os.path.exists(out + x):
+                    os.remove(out + x)
     if owner:
         for d in (os.path.dirname(folder), folder):
             os.chown(d, *owner)
@@ -151,10 +170,12 @@ def self_check():
     import io
     import tempfile
     ok = {"collection": ["x", "etree"]}
+    assert kind({"format": ["Text", "VBR MP3"]}) == "MP3" and kind({"format": ["Ogg Vorbis", "24bit Flac"]}) == "FLAC" and not kind({"format": "Text"})
+    assert [f["name"] for f in tracks({"files": [{"name": "b.mp3"}, {"name": "a.mp3"}, {"name": "x.txt"}]})] == ["a.mp3", "b.mp3"]
     assert free(ok) and not free({"collection": ["etree", "stream_only"]}) and not free({"collection": "opensource_audio"})
     assert not free({"collection": "netlabels"}) and free({"collection": "netlabels", "licenseurl": "http://creativecommons.org/licenses/by/4.0/"})
     seen = []
-    docs = [{"identifier": "a1", "title": "T", "creator": "C", "collection": ["etree"], "item_size": 5000000}, {"identifier": "../b", "collection": ["etree"]},
+    docs = [{"identifier": "a1", "title": "T", "creator": "C", "collection": ["etree"], "item_size": 5000000, "format": ["Flac"]}, {"identifier": "../b", "collection": ["etree"]},
             {"identifier": "c1", "collection": ["etree", "stream_only"]}]
     r = search('x) OR collection:(*', get=lambda u: seen.append(urllib.parse.unquote_plus(u)) or {"response": {"docs": docs}})
     assert [i["id"] for i in r] == ["a1"] and "(x or collection) AND" in seen[0] and search(" ( ") == []
