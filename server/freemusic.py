@@ -1,0 +1,185 @@
+"""Free music from the Internet Archive: concert recordings the artists released (etree) and albums under Creative
+Commons (netlabels), as FLAC. Only what may be passed on for free is ever offered or loaded; load() checks it again."""
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import threading
+import urllib.parse
+import urllib.request
+
+BASE = "https://archive.org"
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,120}")
+SPARE = 20 * 10**9  # bytes that stay free on the disk
+JOBS = queue.Queue()
+STATE = {}  # identifier -> {"titel", "text"}, shown on the page
+LOCK = threading.Lock()
+
+
+def _open(url):
+    r = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "fire-free"}), timeout=60)
+    host = urllib.parse.urlparse(r.geturl()).hostname or ""
+    if host != "archive.org" and not host.endswith(".archive.org"):
+        r.close()
+        raise OSError("fremder Server")
+    return r
+
+
+def _json(url):
+    with _open(url) as r:
+        return json.loads(r.read(20 * 10**6))
+
+
+def _list(v):
+    return v if isinstance(v, list) else [v] if v else []
+
+
+def free(meta):
+    """May everybody keep a copy? Concerts in the Live Music Archive that are not stream-only, or a Creative Commons licence."""
+    c = [str(x).lower() for x in _list(meta.get("collection"))]
+    if "stream_only" in c or str(meta.get("access-restricted-item", "")).lower() == "true":
+        return False
+    return "etree" in c or ("netlabels" in c and "creativecommons.org/" in str(meta.get("licenseurl", "")))
+
+
+def search(q, get=_json):
+    words = " ".join(re.findall(r"\w+", q)[:8])  # no operators from outside
+    words = re.sub(r"\b(AND|OR|NOT|TO)\b", lambda m: m[0].lower(), words)
+    if not words:
+        return []
+    query = f'({words}) AND collection:(etree OR netlabels) AND NOT collection:stream_only AND format:(FLAC OR "24bit Flac")'
+    fields = ("identifier", "title", "creator", "year", "licenseurl", "collection", "item_size")
+    d = get(BASE + "/advancedsearch.php?" + urllib.parse.urlencode(
+        [("q", query), ("rows", 40), ("output", "json"), ("sort[]", "downloads desc")] + [("fl[]", f) for f in fields]))
+    return [{"id": i["identifier"], "titel": str(i.get("title", ""))[:200], "von": ", ".join(map(str, _list(i.get("creator"))))[:120],
+             "jahr": str(i.get("year", "")), "mb": int(i.get("item_size") or 0) // 10**6, "art": "Konzert" if "etree" in _list(i.get("collection")) else "Album"}
+            for i in d["response"]["docs"] if ID.fullmatch(i.get("identifier", "")) and free(i)]
+
+
+def tracks(m):
+    """The FLAC files of an item in order; the 16-bit set when both exist."""
+    l = [f for f in m.get("files", []) if f.get("name", "").lower().endswith(".flac") and "flac" in f.get("format", "").lower()]
+    small = [f for f in l if not f["format"].lower().startswith("24")]
+    return sorted(small or l, key=lambda f: f["name"])[:150]
+
+
+def name(s, spare="Unbekannt"):
+    return re.sub(r'[\x00-\x1f\s<>:"/\\|?*]+', " ", str(s)).strip(" .")[:110].strip(" .") or spare
+
+
+def load(ident, root, get=_json, opener=_open, owner=None):
+    """Loads one item into `root`/artist/title; returns the number of songs. A half file never gets its final name."""
+    m = get(BASE + "/metadata/" + ident)
+    meta, files = m.get("metadata", {}), tracks(m)
+    if not free(meta) or not files:
+        raise OSError("nicht frei verfügbar")
+    if shutil.disk_usage(root).free - sum(int(f.get("size") or 0) for f in files) < SPARE:
+        raise OSError("zu wenig Speicherplatz")
+    artist, album = name((_list(meta.get("creator")) or [""])[0]), name(meta.get("title"), ident)
+    folder = os.path.join(root, artist, album)
+    os.makedirs(folder, exist_ok=True)
+    for n, f in enumerate(files, 1):
+        title = name(f.get("title") or os.path.splitext(os.path.basename(f["name"]))[0], f"Titel {n}")
+        out = os.path.join(folder, f"{n:02d} - {title}.flac")
+        if os.path.exists(out):
+            continue
+        with LOCK:
+            STATE[ident] = {"titel": album, "text": f"lädt {n} von {len(files)}"}
+        h = hashlib.md5()
+        try:
+            with opener(f"{BASE}/download/{ident}/{urllib.parse.quote(f['name'])}") as r, open(out + ".part", "wb") as w:
+                while b := r.read(1 << 20):
+                    h.update(b)
+                    w.write(b)
+            if f.get("md5") and h.hexdigest() != f["md5"]:
+                raise OSError("Datei kam beschädigt an")
+            try:
+                import mutagen
+                t = mutagen.File(out + ".part")
+                if t is not None:
+                    t.update({"title": title, "artist": artist, "albumartist": artist, "album": album, "tracknumber": str(n)})
+                    if meta.get("year") or meta.get("date"):
+                        t["date"] = str(meta.get("year") or meta.get("date"))[:10]
+                    t.save()
+            except Exception:  # without tags the song still plays; file and folder names carry them
+                pass
+            os.replace(out + ".part", out)
+        finally:
+            if os.path.exists(out + ".part"):
+                os.remove(out + ".part")
+    if owner:
+        for d in (os.path.dirname(folder), folder):
+            os.chown(d, *owner)
+        for x in os.listdir(folder):
+            os.chown(os.path.join(folder, x), *owner)
+    return len(files)
+
+
+def enqueue(ident, title):
+    with LOCK:
+        if STATE.get(ident, {}).get("text", "").startswith(("lädt", "wartet")):
+            return False
+        STATE[ident] = {"titel": name(title, ident), "text": "wartet"}
+    JOBS.put(ident)
+    return True
+
+
+def state():
+    with LOCK:
+        return list(STATE.values())[-12:]
+
+
+def worker(root, log, done, owner=None):
+    """Loads one item after the other, for ever. `root`: function -> music folder or None."""
+    while True:
+        ident = JOBS.get()
+        try:
+            n = load(ident, root() or "", owner=owner)
+            text = f"fertig, {n} Titel"
+            done()
+        except Exception as e:  # one broken item must not stop the queue
+            text = "Fehler: " + (str(e) if isinstance(e, OSError) and not getattr(e, "filename", None) else type(e).__name__)
+        with LOCK:
+            title = STATE[ident]["titel"]
+            STATE[ident] = {"titel": title, "text": text}
+        log(f"Freie Musik: {title}: {text}")
+
+
+def self_check():
+    import io
+    import tempfile
+    ok = {"collection": ["x", "etree"]}
+    assert free(ok) and not free({"collection": ["etree", "stream_only"]}) and not free({"collection": "opensource_audio"})
+    assert not free({"collection": "netlabels"}) and free({"collection": "netlabels", "licenseurl": "http://creativecommons.org/licenses/by/4.0/"})
+    seen = []
+    docs = [{"identifier": "a1", "title": "T", "creator": "C", "collection": ["etree"], "item_size": 5000000}, {"identifier": "../b", "collection": ["etree"]},
+            {"identifier": "c1", "collection": ["etree", "stream_only"]}]
+    r = search('x) OR collection:(*', get=lambda u: seen.append(urllib.parse.unquote_plus(u)) or {"response": {"docs": docs}})
+    assert [i["id"] for i in r] == ["a1"] and "(x or collection) AND" in seen[0] and search(" ( ") == []
+    good = hashlib.md5(b"abc").hexdigest()
+    m = {"metadata": dict(ok, creator="A/B", title="..Live: 1"), "files": [{"name": "../d2.flac", "format": "Flac", "title": "zwei", "md5": good},
+         {"name": "d1.flac", "format": "Flac", "title": "eins/..", "md5": good}, {"name": "d1.mp3", "format": "VBR MP3"}]}
+    global SPARE
+    old, SPARE = SPARE, 0
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            assert load("a1", d, get=lambda u: m, opener=lambda u: io.BytesIO(b"abc")) == 2
+            got = sorted(os.path.relpath(os.path.join(p, f), d).replace(os.sep, "/") for p, _, fs in os.walk(d) for f in fs)
+            assert got == ["A B/Live 1/01 - zwei.flac", "A B/Live 1/02 - eins.flac"], got  # nothing leaves the folder
+        with tempfile.TemporaryDirectory() as d:
+            for bad in (dict(m, metadata={"collection": "opensource_audio"}), dict(m, files=[dict(m["files"][1], md5="0")])):
+                try:
+                    load("a1", d, get=lambda u, b=bad: b, opener=lambda u: io.BytesIO(b"abc"))
+                    raise AssertionError("must be refused")
+                except OSError:
+                    pass
+            assert not [f for _, _, fs in os.walk(d) for f in fs]  # no half files
+    finally:
+        SPARE = old
+
+
+if __name__ == "__main__":
+    self_check()
+    print("freemusic ok")

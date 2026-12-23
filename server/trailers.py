@@ -41,6 +41,7 @@ import movie_folders  # next to this file
 import musicvideos
 import mvremux  # next to this file (VP9 mp4 -> mkv, lossless)
 import ffconfig  # next to this file (settings.ini, chosen folders, guard)
+import freemusic  # next to this file (free concerts and albums)
 import lyricsearch  # next to this file (GET /lyrics/search over the .lrc files)
 import mixfind  # next to this file (mix playlists found automatically)
 import watchdog  # next to this file (library counts, conversion lengths)
@@ -449,6 +450,22 @@ def settings_view():
 def do_settings(body):
     """POST /einstellungen (same protection as /aktion) -> (HTTP code, text, data)."""
     act, key = (body.get("aktion"), body.get("id")) if isinstance(body, dict) else (None, None)
+    if act == "frei_suchen":
+        q = body.get("wert")
+        if not isinstance(q, str) or not 1 < len(q.strip()) <= 100:
+            return 400, "Bitte einen Suchbegriff eingeben.", None
+        try:
+            hits = freemusic.search(q)
+        except Exception:
+            return 502, "Das Internet Archive antwortet gerade nicht.", None
+        return 200, "" if hits else "Nichts Freies gefunden.", {"treffer": hits}
+    if act == "frei_laden":
+        if not isinstance(key, str) or not freemusic.ID.fullmatch(key):
+            return 400, "unbekannter Titel", None
+        if not ffconfig.CUR.roots["musik"]:
+            return 409, "Es ist kein Musikordner eingerichtet.", None
+        new = freemusic.enqueue(key, body.get("wert") if isinstance(body.get("wert"), str) else "")
+        return 200, "Wird geladen und erscheint danach in deiner Musik." if new else "Wird schon geladen.", None
     if act == "ordner_liste":
         s = saved_config()
         return 200, "", {"ordner": ffconfig.list_folders(ffconfig.CUR), "bereiche": [[a, l] for a, l, _t in ffconfig.AREAS] + [["nicht_anfassen", "Nicht anfassen"]],
@@ -683,6 +700,21 @@ def auto_on():
         return ffconfig.CUR.on("automatik")
 
 
+PASSES = {"trailer": "Trailer", "titelmusik": "Titelmusik", "musikvideos": "Musikvideos", "musik": "Musik-Tags und Genres",
+          "mixe": "Mix-Playlists", "liedtexte": "Wortgenaue Liedtexte", "bibliothek": "Jellyfin-Bibliothek"}  # what "Nur das suchen" offers
+NEXT_PASS = [None]  # when the next pass starts by itself (page)
+
+
+def wanted_pass():
+    """The step the button asked for (the content of the flag file); None = everything. Read before take_flag removes it."""
+    try:
+        with open(RUN_NOW, encoding="utf-8") as f:
+            what = f.read(40).strip()
+    except OSError:
+        return None
+    return what if what in PASSES else None
+
+
 def take_flag(path):
     """True once per press of "Jetzt starten" (the flag file is used up)."""
     try:
@@ -692,11 +724,24 @@ def take_flag(path):
         return False
 
 
+def log_tail(n=150):
+    """The last lines of the log for the page, newest first, without the heartbeat."""
+    try:
+        with open(os.path.join(HOME, "trailers.log"), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 60000))
+            lines = f.read().decode("utf-8", "replace").splitlines()[1:]
+    except OSError:
+        return []
+    return [scrub(x)[:300] for x in lines if "♥" not in x][-n:][::-1]
+
+
 def control_state(full=True):
     """For the page. Without STATUS_PASSWORD only {'aktiv': False}; not signed in: "gesperrt", no file names, no titles."""
     if not controls_on():
         return {"aktiv": False, "einrichten": True} if setup_open() else {"aktiv": False}
-    return {"aktiv": True, "automatik": auto_on(), "angefordert": os.path.exists(RUN_NOW), "pausiert": mediafix.paused(), "fenster": os.environ.get("CONVERT_HOURS", "23-7"),
+    return {"aktiv": True, "automatik": auto_on(), "angefordert": os.path.exists(RUN_NOW), "naechster": NEXT_PASS[0], "suchen": list(PASSES.items()),
+            "protokoll": log_tail() if full else [], "frei": freemusic.state() if full else [], "pausiert": mediafix.paused(), "fenster": os.environ.get("CONVERT_HOURS", "23-7"),
             "offen": mediafix.window_open(), "gesperrt": not full, "warteschlange": list(mediafix.QUEUE) if full else [],
             "titel": sorted(([i, n] for i, n in KNOWN_TITLES.items()), key=lambda t: t[1].lower()) if full else []}
 
@@ -716,6 +761,23 @@ def do_action(body):
     if act in ("zuerst", "neu_suchen", "annehmen") and not (isinstance(ident, str) and 0 < len(ident) <= 120):
         return 400, "Kennung fehlt"
     if act == "starten":
+        what = body.get("stufe")
+        if what is not None and what not in PASSES:
+            return 400, "unbekannte Stufe"
+        if what == "bibliothek":
+            api("/Library/Refresh", "POST")
+            log("Steuerung: Jellyfin liest die Bibliothek neu ein")
+            return 200, "Jellyfin liest die Bibliothek neu ein."
+        if what == "liedtexte":
+            open(LYRICS_NOW, "w").close()
+            log("Steuerung: wortgenaue Liedtexte von Hand gestartet")
+            return 200, "Neue Lieder werden gleich bearbeitet (beginnt in den nächsten Minuten)."
+        if what:
+            with open(RUN_NOW, "w", encoding="utf-8") as f:
+                f.write(what)
+            WAKE_MAIN.set()
+            log(f"Steuerung: Suchlauf nur für {PASSES[what]} von Hand gestartet")
+            return 200, f"{PASSES[what]}: Suchlauf startet. Läuft gerade einer, beginnt er direkt danach."
         for f in (RUN_NOW, LYRICS_NOW):
             open(f, "w").close()
         WAKE_MAIN.set()
@@ -816,11 +878,16 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <div id="notes"></div>
 <h2>Jetzt</h2><div id="stages"></div>
 <div id="ctl" hidden><h2>Steuerung</h2>
-<div class="ctl"><button id="go" type="button">Jetzt kompletten Durchlauf starten</button><span id="gos" class="mu"></span></div>
+<div class="ctl"><button id="go" type="button">Alles jetzt suchen</button><span id="gos" class="mu"></span></div>
+<div class="lab">Oder nur eins davon:</div><div class="ctl" id="only"></div>
 <div class="ctl"><button id="pz" type="button"></button><span id="pzs" class="mu"></span></div>
 <div id="queue"></div>
 <div class="ctl" style="margin-top:20px"><input id="tf" placeholder="Titel suchen" autocomplete="off"><select id="ts"></select><button id="tb" type="button">Trailer neu suchen</button></div>
 <div id="msg"></div></div>
+<div id="freebox" hidden><h2>Freie Musik</h2>
+<p class="mu">Freigegebene Konzerte und Alben in FLAC aus dem Internet Archive. Kostenlos und erlaubt.</p>
+<form class="ctl" id="ff"><input id="fq" type="search" placeholder="Künstler oder Titel" aria-label="Freie Musik suchen"><button>Suchen</button><span id="fm" class="mu"></span></form>
+<div id="fs"></div><div id="fr"></div></div>
 <div id="mixbox" hidden><h2>Mix-Playlists</h2><div id="mix"></div></div>
 <h2>Prüfungen</h2><div id="checks"></div>
 <h2>Einstellungen</h2><div id="smsg" role="status"></div><div id="set"></div>
@@ -828,6 +895,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <h2>Geschafft</h2><div id="counts" class="grid"></div>
 <h2>Letzte Ereignisse</h2><div id="events"></div>
 <h2>Fehler</h2><div id="errors"></div>
+<div id="logbox" hidden><h2>Protokoll</h2><div class="ctl"><input id="lf" type="search" placeholder="Filtern" aria-label="Protokoll filtern"></div><div id="log"></div></div>
 </main><script>
 const $=id=>document.getElementById(id);
 function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
@@ -836,10 +904,10 @@ function ago(t,now){const s=Math.max(0,now-t);return s<60?'gerade eben':'vor '+d
 function num(v){return typeof v==='number'?v.toLocaleString('de-DE'):v}
 function clock(t){const d=new Date(t*1000);return d.toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})+' '+d.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})}
 let CTL={};
-async function act(aktion,id){
+async function act(aktion,id,stufe){
   $('msg').textContent='…';
   try{
-    const r=await fetch('aktion',{method:'POST',headers:{'Content-Type':'application/json','X-Fire-Free':'1'},body:JSON.stringify({aktion,id})});
+    const r=await fetch('aktion',{method:'POST',headers:{'Content-Type':'application/json','X-Fire-Free':'1'},body:JSON.stringify({aktion,id,stufe})});
     const j=await r.json().catch(()=>({}));
     $('msg').textContent=r.ok?(j.text||'Erledigt.'):(r.status===401?'Anmeldung nötig oder falsches Passwort.':(j.text||'Nicht möglich ('+r.status+').'));
     tick();
@@ -950,7 +1018,16 @@ function render(d){
   const sc=d.steuerung||{};$('ctl').hidden=!sc.aktiv;
   if(sc.aktiv){
     $('go').onclick=()=>act('starten');
-    $('gos').textContent=(sc.angefordert?'angefordert · ':'')+(sc.automatik?'Durchläufe automatisch: an':'Durchläufe automatisch: aus (nur über diesen Knopf)');
+    const on=$('only');if(!on.children.length)for(const [k,n] of sc.suchen||[]){const b=el('button',null,n);b.type='button';b.onclick=()=>act('starten',undefined,k);on.append(b)}
+    $('freebox').hidden=sc.gesperrt;
+    $('fs').replaceChildren(...(sc.frei||[]).map(x=>el('div','lab',x.titel+': '+x.text)));
+    $('ff').onsubmit=async e=>{e.preventDefault();$('fm').textContent='sucht …';const j=await post('frei_suchen',null,$('fq').value);$('fm').textContent=j.text||'';
+      $('fr').replaceChildren(...((j.daten||{}).treffer||[]).map(x=>{const d=el('div','ctl'),b=el('button',null,'Laden');b.type='button';b.setAttribute('aria-label',x.titel+' laden');
+        b.onclick=async()=>{b.disabled=true;const a=await post('frei_laden',x.id,x.titel);b.textContent=a.ok?'Geladen wird':'Laden';b.disabled=!!a.ok;$('fm').textContent=a.text||'';tick()};
+        d.append(b,el('span',null,x.titel),el('span','mu',[x.von,x.art,x.mb+' MB'].filter(Boolean).join(' · ')));return d}))};
+    $('logbox').hidden=sc.gesperrt||!(sc.protokoll||[]).length;
+    const lg=()=>{const q=$('lf').value.trim().toLowerCase();$('log').replaceChildren(...(sc.protokoll||[]).filter(x=>!q||x.toLowerCase().includes(q)).map(x=>el('div','lab',x)))};$('lf').oninput=lg;lg();
+    $('gos').textContent=(sc.angefordert?'angefordert · ':'')+(sc.automatik?'Durchläufe automatisch: an'+(sc.naechster?' · nächster '+new Date(sc.naechster*1000).toLocaleString('de-DE',{weekday:'short',hour:'2-digit',minute:'2-digit'}):''):'Durchläufe automatisch: aus (nur über diesen Knopf)');
     $('pz').textContent=sc.pausiert?'Umwandlung fortsetzen':'Umwandlung pausieren';
     $('pz').onclick=()=>act(sc.pausiert?'fortsetzen':'pausieren');
     $('pzs').textContent=(sc.pausiert?'pausiert · ':'')+'Neu kodieren: '+sc.fenster+(sc.offen?' (jetzt offen)':' (jetzt zu)');
@@ -2398,7 +2475,8 @@ def guarded(what, flags, fn):
         mediafix.unwant(what)
 
 
-def run_once():
+def run_once(only=None):
+    """`only`: one of PASSES (button "Nur das suchen"); None = everything."""
     reset_stages()
     if ffconfig.POLICY[0] is not None:  # a running service (not a test of one step)
         reload_config()
@@ -2445,7 +2523,9 @@ def run_once():
                         api("/Library/Refresh", "POST")  # Jellyfin sees the new paths; their trailers follow on the next pass
         except Exception as e:
             err("Filmordner", "Schritt abgebrochen", e)
-    if c.active("mix_erkennen") and c.roots["musik"] and musicfix.have_mutagen():
+    if only not in (None, "mixe"):
+        pass  # another step was asked for
+    elif c.active("mix_erkennen") and c.roots["musik"] and musicfix.have_mutagen():
         stage_start("Mix-Playlists")
         try:
             n = mixfind.run(c.get("mix_erkennen"), c.roots["musik"], c.roots["playlists"], HOME, api, log, load_json, save_json, move_folder, wait_scan)
@@ -2461,8 +2541,11 @@ def run_once():
     need = {"trailers": c.on("trailer") or c.active("trailer_schneiden"), "themes": c.on("titelmusik"),
             "videos": mv and any(c.active(k) for k in ("musikvideos", "musikvideos_4k", "musikvideos_vorhandene", "musikvideos_umpacken")),
             "music": (bool(c.music_roots()) and (c.active("musik_tags") or c.active("genres"))) or (mv and c.on("musikvideos_vorhandene"))}
+    if only:
+        key = {"trailer": "trailers", "titelmusik": "themes", "musikvideos": "videos", "musik": "music"}.get(only)
+        need = {k: v and k == key for k, v in need.items()}
     if not any(need.values()):
-        log("✓ Durchlauf fertig: alle Stufen sind aus")
+        log(f"✓ Suchlauf {PASSES[only]} fertig" if only == "mixe" else "✓ Durchlauf fertig: alle Stufen sind aus")
         return
     items = []
     if need["trailers"] or need["themes"]:
@@ -2817,6 +2900,7 @@ def self_check():
     try:
         ffconfig.self_check()
         mixfind.self_check()
+        freemusic.self_check()
         _self_check()
     finally:
         ffconfig.CUR = keep
@@ -3067,7 +3151,10 @@ def _self_check():
         WAKE_MAIN.clear()
         assert post({"aktion": "starten"}, auth="falsch")[0] == 401 and not os.path.exists(RUN_NOW)
         assert post({"aktion": "starten"})[0] == 200 and WAKE_MAIN.is_set() and control_state()["angefordert"]
-        assert take_flag(RUN_NOW) and not take_flag(RUN_NOW) and not control_state()["angefordert"]  # one pass per press
+        assert wanted_pass() is None and take_flag(RUN_NOW) and not take_flag(RUN_NOW) and not control_state()["angefordert"]  # one pass per press
+        assert post({"aktion": "starten", "stufe": "../x"})[0] == 400 and post({"aktion": "starten", "stufe": "mixe"})[0] == 200
+        assert wanted_pass() == "mixe" and take_flag(RUN_NOW) and wanted_pass() is None
+        assert control_state(False)["protokoll"] == []  # nobody signed in: no titles
         waits_ = []  # automatic off: the word-lyrics gate opens only for the button (the flag), once
         assert lyrics_gate(lambda s_: waits_.append(s_) or False, 5, lambda: False) is False and waits_ == [3600]
         assert not os.path.exists(LYRICS_NOW)
@@ -3243,6 +3330,8 @@ if __name__ == "__main__":
         log("✗ JELLYFIN_URL und JELLYFIN_API_KEY müssen gesetzt sein, der Dienst wartet")
         MEDIA_STOP.wait()
     threading.Thread(target=heartbeat_loop, name="heartbeat", daemon=True).start()
+    threading.Thread(target=freemusic.worker, args=(lambda: next(iter(ffconfig.CUR.roots["musik"]), None), log, lambda: api("/Library/Refresh", "POST"), (UID, GID)),
+                     name="freemusic", daemon=True).start()
     for _what, _flags in GUARDS.items():  # a flag from before the restart: no new conversion until its step has run
         if guard_on(_what) and any(os.path.exists(f) for f in _flags):
             mediafix.want(_what)
@@ -3250,6 +3339,8 @@ if __name__ == "__main__":
     told = False
     while True:
         WAKE_MAIN.clear()
+        NEXT_PASS[0] = None
+        only = wanted_pass()
         if not take_flag(RUN_NOW) and not auto_on():  # automatic off: only the button starts a pass
             if not told:
                 log("Durchläufe automatisch: aus. Start über „Jetzt kompletten Durchlauf starten“ auf der Status-Seite")
@@ -3260,13 +3351,14 @@ if __name__ == "__main__":
         try:
             if any(ffconfig.CUR.on(k) for k in ("trailer", "titelmusik", "musikvideos", "musikvideos_4k")):
                 update_ytdlp()
-            run_once()
+            run_once(only)
             lyricsearch.refresh(LYRIC_ROOTS)  # new .lrc files of this pass
             wait = INTERVAL
         except Exception as e:
             err("Durchlauf", "abgebrochen (neuer Versuch in 10 Min.)", e)
             wait = 600
         end = time.time() + wait if auto_on() or wait == 600 else float("inf")
+        NEXT_PASS[0] = None if end == float("inf") else int(end)
         while (left := end - time.time()) > 0 and not WAKE_MAIN.wait(min(MIX_EVERY, left)):
             if wait != 600 and auto_on():
                 quick_mix()
