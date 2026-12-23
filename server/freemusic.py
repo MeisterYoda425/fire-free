@@ -97,10 +97,12 @@ def song(f, artist):
 
 def cover(m):
     """Name of the item's own front picture, or None."""
+    songs = {os.path.splitext(f.get("name", ""))[0] for f in m.get("files", []) if ext(f) in " ".join(e for _, e in KINDS).split()}  # NAME.png beside NAME.ogg is its wave form
     l = [f for f in m.get("files", []) if ext(f) in ("jpg", "jpeg", "png") and "thumb" not in (f.get("name", "") + f.get("format", "")).lower()
-         and "spectrogram" not in f.get("name", "").lower() and "spectrogram" not in f.get("format", "").lower() and int(f.get("size") or 0) < 10**7]
+         and "spectrogram" not in f.get("name", "").lower() and "spectrogram" not in f.get("format", "").lower() and int(f.get("size") or 0) < 10**7
+         and os.path.splitext(f["name"])[0] not in songs]
     l.sort(key=lambda f: (not re.search(r"cover|front|folder", f["name"], re.I), f["name"]))
-    return l[0]["name"] if l else None
+    return l[0]["name"] if l else next((f["name"] for f in m.get("files", []) if f.get("name") == "__ia_thumb.jpg"), None)  # the small tile is better than nothing
 
 
 def load(ident, root, get=_json, opener=_open, owner=None, only=None, flat=False):
@@ -278,6 +280,7 @@ def self_check():
     assert add_to_playlist(fake, [os.path.join("m", "A - B", "01 - S.ogg")], pl, "u", 1, 0) == 1 and "ids=7&" in sent[0] and pl in sent[0]
     assert song({"name": "d/A_-_01_-_Song.ogg"}, "a") == "Song" and song({"name": "1.ogg", "title": "01 X"}, "a") == "01 X"
     assert cover({"files": [{"name": "a.jpg", "size": "5"}, {"name": "x_front.png", "size": "5"}, {"name": "cover_thumb.jpg"}]}) == "x_front.png"
+    assert cover({"files": [{"name": "S 1.ogg"}, {"name": "S 1.png"}, {"name": "z.jpg"}]}) == "z.jpg"
     assert orders_of({"abc": "wartet|A"}) == {"abc": "fertig, 2 Titel|A"}
     STATE.clear()
     assert orders_of({"abc": "fertig, 2 Titel|A"}) is None  # done stays done after a restart
