@@ -17,6 +17,7 @@ SPARE = 20 * 10**9  # bytes that stay free on the disk
 JOBS = queue.Queue()
 STATE = {}  # identifier -> {"titel", "text"}, shown on the page
 LOCK = threading.Lock()
+BUSY = ("wartet", "lädt", "kommt in")
 KINDS = (("FLAC", "flac"), ("WAV", "wav"), ("AIFF", "aif aiff"), ("M4A", "m4a"), ("Opus", "opus"), ("OGG", "ogg"), ("MP3", "mp3"), ("AAC", "aac"), ("WMA", "wma"))  # best first
 
 
@@ -84,24 +85,38 @@ def name(s, spare="Unbekannt"):
     return re.sub(r'[\x00-\x1f\s<>:"/\\|?*]+', " ", str(s)).strip(" .")[:110].strip(" .") or spare
 
 
-def load(ident, root, get=_json, opener=_open, owner=None):
-    """Loads one item into `root`/artist/title; returns the number of songs. A half file never gets its final name."""
+def cover(m):
+    """Name of the item's own front picture, or None."""
+    l = [f for f in m.get("files", []) if ext(f) in ("jpg", "jpeg", "png") and "thumb" not in (f.get("name", "") + f.get("format", "")).lower()
+         and "spectrogram" not in f.get("name", "").lower() and "spectrogram" not in f.get("format", "").lower() and int(f.get("size") or 0) < 10**7]
+    l.sort(key=lambda f: (not re.search(r"cover|front|folder", f["name"], re.I), f["name"]))
+    return l[0]["name"] if l else None
+
+
+def load(ident, root, get=_json, opener=_open, owner=None, only=None, flat=False):
+    """Loads one item, or only its file `only`, into `root`/artist/title (flat: `root`/artist - title, like the playlist music).
+    Returns the paths of the songs. A half file never gets its final name."""
     m = get(BASE + "/metadata/" + ident)
     meta, files = m.get("metadata", {}), tracks(m)
     if not free(meta) or not files:
         raise OSError("nicht frei verfügbar")
-    if shutil.disk_usage(root).free - sum(int(f.get("size") or 0) for f in files) < SPARE:
+    wanted = [(n, f) for n, f in enumerate(files, 1) if only in (None, f["name"])]
+    if not wanted:
+        raise OSError("Titel nicht gefunden")
+    if shutil.disk_usage(root).free - sum(int(f.get("size") or 0) for _, f in wanted) < SPARE:
         raise OSError("zu wenig Speicherplatz")
     artist, album = name((_list(meta.get("creator")) or [""])[0]), name(meta.get("title"), ident)
-    folder = os.path.join(root, artist, album)
+    folder = os.path.join(root, name(f"{artist} - {album}")) if flat else os.path.join(root, artist, album)
     os.makedirs(folder, exist_ok=True)
-    for n, f in enumerate(files, 1):
+    key, paths = ident + ("/" + only if only else ""), []
+    for k, (n, f) in enumerate(wanted, 1):
         title = name(f.get("title") or os.path.splitext(os.path.basename(f["name"]))[0], f"Titel {n}")
         out = os.path.join(folder, f"{n:02d} - {title}.{ext(f)}")
+        paths.append(out)
         if os.path.exists(out):
             continue
         with LOCK:
-            STATE[ident] = {"titel": album, "text": f"lädt {n} von {len(files)}"}
+            STATE[key] = {"titel": title if only else album, "text": f"lädt {k} von {len(wanted)}"}
         h = hashlib.md5()
         try:
             with opener(f"{BASE}/download/{ident}/{urllib.parse.quote(f['name'])}") as r, open(out + ".part", "wb") as w:
@@ -129,20 +144,30 @@ def load(ident, root, get=_json, opener=_open, owner=None):
             for x in (".part", ".tags.part"):
                 if os.path.exists(out + x):
                     os.remove(out + x)
+    pic = cover(m)
+    if pic and not any(x.startswith("folder.") for x in os.listdir(folder)):
+        out = os.path.join(folder, "folder." + ext({"name": pic}))
+        try:
+            with opener(f"{BASE}/download/{ident}/{urllib.parse.quote(pic)}") as r, open(out + ".part", "wb") as w:
+                shutil.copyfileobj(r, w)
+            os.replace(out + ".part", out)
+        except OSError:  # the music is what counts
+            if os.path.exists(out + ".part"):
+                os.remove(out + ".part")
     if owner:
-        for d in (os.path.dirname(folder), folder):
+        for d in (folder,) if flat else (os.path.dirname(folder), folder):
             os.chown(d, *owner)
         for x in os.listdir(folder):
             os.chown(os.path.join(folder, x), *owner)
-    return len(files)
+    return paths
 
 
-def enqueue(ident, title):
+def enqueue(ident, title, playlist=None, user=None):
     with LOCK:
-        if STATE.get(ident, {}).get("text", "").startswith(("lädt", "wartet")):
+        if STATE.get(ident, {}).get("text", "").startswith(BUSY):
             return False
         STATE[ident] = {"titel": name(title, ident), "text": "wartet"}
-    JOBS.put(ident)
+    JOBS.put((ident, playlist, user))
     return True
 
 
@@ -151,17 +176,20 @@ def state():
         return list(STATE.values())[-12:]
 
 
-def orders_of(prefs):
-    """Takes the orders of one user: {identifier: "neu|title"}. Returns the new values, or None when nothing changed."""
+def orders_of(prefs, user=None):
+    """Takes the orders of one user: {identifier or identifier/file: "neu|title" or "neu>playlist id|title"}. Returns the new values, or None when nothing changed."""
     new = dict(prefs or {})
     for k, v in (prefs or {}).items():
         text, bar, title = str(v).partition("|")
-        if not bar or not ID.fullmatch(k):
+        if not bar or not ID.fullmatch(k.partition("/")[0]):
             continue
-        if text == "neu" or k not in STATE and text.startswith(("wartet", "lädt")):  # the second: the service was restarted meanwhile
-            enqueue(k, title[:200])
+        text, _, pl = text.partition(">")
+        pl = pl if re.fullmatch(r"[0-9a-f]{32}", pl) else None
+        if text == "neu" or k not in STATE and text.startswith(BUSY):  # the second: the service was restarted meanwhile
+            enqueue(k, title[:200], pl, user)
         if k in STATE:
-            new[k] = STATE[k]["text"] + "|" + title[:200]
+            now = STATE[k]["text"]
+            new[k] = now + (">" + pl if pl and now.startswith(BUSY) else "") + "|" + title[:200]
     return new if new != (prefs or {}) else None
 
 
@@ -175,7 +203,7 @@ def orders(api, log, every=10):
                     continue
                 path = f"/DisplayPreferences/firefree-musik?userId={u['Id']}&client=firefree"
                 d = api(path)
-                new = orders_of(d.get("CustomPrefs"))
+                new = orders_of(d.get("CustomPrefs"), u["Id"])
                 if new is not None:
                     d["CustomPrefs"] = new
                     api(path, "POST", d)
@@ -187,31 +215,62 @@ def orders(api, log, every=10):
         time.sleep(every)
 
 
-def worker(root, log, done, owner=None):
-    """Loads one item after the other, for ever. `root`: function -> music folder or None."""
+def add_to_playlist(api, paths, playlist, user, tries=60, wait=10):
+    """Waits until the scan knows the new files, then puts them into the playlist in order. Returns how many arrived."""
+    want, found = [os.path.join(*os.path.normpath(p).split(os.sep)[-2:]) for p in paths], {}
+    for _ in range(tries):
+        for p, w in zip(paths, want):
+            if w not in found:
+                q = re.sub(r"^\d+ - ", "", os.path.splitext(os.path.basename(p))[0])
+                for i in api("/Items?" + urllib.parse.urlencode({"userId": user, "recursive": "true", "includeItemTypes": "Audio", "fields": "Path", "limit": 200, "searchTerm": q})).get("Items", []):
+                    if os.path.normpath(i.get("Path") or "").endswith(w):
+                        found[w] = i["Id"]
+        if len(found) == len(want):
+            break
+        time.sleep(wait)
+    ids = [found[w] for w in want if w in found]
+    for n in range(0, len(ids), 50):
+        api(f"/Playlists/{playlist}/Items?" + urllib.parse.urlencode({"ids": ",".join(ids[n:n + 50]), "userId": user}), "POST")
+    return len(ids)
+
+
+def worker(root, log, done, owner=None, api=None):
+    """Loads one item after the other, for ever. `root`: function(for a playlist?) -> music folder or None."""
     while True:
-        ident = JOBS.get()
+        key, playlist, user = JOBS.get()
+        ident, _, only = key.partition("/")
         try:
-            n = load(ident, root() or "", owner=owner)
-            text = f"fertig, {n} Titel"
+            paths = load(ident, root(bool(playlist)) or "", owner=owner, only=only or None, flat=bool(playlist))
+            text = f"fertig, {len(paths)} Titel"
             done()
+            if playlist:
+                with LOCK:
+                    STATE[key]["text"] = "kommt in die Playlist"
+                n = add_to_playlist(api, paths, playlist, user)
+                text = f"fertig, {n} Titel in der Playlist" if n == len(paths) else f"geladen, nur {n} von {len(paths)} in der Playlist"
         except Exception as e:  # one broken item must not stop the queue
             text = "Fehler: " + (str(e) if isinstance(e, OSError) and not getattr(e, "filename", None) else type(e).__name__)
         with LOCK:
-            title = STATE[ident]["titel"]
-            STATE[ident] = {"titel": title, "text": text}
+            title = STATE[key]["titel"]
+            STATE[key] = {"titel": title, "text": text}
         log(f"Freie Musik: {title}: {text}")
 
 
 def self_check():
     assert orders_of(None) is None and orders_of({"chromecastVersion": "stable", "../x": "neu|A"}) is None
-    assert orders_of({"abc": "neu|A|B", "x": None}) == {"abc": "wartet|A|B", "x": None} and STATE["abc"]["titel"] and JOBS.get_nowait() == "abc"
+    assert orders_of({"abc": "neu|A|B", "x": None}) == {"abc": "wartet|A|B", "x": None} and STATE["abc"]["titel"] and JOBS.get_nowait()[0] == "abc"
     assert orders_of({"abc": "wartet|A"}) is None and JOBS.empty()
     STATE["abc"]["text"] = "fertig, 2 Titel"
+    pl = "a" * 32
+    assert orders_of({"abc/d 1.ogg": f"neu>{pl}|S"}, "u") == {"abc/d 1.ogg": f"wartet>{pl}|S"} and JOBS.get_nowait() == ("abc/d 1.ogg", pl, "u")
+    sent = []
+    fake = lambda p, *a: sent.append(p) if a else {"Items": [{"Id": "7", "Path": "/x/A - B/01 - S.ogg"}, {"Id": "8", "Path": "/x/C/01 - S.ogg"}]}
+    assert add_to_playlist(fake, [os.path.join("m", "A - B", "01 - S.ogg")], pl, "u", 1, 0) == 1 and "ids=7&" in sent[0] and pl in sent[0]
+    assert cover({"files": [{"name": "a.jpg", "size": "5"}, {"name": "x_front.png", "size": "5"}, {"name": "cover_thumb.jpg"}]}) == "x_front.png"
     assert orders_of({"abc": "wartet|A"}) == {"abc": "fertig, 2 Titel|A"}
     STATE.clear()
     assert orders_of({"abc": "fertig, 2 Titel|A"}) is None  # done stays done after a restart
-    assert orders_of({"abc": "lädt 1/2|A"}) and JOBS.get_nowait() == "abc"
+    assert orders_of({"abc": "lädt 1/2|A"}) and JOBS.get_nowait()[0] == "abc"
     STATE.clear()
     import io
     import tempfile
@@ -232,7 +291,7 @@ def self_check():
     old, SPARE = SPARE, 0
     try:
         with tempfile.TemporaryDirectory() as d:
-            assert load("a1", d, get=lambda u: m, opener=lambda u: io.BytesIO(b"abc")) == 2
+            assert len(load("a1", d, get=lambda u: m, opener=lambda u: io.BytesIO(b"abc"))) == 2
             got = sorted(os.path.relpath(os.path.join(p, f), d).replace(os.sep, "/") for p, _, fs in os.walk(d) for f in fs)
             assert got == ["A B/Live 1/01 - zwei.flac", "A B/Live 1/02 - eins.flac"], got  # nothing leaves the folder
         with tempfile.TemporaryDirectory() as d:

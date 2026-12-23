@@ -3331,7 +3331,7 @@ if __name__ == "__main__":
         MEDIA_STOP.wait()
     threading.Thread(target=heartbeat_loop, name="heartbeat", daemon=True).start()
     threading.Thread(target=freemusic.orders, args=(api, log), daemon=True).start()
-    threading.Thread(target=freemusic.worker, args=(lambda: next(iter(ffconfig.CUR.roots["musik"]), None), log, lambda: api("/Library/Refresh", "POST"), (UID, GID)),
+    threading.Thread(target=freemusic.worker, args=(lambda pl: next(iter((ffconfig.CUR.roots["playlists"] if pl else []) or ffconfig.CUR.roots["musik"]), None), log, lambda: api("/Library/Refresh", "POST"), (UID, GID), api),
                      name="freemusic", daemon=True).start()
     for _what, _flags in GUARDS.items():  # a flag from before the restart: no new conversion until its step has run
         if guard_on(_what) and any(os.path.exists(f) for f in _flags):
