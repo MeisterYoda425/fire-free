@@ -7,6 +7,7 @@ import queue
 import re
 import shutil
 import threading
+import time
 import urllib.parse
 import urllib.request
 
@@ -150,6 +151,42 @@ def state():
         return list(STATE.values())[-12:]
 
 
+def orders_of(prefs):
+    """Takes the orders of one user: {identifier: "neu|title"}. Returns the new values, or None when nothing changed."""
+    new = dict(prefs or {})
+    for k, v in (prefs or {}).items():
+        text, bar, title = str(v).partition("|")
+        if not bar or not ID.fullmatch(k):
+            continue
+        if text == "neu" or k not in STATE and text.startswith(("wartet", "lädt")):  # the second: the service was restarted meanwhile
+            enqueue(k, title[:200])
+        if k in STATE:
+            new[k] = STATE[k]["text"] + "|" + title[:200]
+    return new if new != (prefs or {}) else None
+
+
+def orders(api, log, every=10):
+    """The apps leave orders in the administrators' own display preferences in Jellyfin; its sign-in is the protection. For ever."""
+    bad = ""
+    while True:
+        try:
+            for u in api("/Users"):
+                if (u.get("Policy") or {}).get("IsAdministrator") is not True:
+                    continue
+                path = f"/DisplayPreferences/firefree-musik?userId={u['Id']}&client=firefree"
+                d = api(path)
+                new = orders_of(d.get("CustomPrefs"))
+                if new is not None:
+                    d["CustomPrefs"] = new
+                    api(path, "POST", d)
+            bad = ""
+        except Exception as e:  # Jellyfin restarts now and then
+            if type(e).__name__ != bad:
+                bad = type(e).__name__
+                log(f"Freie Musik: Aufträge nicht lesbar ({bad})")
+        time.sleep(every)
+
+
 def worker(root, log, done, owner=None):
     """Loads one item after the other, for ever. `root`: function -> music folder or None."""
     while True:
@@ -167,6 +204,15 @@ def worker(root, log, done, owner=None):
 
 
 def self_check():
+    assert orders_of(None) is None and orders_of({"chromecastVersion": "stable", "../x": "neu|A"}) is None
+    assert orders_of({"abc": "neu|A|B", "x": None}) == {"abc": "wartet|A|B", "x": None} and STATE["abc"]["titel"] and JOBS.get_nowait() == "abc"
+    assert orders_of({"abc": "wartet|A"}) is None and JOBS.empty()
+    STATE["abc"]["text"] = "fertig, 2 Titel"
+    assert orders_of({"abc": "wartet|A"}) == {"abc": "fertig, 2 Titel|A"}
+    STATE.clear()
+    assert orders_of({"abc": "fertig, 2 Titel|A"}) is None  # done stays done after a restart
+    assert orders_of({"abc": "lädt 1/2|A"}) and JOBS.get_nowait() == "abc"
+    STATE.clear()
     import io
     import tempfile
     ok = {"collection": ["x", "etree"]}
