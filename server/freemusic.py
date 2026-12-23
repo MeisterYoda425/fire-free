@@ -85,6 +85,16 @@ def name(s, spare="Unbekannt"):
     return re.sub(r'[\x00-\x1f\s<>:"/\\|?*]+', " ", str(s)).strip(" .")[:110].strip(" .") or spare
 
 
+def song(f, artist):
+    """Song name; without one the file name, freed of artist and number ("A_-_01_-_Song.ogg" -> "Song")."""
+    if f.get("title"):
+        return f["title"]
+    s = " ".join(os.path.splitext(os.path.basename(f["name"]))[0].replace("_", " ").split())
+    if s.lower().startswith(artist.lower() + " - "):
+        s = s[len(artist) + 3:]
+    return re.sub(r"^\d{1,3}( - |\. ?| )", "", s).strip() or s
+
+
 def cover(m):
     """Name of the item's own front picture, or None."""
     l = [f for f in m.get("files", []) if ext(f) in ("jpg", "jpeg", "png") and "thumb" not in (f.get("name", "") + f.get("format", "")).lower()
@@ -110,7 +120,7 @@ def load(ident, root, get=_json, opener=_open, owner=None, only=None, flat=False
     os.makedirs(folder, exist_ok=True)
     key, paths = ident + ("/" + only if only else ""), []
     for k, (n, f) in enumerate(wanted, 1):
-        title = name(f.get("title") or os.path.splitext(os.path.basename(f["name"]))[0], f"Titel {n}")
+        title = name(song(f, artist), f"Titel {n}")
         out = os.path.join(folder, f"{n:02d} - {title}.{ext(f)}")
         paths.append(out)
         if os.path.exists(out):
@@ -266,6 +276,7 @@ def self_check():
     sent = []
     fake = lambda p, *a: sent.append(p) if a else {"Items": [{"Id": "7", "Path": "/x/A - B/01 - S.ogg"}, {"Id": "8", "Path": "/x/C/01 - S.ogg"}]}
     assert add_to_playlist(fake, [os.path.join("m", "A - B", "01 - S.ogg")], pl, "u", 1, 0) == 1 and "ids=7&" in sent[0] and pl in sent[0]
+    assert song({"name": "d/A_-_01_-_Song.ogg"}, "a") == "Song" and song({"name": "1.ogg", "title": "01 X"}, "a") == "01 X"
     assert cover({"files": [{"name": "a.jpg", "size": "5"}, {"name": "x_front.png", "size": "5"}, {"name": "cover_thumb.jpg"}]}) == "x_front.png"
     assert orders_of({"abc": "wartet|A"}) == {"abc": "fertig, 2 Titel|A"}
     STATE.clear()
