@@ -590,8 +590,8 @@ class Separator:
         self.tf = MdxStft(self.n_fft, self.HOP, self.dim_f)
         self._stft, self._istft = self.tf.stft, self.tf.istft
 
-    def vocals(self, stereo):
-        """stereo: 2 x N float32 at 44.1 kHz -> vocal stem, MONO (mean of both channels), length N.
+    def vocals(self, stereo, both=False):
+        """stereo: 2 x N float32 at 44.1 kHz -> vocal stem, MONO (mean of both channels; both=True: 2 x N), length N.
         Streams chunk by chunk: no padded copy of the song, only the mono result is kept."""
         np = self.np
         n_samples = stereo.shape[1]
@@ -600,7 +600,7 @@ class Separator:
         gen = chunk - 2 * trim
         pad = gen - (n_samples % gen)
         total = trim + n_samples + pad + trim  # length of the virtual padded mix
-        out = np.zeros(n_samples, np.float32)
+        out = np.zeros((2, n_samples) if both else n_samples, np.float32)
         pos = 0
         for i in range(0, total - 2 * trim, gen):
             seg = np.zeros((2, chunk), np.float32)
@@ -610,10 +610,11 @@ class Separator:
                 seg[:, lo - a:hi - a] = stereo[:, lo:hi]
             z = self._stft(seg)[None]
             y = self.sess.run(None, {self.in_name: z})[0][0]
-            part = self._istft(y, chunk)[:, trim:chunk - trim].mean(0)
-            k = min(len(part), n_samples - pos)
+            part = self._istft(y, chunk)[:, trim:chunk - trim]
+            part = part if both else part.mean(0)
+            k = min(part.shape[-1], n_samples - pos)
             if k > 0:
-                out[pos:pos + k] = part[:k]
+                out[..., pos:pos + k] = part[..., :k]
             pos += gen
         return out * np.float32(self.compensate)
 
@@ -1890,9 +1891,65 @@ def self_check():
         assert np.allclose(z[0][:, 0], np.fft.rfft(np.pad(x[0], 256, mode="reflect")[:512] * tf.win).real, atol=1e-3)  # plane 0 = L real
         assert np.allclose(z[3][:, 0], np.fft.rfft(np.pad(x[1], 256, mode="reflect")[:512] * tf.win).imag, atol=1e-3)  # plane 3 = R imag
         print("numpy parts OK")
+        try:
+            _ffmpeg()
+        except SystemExit:
+            print("ffmpeg missing here: karaoke check skipped")
+        else:
+            karaoke_check()
     except ImportError:
         print("numpy missing here: STFT round-trip assert skipped")
     print("self_check OK")
+
+
+def write_instrumental(src, dst, sep):
+    """Karaoke: the song without the voice (mix minus vocal stem) as AAC in <dst>; only a complete file gets the name."""
+    import numpy as np
+    st = load_audio(src, 44100, 2)
+    out = np.clip(st - sep.vocals(st, both=True), -1.0, 1.0).astype(np.float32)
+    tmp = dst + ".part"
+    cmd = [_ffmpeg(), "-v", "error", "-y", "-f", "f32le", "-ar", "44100", "-ac", "2", "-i", "-", "-c:a", "aac", "-b:a", "192k",
+           "-movflags", "+faststart", "-f", "mp4", tmp]
+    try:
+        r = subprocess.run(cmd, input=out.T.tobytes(), capture_output=True)
+        if r.returncode:
+            raise RuntimeError("ffmpeg failed: " + r.stderr.decode("utf8", "replace")[-200:])
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def karaoke_check():
+    """Separator with a fake model session (zero = no voice found, identity = everything is voice) and a real encode."""
+    import tempfile
+    import numpy as np
+    sep = Separator.__new__(Separator)
+    sep.np, sep.dim_t, sep.n_fft, sep.compensate, sep.in_name = np, 32, 7680, 1.0, "x"
+    tf = MdxStft(sep.n_fft, Separator.HOP, 3072)
+    sep._stft, sep._istft = tf.stft, tf.istft
+    t = np.arange(44100 * 2) / 44100.0
+    mix = np.stack([0.4 * np.sin(2 * np.pi * 220 * t), 0.3 * np.sin(2 * np.pi * 330 * t)]).astype(np.float32)
+    sep.sess = type("S", (), {"run": lambda self, o, d: [d["x"]]})()
+    both = sep.vocals(mix, both=True)
+    assert both.shape == mix.shape and np.abs(mix - both)[:, 5000:-5000].max() < 0.01, np.abs(mix - both).max()
+    assert np.array_equal(sep.vocals(mix), both.mean(0).astype(np.float32)) or np.abs(sep.vocals(mix) - both.mean(0)).max() < 1e-6
+    sep.sess = type("Z", (), {"run": lambda self, o, d: [d["x"] * 0]})()
+    with tempfile.TemporaryDirectory() as d:
+        src, dst = os.path.join(d, "in.wav"), os.path.join(d, "out.m4a")
+        subprocess.run([_ffmpeg(), "-v", "error", "-f", "f32le", "-ar", "44100", "-ac", "2", "-i", "-", src], input=mix.T.tobytes(), check=True)
+        write_instrumental(src, dst, sep)
+        got = load_audio(dst, 44100, 2)  # no voice found: the song comes out as it went in
+        assert abs(got.shape[1] - mix.shape[1]) < 4096 and abs(float(np.abs(got).mean()) - float(np.abs(mix).mean())) < 0.02
+        assert sorted(os.listdir(d)) == ["in.wav", "out.m4a"]
+
+
+def cmd_karaoke(a):
+    import ffconfig  # next to this file: the same folder guard as the service
+    ffconfig.guard_from_env()
+    if a.nice and hasattr(os, "nice"):
+        os.nice(a.nice)
+    write_instrumental(a.src, a.dst, Separator(a.model, a.threads))
 
 
 def main():
@@ -1924,6 +1981,12 @@ def main():
     ru.add_argument("--only", help="only songs whose key contains this text")
     ru.add_argument("--stop-file")
     ru.add_argument("--pause-file")
+    ka = sp.add_parser("karaoke", help="one song without the voice")
+    ka.add_argument("--in", dest="src", required=True)
+    ka.add_argument("--out", dest="dst", required=True)
+    ka.add_argument("--model", required=True)
+    ka.add_argument("--threads", type=int, default=4)
+    ka.add_argument("--nice", type=int, default=19)
     sc = sp.add_parser("score")
     sc.add_argument("--out", required=True)
     sc.add_argument("--backup", required=True)
@@ -1937,6 +2000,8 @@ def main():
         cmd_align(a)
     elif a.cmd == "run":
         cmd_run(a)
+    elif a.cmd == "karaoke":
+        cmd_karaoke(a)
     elif a.cmd == "score":
         cmd_score(a)
 

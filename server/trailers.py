@@ -45,6 +45,11 @@ import freemusic  # next to this file (free concerts and albums)
 import lyricsearch  # next to this file (GET /lyrics/search over the .lrc files)
 import mixfind  # next to this file (mix playlists found automatically)
 import watchdog  # next to this file (library counts, conversion lengths)
+import appapi  # next to this file (/api/... for the apps, signed in with the user's Jellyfin token)
+import karaoke  # next to this file (instrumental tracks on request)
+import libcheck  # next to this file (covers, lyrics, duplicates, seasons; read only)
+import platz  # next to this file (biggest films and series; read only)
+import playlog  # next to this file (what ran when, per user)
 
 URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
 KEY = os.environ.get("JELLYFIN_API_KEY", "")
@@ -447,6 +452,36 @@ def settings_view():
              "spaeter": s.get(f[0]) != c.get(f[0])} for f in ffconfig.FEATURES]
 
 
+def playlog_settings(act, key, body):
+    """Who the play log records (administrator, behind the status password)."""
+    if not playlog.PATH[0]:
+        return 503, "Das Hörprotokoll ist nicht bereit.", None
+    try:
+        names = {u["Id"]: u.get("Name") or "" for u in api("/Users")}
+    except Exception:
+        return 502, "Jellyfin antwortet gerade nicht.", None
+    stored, on = playlog.counts(), playlog.chosen()
+    if act == "protokoll_liste":
+        users = [{"id": i, "name": names.get(i, "gelöschter Benutzer"), "an": i in on, "eintraege": stored.get(i, 0)}
+                 for i in dict.fromkeys([*names, *stored, *on])]
+        return 200, "", {"benutzer": users}
+    if not isinstance(key, str) or (key not in names and key not in stored and key not in on):
+        return 404, "unbekannter Benutzer", None
+    name = names.get(key, "gelöschter Benutzer")
+    if act == "protokoll":
+        v = body.get("wert")
+        if v not in ("an", "aus") or (v == "an" and key not in names):
+            return 400, "unbekannte Einstellung", None
+        playlog.choose(key, v == "an")
+        log(f"Einstellungen: Hörprotokoll für einen Benutzer {v}")
+        return 200, f"Hörprotokoll für {name}: {v}.", None
+    if body.get("bestaetigt") is not True:
+        return 428, f"Der Verlauf von {name} wird endgültig gelöscht. Bitte ein zweites Mal bestätigen.", None
+    if not playlog.delete(key):
+        return 409, "Erst den Haken entfernen, dann löschen.", None
+    return 200, f"Verlauf von {name} gelöscht.", None
+
+
 def do_settings(body):
     """POST /einstellungen (same protection as /aktion) -> (HTTP code, text, data)."""
     act, key = (body.get("aktion"), body.get("id")) if isinstance(body, dict) else (None, None)
@@ -466,6 +501,8 @@ def do_settings(body):
             return 409, "Es ist kein Musikordner eingerichtet.", None
         new = freemusic.enqueue(key, body.get("wert") if isinstance(body.get("wert"), str) else "")
         return 200, "Wird geladen und erscheint danach in deiner Musik." if new else "Wird schon geladen.", None
+    if act in ("protokoll_liste", "protokoll", "protokoll_loeschen"):
+        return playlog_settings(act, key, body)
     if act == "ordner_liste":
         s = saved_config()
         return 200, "", {"ordner": ffconfig.list_folders(ffconfig.CUR), "bereiche": [[a, l] for a, l, _t in ffconfig.AREAS] + [["nicht_anfassen", "Nicht anfassen"]],
@@ -891,6 +928,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <div id="mixbox" hidden><h2>Mix-Playlists</h2><div id="mix"></div></div>
 <h2>Prüfungen</h2><div id="checks"></div>
 <h2>Einstellungen</h2><div id="smsg" role="status"></div><div id="set"></div>
+<div id="logusers" hidden><div class="ctl" style="margin-top:28px"><button id="lub" type="button">Hörprotokoll: Benutzer wählen</button></div><div id="lul"></div></div>
 <div id="dirbox" hidden><div class="ctl" style="margin-top:28px"><button id="dirb" type="button">Ordner auswählen</button></div><div id="dirs"></div></div>
 <h2>Geschafft</h2><div id="counts" class="grid"></div>
 <h2>Letzte Ereignisse</h2><div id="events"></div>
@@ -923,13 +961,13 @@ async function post(aktion,id,wert,bestaetigt){
   }catch(e){$('smsg').textContent='Keine Verbindung zum Dienst';return {}}
 }
 // risky: the server answers 428 first, a second click in the page confirms
-async function change(box,aktion,id,wert){
+async function change(box,aktion,id,wert,done){
   const r=await post(aktion,id,wert);
   if(r.code!==428){SET='';tick();return r}
   box.replaceChildren(el('span','tag',r.text));
   const y=el('button',null,'Ja, ändern'),n=el('button',null,'Abbrechen');y.type=n.type='button';
-  y.onclick=async()=>{await post(aktion,id,wert,true);SET='';tick()};
-  n.onclick=()=>{$('smsg').textContent='';SET='';tick()};
+  y.onclick=async()=>{await post(aktion,id,wert,true);SET='';tick();if(done)done()};
+  n.onclick=()=>{$('smsg').textContent='';SET='';tick();if(done)done()};
   box.append(y,n);n.focus();
   return r;
 }
@@ -937,7 +975,7 @@ const WERT={aus:'aus',probelauf:'Probelauf',an:'an'};
 let SET='';
 function settings(d){
   const edit=!!(d.steuerung||{}).aktiv,neu=!!(d.steuerung||{}).einrichten,key=JSON.stringify([edit,neu,d.einstellungen,d.hinweise]);
-  $('dirbox').hidden=!edit;
+  $('dirbox').hidden=$('logusers').hidden=!edit;
   if(SET===key)return;SET=key;
   const s=$('set');s.replaceChildren();
   for(const h of d.hinweise||[]){const r=el('div','ev bad');r.append(el('span',null,h));s.append(r)}
@@ -994,6 +1032,20 @@ async function dirs(){
   }
 }
 $('dirb').onclick=dirs;
+async function users(){
+  const said=$('smsg').textContent,r=await post('protokoll_liste');if(!r.ok)return;
+  $('smsg').textContent=said==='…'?'':said;
+  const box=$('lul');box.replaceChildren(el('div','lab','Mitgeschrieben wird nur für angehakte Benutzer. Jeder sieht nur seinen eigenen Verlauf.'));
+  for(const u of r.daten.benutzer){
+    const row=el('div','ctl'),l=el('label','dir'),i=el('input');i.type='checkbox';i.checked=u.an;
+    l.append(i,el('span',null,u.name),el('span','lab','  '+num(u.eintraege)+' Einträge'));row.append(l);
+    i.onchange=async()=>{await post('protokoll',u.id,i.checked?'an':'aus');users()};
+    if(!u.an&&u.eintraege){const b=el('button',null,'Verlauf löschen');b.type='button';
+      b.onclick=async()=>{const x=await change(row,'protokoll_loeschen',u.id,undefined,users);if(x.code!==428)users()};row.append(b)}
+    box.append(row);
+  }
+}
+$('lub').onclick=users;
 function mixes(d){
   $('mixbox').hidden=!(d.mix||[]).length;const m=$('mix');m.replaceChildren();
   for(const x of d.mix||[]){
@@ -1150,12 +1202,19 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 lim = 20
             self._send(200, "application/json; charset=utf-8", json.dumps(lyricsearch.search(q, lim), ensure_ascii=False))
+        elif path.startswith("/api/"):
+            APP.serve(self, "GET")
         else:
             self._send(404, "text/plain; charset=utf-8", "nicht gefunden")
 
 
+    def do_OPTIONS(self):
+        APP.serve(self, "OPTIONS") if self.path.startswith("/api/") else self._send(404, "text/plain; charset=utf-8", "nicht gefunden")
+
     def do_POST(self):
         self.close_connection = True
+        if self.path.startswith("/api/"):  # own sign-in (Jellyfin), works without the status password
+            return APP.serve(self, "POST")
         reply = lambda code, text, extra=None: self._send(code, "application/json; charset=utf-8", json.dumps({"text": text}, ensure_ascii=False), extra)
         path = self.path.split("?")[0]
         first = path == "/passwort" and setup_open()
@@ -1431,6 +1490,11 @@ def lyrics_hold(p, held, want):
 def lyrics_terminate(wait=8.0):
     """End the child (service stop / restart). SIGTERM first, SIGKILL after `wait`; never raises."""
     LYRICS_STOP.set()
+    end_lyrics_child(wait)
+
+
+def end_lyrics_child(wait=8.0):
+    """End only the running child; the supervisor thread goes on. Never raises."""
     p = LYRICS_PROC[0]
     if p is None:
         return
@@ -1493,6 +1557,11 @@ def lyrics_loop(popen=subprocess.Popen, waitf=None, clock=time.time, first_wait=
             if waitf(600):
                 return
             continue
+        if karaoke_wants():  # one heavy job at a time
+            take_flag(LYRICS_NOW)  # a run follows anyway; the file would end every wait at once
+            if waitf(30):
+                return
+            continue
         mem = mem_available()
         if mem is not None and mem < LYRICS_MIN_MEM:
             log(f"Wortgenaue Texte: Start verschoben, nur {mem / 1024 ** 3:.1f} GB Speicher frei")
@@ -1510,12 +1579,19 @@ def lyrics_loop(popen=subprocess.Popen, waitf=None, clock=time.time, first_wait=
             if waitf(min(3600, 60 * 2 ** fails)):
                 return
             continue
-        held = False
+        held, yielded = False, False
         while LYRICS_PROC[0].poll() is None:
+            if karaoke_wants():  # ended, not stopped: a stopped process keeps the memory karaoke needs; the run resumes
+                log("⏸ Wortgenaue Texte: beendet für ein Karaoke-Lied, geht danach weiter")
+                end_lyrics_child()
+                yielded = True
+                break
             held = lyrics_hold(LYRICS_PROC[0], held, someone_watches())
             if waitf(5) or not ffconfig.CUR.on("wortgenau"):
                 lyrics_terminate()
                 return
+        if yielded:
+            continue
         rc = LYRICS_PROC[0].returncode
         if rc == 0:
             fails = 0
@@ -1605,6 +1681,47 @@ def api_bytes(path):
     auth = f'MediaBrowser Client="Fire Free Trailers", Device="TrueNAS", DeviceId="fire-free-trailers", Version="1.0", Token="{KEY.strip()}"'
     with urllib.request.urlopen(urllib.request.Request(URL + path, headers={"Authorization": auth}), timeout=60) as r:
         return r.read()
+
+
+KARAOKE_MODEL = "Kim_Vocal_2.onnx"
+
+
+def karaoke_setup_problem():
+    if not ffconfig.CUR.on("karaoke"):
+        return "Karaoke ist ausgeschaltet"
+    if not os.path.isfile(os.path.join(LYRIC_HOME, "models", KARAOKE_MODEL)) or not os.path.isdir(os.path.join(LYRIC_HOME, "site", "onnxruntime")):
+        return "Modell ist nicht geladen (Schalter „Modelle für wortgenaue Liedtexte herunterladen“)"
+    return None
+
+
+def karaoke_problem():
+    """Why no instrumental can be made right now, or None."""
+    p = LYRICS_PROC[0]
+    if p is not None and p.poll() is None:
+        return karaoke_setup_problem() or "wortgenaue Texte werden gerade beendet"
+    mem = mem_available()
+    return karaoke_setup_problem() or ("zu wenig Speicher frei" if mem is not None and mem < LYRICS_MIN_MEM else None)
+
+
+def karaoke_wants():
+    """True: the word alignment makes room. Memory is not asked (the alignment child is what may be using it)."""
+    if KARAOKE.running is not None:
+        return True
+    return KARAOKE.next_job() is not None and not karaoke_setup_problem() and not KARAOKE.full() and not someone_watches()
+
+
+def karaoke_command(src, dst):
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lyricsalign.py")
+    return [sys.executable, "-u", script, "karaoke", "--in", src, "--out", dst, "--model", os.path.join(LYRIC_HOME, "models", KARAOKE_MODEL),
+            "--threads", str(LYRICS_THREADS), "--nice", "19"]
+
+
+KARAOKE = karaoke.Karaoke(lambda: os.path.join(LYRIC_HOME, "karaoke"), karaoke_command, lyrics_env, karaoke_problem, someone_watches, log,
+                          float(os.environ.get("KARAOKE_MAX_GB") or 5) * 1e9)
+APP = appapi.Api(lambda: URL, words_item_path,
+                 {"platz": appapi.Report(lambda: platz.build(api), log),
+                  "check": appapi.Report(lambda: libcheck.build(api, ffconfig.CUR.roots["musik"] + ffconfig.CUR.roots["playlists"]), log)},
+                 KARAOKE, lambda key: ffconfig.CUR.on(key))
 
 
 def target_for(item):
@@ -2649,6 +2766,7 @@ def on_term(*_, leave=os._exit):
         mediafix.kill_children()
     finally:
         try:
+            KARAOKE.terminate()
             lyrics_terminate(3)  # the word-alignment child must not outlive the service
         finally:
             try:
@@ -2939,6 +3057,135 @@ def settings_checks(post):
     assert callable(g.get("finalize"))
 
 
+def playlog_settings_check():
+    """The administrator's choice through do_settings(), and the one-heavy-job rule between alignment and karaoke."""
+    import tempfile
+    g = globals()
+    keep = {k: g[k] for k in ("api", "karaoke_wants", "lyrics_ready", "lyrics_env", "mem_available", "someone_watches", "LYRIC_HOME", "LYRICS_NOW", "karaoke_setup_problem")}
+    old, cur = playlog.PATH[0], ffconfig.CUR
+    u = "a" * 32
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            playlog.start(os.path.join(d, "p.db"))
+            g["api"] = lambda path: [{"Id": u, "Name": "Anna"}]
+            listed = lambda: do_settings({"aktion": "protokoll_liste"})[2]["benutzer"]
+            assert listed() == [{"id": u, "name": "Anna", "an": False, "eintraege": 0}]  # nobody at first
+            assert do_settings({"aktion": "protokoll", "id": "b" * 32, "wert": "an"})[0] == 404
+            assert do_settings({"aktion": "protokoll", "id": u, "wert": "an"})[0] == 200 and listed()[0]["an"]
+            playlog.poll([{"Id": "s", "UserId": u, "NowPlayingItem": {"Id": "x", "Type": "Audio"}, "PlayState": {}}], time.time())
+            assert do_settings({"aktion": "protokoll_loeschen", "id": u})[0] == 428
+            assert do_settings({"aktion": "protokoll_loeschen", "id": u, "bestaetigt": True})[0] == 409 and listed()[0]["eintraege"] == 1
+            do_settings({"aktion": "protokoll", "id": u, "wert": "aus"})
+            assert do_settings({"aktion": "protokoll_loeschen", "id": u, "bestaetigt": True})[0] == 200 and listed()[0]["eintraege"] == 0
+
+            # karaoke wants to run while the alignment child runs: the child is ended, the supervisor goes on and waits
+            ended, asked = [], []
+
+            class Child:
+                returncode = None
+
+                def __init__(self, *a, **k): pass
+                def poll(self): return self.returncode
+                def send_signal(self, s): pass
+                def wait(self, t): pass
+                def kill(self): pass
+
+                def terminate(self):
+                    self.returncode = -15
+                    ended.append(1)
+
+            # the real rule, with a queued song
+            g.update(LYRIC_HOME=d, LYRICS_NOW=os.path.join(d, "jetzt"), karaoke_setup_problem=lambda: None, someone_watches=lambda: False)
+            KARAOKE.min_free = 0
+            os.makedirs(os.path.join(d, "karaoke"))
+            KARAOKE.save(os.path.join(d, "karaoke", "queue.json"), [{"id": "c" * 32, "src": "x"}])
+            assert karaoke_wants() is True
+            g["someone_watches"] = lambda: True
+            assert karaoke_wants() is False
+            g["someone_watches"] = lambda: False
+            KARAOKE.retry["c" * 32] = time.time() + 60
+            assert karaoke_wants() is False
+            KARAOKE.retry.clear()
+            os.remove(os.path.join(d, "karaoke", "queue.json"))
+            g["karaoke_wants"] = keep["karaoke_wants"]
+
+            wants = iter([False, True, True])
+            g.update(karaoke_wants=lambda: next(wants), lyrics_ready=lambda: True, lyrics_env=lambda: {}, mem_available=lambda: None,
+                     someone_watches=lambda: False, LYRIC_HOME=d)
+            ffconfig.CUR = type("C", (), {"on": lambda self, k: True})()
+            LYRICS_STOP.clear()
+            lyrics_loop(popen=Child, waitf=lambda s: asked.append(s) or s == 30, first_wait=0, auto=lambda: True)
+            assert ended == [1] and asked[-1] == 30 and not LYRICS_STOP.is_set(), (ended, asked)
+            LYRICS_PROC[0] = type("P", (), {"poll": lambda self: None})()
+            assert karaoke_problem() == "wortgenaue Texte werden gerade beendet"
+        finally:
+            LYRICS_PROC[0], KARAOKE.min_free = None, karaoke.MIN_FREE
+            KARAOKE.retry.clear()
+            g.update(keep)
+            ffconfig.CUR, playlog.PATH[0] = cur, old
+
+
+def api_http_check():
+    """/api/ through the real request handler on a free port, with a fake Jellyfin and no status password."""
+    global APP
+    import io
+    import tempfile
+    real, password = APP, os.environ.pop("STATUS_PASSWORD", None)
+    with tempfile.TemporaryDirectory() as d:
+        song = os.path.join(d, "s.m4a")
+        with open(song, "wb") as f:
+            f.write(b"0123456789")
+
+        class Maker:
+            def done(self, i, s): return True
+            def path(self, i): return song
+            def request(self, i, s, user): return {"status": "wartet"}
+
+        me = lambda req, timeout: io.BytesIO(json.dumps({"Id": "a" * 32, "Type": "Audio", "RunTimeTicks": 10 ** 9}).encode())
+        APP = appapi.Api(lambda: "http://jf", lambda i: song, {}, Maker(), lambda k: True, me)
+        srv = StatusServer(("127.0.0.1", 0), StatusHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        def call(method, path, **headers):
+            headers = {k.replace("_", "-"): v for k, v in headers.items()}
+            req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}{path}", data=b"{}" if method == "POST" else None, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, r.headers, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers, e.read()
+
+        try:
+            one, ok = "/api/karaoke/" + "c" * 32, 'MediaBrowser Token="t"'
+            code, head, _ = call("GET", one + ".m4a")
+            assert code == 401 and head["Access-Control-Allow-Origin"] == "*", code
+            code, head, _ = call("OPTIONS", one)
+            assert code == 204 and "Authorization" in head["Access-Control-Allow-Headers"], code
+            code, _, body = call("POST", one, Authorization=ok)
+            assert (code, json.loads(body)) == (200, {"status": "wartet"}), (code, body)
+            assert call("POST", "/aktion", Authorization=ok)[0] in (401, 403)  # a Jellyfin sign-in opens none of the status page's buttons
+            code, head, body = call("GET", one + ".m4a", Authorization=ok)
+            assert (code, body, head["Content-Type"]) == (200, b"0123456789", "audio/mp4"), (code, body)
+            code, head, body = call("GET", one + ".m4a", Authorization=ok, Range="bytes=2-5")
+            assert (code, body, head["Content-Range"]) == (206, b"2345", "bytes 2-5/10"), (code, body)
+            assert call("GET", one + ".m4a", Authorization=ok, Range="bytes=20-")[0] == 416
+            held = 0
+            while held < 4 and appapi.STREAMS.acquire(timeout=5):  # the answer before may still be closing
+                held += 1
+            try:
+                assert held == 4 and call("GET", one + ".m4a", Authorization=ok)[0] == 503
+                assert call("GET", "/health")[0] == 200  # the port itself stays usable
+            finally:
+                for _ in range(held):
+                    appapi.STREAMS.release()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            APP = real
+            if password is not None:
+                os.environ["STATUS_PASSWORD"] = password
+
+
 def self_check():
     """All module tests, with every feature on and the folders of the existing installation (nothing real is touched)."""
     keep = ffconfig.CUR
@@ -2949,6 +3196,13 @@ def self_check():
         ffconfig.self_check()
         mixfind.self_check()
         freemusic.self_check()
+        playlog.self_check()
+        platz.self_check()
+        libcheck.self_check()
+        karaoke.self_check()
+        appapi.self_check()
+        api_http_check()
+        playlog_settings_check()
         _self_check()
     finally:
         ffconfig.CUR = keep
@@ -3381,6 +3635,13 @@ if __name__ == "__main__":
     threading.Thread(target=freemusic.orders, args=(api, log), daemon=True).start()
     threading.Thread(target=freemusic.worker, args=(lambda pl: next(iter((ffconfig.CUR.roots["playlists"] if pl else []) or ffconfig.CUR.roots["musik"]), None), log, lambda: api("/Library/Refresh", "POST"), (UID, GID), api),
                      name="freemusic", daemon=True).start()
+    try:
+        playlog.start(os.path.join(HOME, "playlog.db"))
+        threading.Thread(target=playlog.loop, args=(lambda: api_raw("/Sessions"), MEDIA_STOP, log, time.time),
+                         name="playlog", daemon=True).start()
+    except Exception as e:  # a full or read-only disk must not stop the rest
+        err("Hörprotokoll", "startet nicht", e)
+    threading.Thread(target=KARAOKE.loop, name="karaoke", daemon=True).start()
     for _what, _flags in GUARDS.items():  # a flag from before the restart: no new conversion until its step has run
         if guard_on(_what) and any(os.path.exists(f) for f in _flags):
             mediafix.want(_what)
@@ -3428,5 +3689,6 @@ if __name__ == "__main__":
             break
         RESTART.clear()  # still converting: it stays the last one (Neustart stays wanted), media_loop wakes us when it is over
     # restart this file for the next run, so an updated script takes effect without restarting the app
+    KARAOKE.terminate()
     lyrics_terminate()  # else the old child runs on next to the one the new process starts
     os.execv(sys.executable, [sys.executable, "-u", os.path.abspath(__file__)])

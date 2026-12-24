@@ -48,6 +48,7 @@ FEATURES = [
      "Playlist-Ordner werden einmal zu Albumordnern und Jellyfin-Playlists."),
     ("mix_erkennen", "Musik", "Mix-Playlists automatisch erkennen", "p", "aus", "probelauf", True,
      "Neue Ordner mit gemischten Songs werden zu Wiedergabelisten. Probelauf: nur vorschlagen und fragen."),
+    ("karaoke", "Musik", "Karaoke-Spuren auf Anfrage", "s", "aus", "an", False, "Trennt auf Wunsch der App die Stimme aus einem Lied; braucht die Modelle für wortgenaue Liedtexte."),
     ("wortgenau", "Musik", "Wortgenaue Liedtexte", "s", "aus", "an", False, "Berechnet Zeiten je Wort (viel Rechenzeit) und trägt sie in die .lrc ein (Symfonium); Originale im Ordner des Dienstes."),
     ("wortgenau_laden", "Musik", "Modelle für wortgenaue Liedtexte herunterladen", "s", "aus", "aus", True,
      "Lädt einmalig etwa 400 MB (Sprachmodell: CC-BY-NC, nur private Nutzung)."),
