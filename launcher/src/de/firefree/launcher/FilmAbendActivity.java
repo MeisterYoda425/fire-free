@@ -6,7 +6,6 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
-import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
@@ -34,8 +33,7 @@ import java.util.Random;
  * trailer softly, like the home hero. OK hands the film back to the home screen (which opens it like any other card, PIN lock included).
  */
 public class FilmAbendActivity extends Activity {
-    static final DecelerateInterpolator EASE = new DecelerateInterpolator(1.6f);
-    static final int INK = 0xFFFFFFFF, INK2 = 0xFFB0B0B0;
+    static final DecelerateInterpolator EASE = Look.EASE;
 
     final Handler ui = new Handler();
     Jf jf;
@@ -58,7 +56,7 @@ public class FilmAbendActivity extends Activity {
     int videoW, videoH;
 
     @Override
-    protected void attachBaseContext(android.content.Context base) { super.attachBaseContext(MainActivity.designScaled(base)); }
+    protected void attachBaseContext(android.content.Context base) { super.attachBaseContext(Look.scaled(base)); }
 
     @Override
     protected void onCreate(Bundle b) {
@@ -70,7 +68,6 @@ public class FilmAbendActivity extends Activity {
         root = new FrameLayout(this);
         root.setBackgroundColor(0xFF000000);
         root.setClipChildren(false);
-        root.addView(Aurora.live(this, android.provider.Settings.Global.getFloat(getContentResolver(), android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f), Aurora.liveSize(this)); // under the film backdrop
         back = new RoundImage(this, 0);
         back.setAlpha(0f);
         root.addView(back, new FrameLayout.LayoutParams(-1, -1));
@@ -79,7 +76,7 @@ public class FilmAbendActivity extends Activity {
         trailerView.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or, ob) -> crop());
         root.addView(trailerView, new FrameLayout.LayoutParams(-1, -1));
         scrim = new View(this);
-        scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[] {0xCC000000, 0xB0000000, 0xE6000000}));
+        scrim.setBackground(Look.fade(GradientDrawable.Orientation.TOP_BOTTOM, 0xCC000000, 0xB0000000, 0xE6000000));
         scrim.setAlpha(0f);
         root.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
         buildSetup();
@@ -108,44 +105,34 @@ public class FilmAbendActivity extends Activity {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setClipChildren(false);
-        TextView t = text(34, INK, false);
-        t.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-        t.setText("Filmabend");
+        TextView t = Look.text(this, "Filmabend", Look.T_PAGE, Look.INK, Look.BOLD);
         col.addView(t, new LinearLayout.LayoutParams(-2, -2));
-        col.addView(label("Wie viel Zeit?", 44));
+        col.addView(label("Wie viel Zeit?", 32));
         col.addView(chipRow(Mood.TIMES, timeChips, true), new LinearLayout.LayoutParams(-1, -2));
-        col.addView(label("Wonach ist dir?", 36));
+        col.addView(label("Wonach ist dir?", 28));
         col.addView(chipRow(Mood.MOODS, moodChips, false), new LinearLayout.LayoutParams(-1, -2));
         go = chip("Los", this::go);
-        LinearLayout.LayoutParams lg = new LinearLayout.LayoutParams(-2, dp(46));
-        lg.topMargin = dp(32);
+        LinearLayout.LayoutParams lg = new LinearLayout.LayoutParams(-2, Look.u(CHIP_H));
+        lg.topMargin = Look.u(28);
         col.addView(go, lg);
-        // the column spans the screen between the 96 dp margins (a wrap_content column took its width from the title and squeezed the chips)
+        // the column spans the screen between the margins (a wrap_content column took its width from the title and squeezed the chips)
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL);
-        lp.setMarginStart(dp(96));
-        lp.setMarginEnd(dp(96));
+        lp.setMarginStart(Look.u(Look.EDGE));
+        lp.setMarginEnd(Look.u(Look.EDGE));
         stageSetup.addView(col, lp);
         root.addView(stageSetup, new FrameLayout.LayoutParams(-1, -1));
     }
 
-    TextView label(String s, int topDp) {
-        TextView l = text(15, INK2, false);
-        l.setLetterSpacing(.04f);
-        l.setText(s);
-        l.setLayoutParams(margins(new LinearLayout.LayoutParams(-2, -2), topDp, 0));
+    TextView label(String s, int top) {
+        TextView l = Look.text(this, s, Look.T_ROW, Look.INK, Look.BOLD);
+        l.setLayoutParams(MainActivity.below(-2, top));
         return l;
-    }
-
-    LinearLayout.LayoutParams margins(LinearLayout.LayoutParams p, int top, int end) {
-        p.topMargin = dp(top);
-        p.setMarginEnd(dp(end));
-        return p;
     }
 
     /** Chips side by side, wrapping onto a second line when the row is full. */
     Flow chipRow(String[] names, List<View> into, boolean isTime) {
-        Flow row = new Flow(this, dp(12), dp(12));
-        row.setPadding(0, dp(14), 0, 0);
+        Flow row = new Flow(this, Look.u(10), Look.u(10));
+        row.setPadding(0, Look.u(12), 0, 0);
         for (int i = 0; i < names.length; i++) {
             int n = i;
             View c = chip(names[i], () -> {
@@ -153,7 +140,7 @@ public class FilmAbendActivity extends Activity {
                 else { mood = n; refreshChips(); go(); }
             });
             into.add(c);
-            row.addView(c, new ViewGroup.LayoutParams(-2, dp(46)));
+            row.addView(c, new ViewGroup.LayoutParams(-2, Look.u(CHIP_H)));
         }
         return row;
     }
@@ -202,30 +189,26 @@ public class FilmAbendActivity extends Activity {
         }
     }
 
-    /** Pill: grey text; chosen = white text on a faint disc; focused = white disc, dark text (like the top bar). */
+    static final int CHIP_H = 38;
+
+    /** Pill like the tabs of the top bar: chosen = soft white disc, focused = white with dark text. */
     View chip(String label, Runnable click) {
-        TextView c = text(17, INK2, false);
+        TextView c = Look.line(this, label, Look.T_BODY, Look.INK_TAB, Look.MEDIUM);
         c.setId(View.generateViewId());
-        c.setText(label);
         c.setGravity(Gravity.CENTER);
-        c.setPadding(dp(22), 0, dp(22), 0);
+        c.setPadding(Look.u(20), 0, Look.u(20), 0);
         c.setFocusable(true);
-        Press.click(c, 1.06f, .95f, click);
-        c.setOnFocusChangeListener((v, has) -> {
-            paintChip((TextView) v, has);
-            v.animate().scaleX(has ? 1.06f : 1f).scaleY(has ? 1.06f : 1f).setDuration(200).setInterpolator(EASE).start();
-        });
+        if (android.os.Build.VERSION.SDK_INT >= 26) c.setDefaultFocusHighlightEnabled(false);
+        Press.click(c, Look.ZOOM, .94f, click);
+        c.setOnFocusChangeListener((v, has) -> { paintChip((TextView) v, has); Look.lift(v, has, Look.ZOOM); });
         paintChip(c, false);
         return c;
     }
 
     void paintChip(TextView c, boolean focus) {
         boolean chosen = c.getTag() != null;
-        GradientDrawable g = new GradientDrawable();
-        g.setCornerRadius(dp(23));
-        g.setColor(focus ? 0xFFFFFFFF : chosen ? 0x2EFFFFFF : 0x12FFFFFF);
-        c.setBackground(g);
-        c.setTextColor(focus ? 0xFF000000 : chosen ? INK : INK2);
+        c.setBackground(Look.box(focus ? Look.INK : chosen ? 0x40FFFFFF : Look.CARD, CHIP_H / 2f));
+        c.setTextColor(focus ? 0xFF000000 : chosen ? Look.INK : Look.INK_TAB);
     }
 
     void refreshChips() {
@@ -242,26 +225,24 @@ public class FilmAbendActivity extends Activity {
     void buildCards() {
         stageCards = new FrameLayout(this);
         stageCards.setVisibility(View.GONE);
-        TextView t = text(30, INK, false);
-        t.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-        t.setText("Heute Abend");
+        TextView t = Look.text(this, "Heute Abend", Look.T_PAGE, Look.INK, Look.BOLD);
         FrameLayout.LayoutParams lt = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-        lt.setMargins(dp(96), dp(44), 0, 0);
+        lt.setMargins(Look.u(Look.EDGE), Look.u(36), 0, 0);
         stageCards.addView(t, lt);
-        note = text(15, INK2, false);
+        note = Look.text(this, "", Look.T_BODY, Look.INK2, Look.REGULAR);
         FrameLayout.LayoutParams ln = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-        ln.setMargins(dp(96), dp(88), 0, 0);
+        ln.setMargins(Look.u(Look.EDGE), Look.u(76), 0, 0);
         stageCards.addView(note, ln);
         again = chip("Neu mischen", this::reshuffle);
-        FrameLayout.LayoutParams la = new FrameLayout.LayoutParams(-2, dp(46), Gravity.TOP | Gravity.END);
-        la.setMargins(0, dp(44), dp(96), 0);
+        FrameLayout.LayoutParams la = new FrameLayout.LayoutParams(-2, Look.u(CHIP_H), Gravity.TOP | Gravity.END);
+        la.setMargins(0, Look.u(36), Look.u(Look.EDGE), 0);
         stageCards.addView(again, la);
         stageCards.setClipChildren(false);
         cardRow = new LinearLayout(this);
-        cardRow.setClipChildren(false); // the focused poster grows 7 %
+        cardRow.setClipChildren(false); // the focused poster grows
         cardRow.setGravity(Gravity.CENTER);
         FrameLayout.LayoutParams lr = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
-        lr.topMargin = dp(80);
+        lr.topMargin = Look.u(36);
         stageCards.addView(cardRow, lr);
         root.addView(stageCards, new FrameLayout.LayoutParams(-1, -1));
     }
@@ -303,50 +284,25 @@ public class FilmAbendActivity extends Activity {
         note.setVisibility(note.getText().length() == 0 ? View.GONE : View.VISIBLE);
         inCards = true;
         if (!again) swap(stageSetup, stageCards);
-        else { stageCards.setAlpha(0f); stageCards.animate().alpha(1f).setDuration(500).setInterpolator(EASE).start(); }
-        View first = cardRow.getChildCount() > 0 ? ((LinearLayout) cardRow.getChildAt(Math.min(1, cardRow.getChildCount() - 1))).getChildAt(0) : this.again;
+        else { stageCards.setAlpha(0f); stageCards.animate().alpha(1f).setDuration(Look.PAGE_MS).setInterpolator(EASE).start(); }
+        View first = cardRow.getChildCount() > 0 ? cardRow.getChildAt(Math.min(1, cardRow.getChildCount() - 1)) : this.again;
         first.requestFocus();
     }
 
     View card(Jf.Item it) {
-        int w = dp(200), h = dp(300); // leaves room for title and meta line on 540 dp
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setClipChildren(false);
-        FrameLayout box = new FrameLayout(this);
-        box.setClipChildren(false);
-        RoundImage poster = new RoundImage(this, dp(10));
-        Img.into(poster, Jf.poster(it, 720));
-        box.addView(poster, new FrameLayout.LayoutParams(-1, -1));
-        GradientDrawable ring = new GradientDrawable();
-        ring.setCornerRadius(dp(10));
-        ring.setColor(0);
-        box.setForeground(ring);
-        box.setFocusable(true);
-        box.setTag(it);
-        box.setContentDescription(it.name);
-        box.setOnFocusChangeListener((v, has) -> {
-            ring.setStroke(has ? dp(2) : 0, 0xFFFFFFFF);
-            v.animate().scaleX(has ? 1.07f : 1f).scaleY(has ? 1.07f : 1f).setDuration(220).setInterpolator(EASE).start();
-            if (has) focused(it);
-        });
-        Press.click(box, 1.07f, .95f, () -> open(it));
-        col.addView(box, new LinearLayout.LayoutParams(w, h));
-        TextView name = text(18, INK, true), meta = text(14, INK2, false);
-        name.setSingleLine(true);
-        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        name.setText(it.name);
         List<String> parts = new ArrayList<>();
         if (it.year > 0) parts.add(String.valueOf(it.year));
-        if (it.runTicks > 0) parts.add(MainActivity.duration(it.runTicks).replace(". ", " ").replace(".", ""));
-        if (it.stars > 0) parts.add("★ " + String.format(java.util.Locale.GERMANY, "%.1f", it.stars));
-        meta.setText(android.text.TextUtils.join("  ·  ", parts));
-        col.addView(name, margins(new LinearLayout.LayoutParams(w, -2), 18, 0));
-        col.addView(meta, margins(new LinearLayout.LayoutParams(w, -2), 3, 0));
-        col.setLayoutParams(margins(new LinearLayout.LayoutParams(-2, -2), 0, 0));
-        ((LinearLayout.LayoutParams) col.getLayoutParams()).setMarginStart(dp(18));
-        ((LinearLayout.LayoutParams) col.getLayoutParams()).setMarginEnd(dp(18));
-        return col;
+        if (it.runTicks > 0) parts.add(MainActivity.duration(it.runTicks));
+        if (it.stars > 0) parts.add(String.format(java.util.Locale.GERMANY, "★ %.1f", it.stars));
+        Tile card = new Tile(this, Look.u(188), Look.u(282), Look.R_CARD).caption(it.name, android.text.TextUtils.join(" · ", parts));
+        Img.into(card.image, Jf.poster(it, 720));
+        ((LinearLayout.LayoutParams) card.getLayoutParams()).setMargins(Look.u(16), 0, Look.u(16), 0);
+        card.setTag(it);
+        card.setContentDescription(it.name);
+        View.OnFocusChangeListener look = card.getOnFocusChangeListener();
+        card.setOnFocusChangeListener((v, has) -> { look.onFocusChange(v, has); if (has) focused(it); });
+        Press.click(card, Look.ZOOM, .94f, () -> open(it));
+        return card;
     }
 
     /** The focused film: its backdrop settles in, a moment later its trailer follows, soft. */
@@ -356,8 +312,8 @@ public class FilmAbendActivity extends Activity {
         stopTrailer();
         Img.into(back, Jf.backdrop(it, 1280));
         back.animate().cancel();
-        back.animate().alpha(1f).setDuration(700).setInterpolator(EASE).start();
-        scrim.animate().alpha(1f).setDuration(700).start();
+        back.animate().alpha(1f).setDuration(Look.PAGE_MS).setInterpolator(EASE).start();
+        scrim.animate().alpha(1f).setDuration(Look.PAGE_MS).start();
         ui.removeCallbacks(startTrailer);
         if (prefs.getBoolean("autoTrailer", true)) ui.postDelayed(startTrailer, 1400);
     }
@@ -430,12 +386,11 @@ public class FilmAbendActivity extends Activity {
     void enter(View stage) {
         stage.setVisibility(View.VISIBLE);
         stage.setAlpha(0f);
-        stage.setTranslationY(dp(10));
-        stage.animate().alpha(1f).translationY(0).setDuration(700).setInterpolator(EASE).start();
+        stage.animate().alpha(1f).setDuration(Look.PAGE_MS).setInterpolator(EASE).start();
     }
 
     void swap(View from, View to) {
-        from.animate().alpha(0f).setDuration(260).withEndAction(() -> from.setVisibility(View.GONE)).start();
+        from.animate().alpha(0f).setDuration(Look.FOCUS_MS).withEndAction(() -> from.setVisibility(View.GONE)).start();
         enter(to);
     }
 
@@ -444,9 +399,9 @@ public class FilmAbendActivity extends Activity {
         inCards = false;
         stopTrailer();
         focusedItem = null;
-        back.animate().alpha(0f).setDuration(500).start();
-        scrim.animate().alpha(0f).setDuration(500).start();
-        stageCards.animate().alpha(0f).setDuration(260).withEndAction(() -> stageCards.setVisibility(View.GONE)).start();
+        back.animate().alpha(0f).setDuration(Look.PAGE_MS).start();
+        scrim.animate().alpha(0f).setDuration(Look.PAGE_MS).start();
+        stageCards.animate().alpha(0f).setDuration(Look.FOCUS_MS).withEndAction(() -> stageCards.setVisibility(View.GONE)).start();
         stageSetup.setVisibility(View.VISIBLE);
         enter(stageSetup);
         moodChips.get(mood).requestFocus();
@@ -460,16 +415,6 @@ public class FilmAbendActivity extends Activity {
         }
         return super.dispatchKeyEvent(e);
     }
-
-    TextView text(int sp, int color, boolean bold) {
-        TextView t = new TextView(this);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        if (bold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        return t;
-    }
-
-    int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
     @Override
     protected void onPause() {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.9
+
+- Rebuilt in the look of the Fire Free Player: full-bleed app tiles without names, the same rows, colors and corners.
+- Smooth transition into the player, with direct entry points for films, series, music, music videos, radio, DJ and search.
+- The Appstore opens again for installing apps; channel keys skip songs; the Home button always returns to the top.
+
 ## 1.0.7
 
 - The own [Fire Free Player](https://github.com/MeisterYoda425/fire-free-app) is the preferred media app: when it is installed, OK on a film or episode opens its title page directly (an explicit choice in the settings stays).

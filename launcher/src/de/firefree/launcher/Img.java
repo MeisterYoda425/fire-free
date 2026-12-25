@@ -16,7 +16,7 @@ import java.util.Comparator;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Image loader: memory LRU + disk cache, RGB_565 decode, 3 worker threads. */
+/** Image loader: memory LRU + disk cache, RGB_565 decode (cards), 3 worker threads. */
 final class Img {
     static final LruCache<String, Bitmap> MEM = new LruCache<String, Bitmap>(Trim.cap(Runtime.getRuntime().maxMemory())) {
         @Override protected int sizeOf(String k, Bitmap b) { return b.getByteCount(); }
@@ -35,47 +35,62 @@ final class Img {
     interface Done { void on(Bitmap b); }
 
     /**
-     * Backdrop with the home screen's dark gradients baked in (left fade for the text, bottom fade for the rows),
-     * so the GPU draws one full-screen layer per frame instead of three. Call off the main thread for big sizes.
+     * Hero backdrop, the same as the player's: cropped to the content (no black bars), with a soft left fade for the text
+     * column, a bottom fade into the black page and a light shade under the header, all baked into one bitmap.
      */
-    static Bitmap scrim(Bitmap src, int w, int h) {
+    static Bitmap heroScrim(Bitmap src, int w, int h) {
         Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         android.graphics.Canvas c = new android.graphics.Canvas(out);
-        android.graphics.Rect r = content(src); // without the black bars some backdrops carry
+        android.graphics.Rect r = content(src);
         float s = Math.max(w / (float) r.width(), h / (float) r.height());
         float dw = r.width() * s, dh = r.height() * s;
-        c.drawBitmap(src, r, new android.graphics.RectF((w - dw) / 2, (h - dh) / 2, (w + dw) / 2, (h + dh) / 2),
+        float top = (h - dh) * .28f; // a little above the middle: faces
+        c.drawBitmap(src, r, new android.graphics.RectF((w - dw) / 2, top, (w + dw) / 2, top + dh),
                 new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
+        // how bright is the picture where the text sits (left half, lower 60 %)? bright art gets a darker scrim
+        long all = 0, end = 0; // end: where the line with year and genres ends, often far brighter than the edge
+        for (int yy = 0; yy < 12; yy++) for (int xx = 0; xx < 16; xx++) {
+            int p = out.getPixel(Math.min(w - 1, (int) (w * .56f * (xx + .5f) / 16f)), Math.min(h - 1, (int) (h * (.4f + .55f * (yy + .5f) / 12f))));
+            int l = (((p >> 16) & 255) * 299 + ((p >> 8) & 255) * 587 + (p & 255) * 114) / 1000;
+            all += l;
+            if (xx >= 8) end += l;
+        }
+        float lum = Math.max(all / (192 * 255f), end / (96 * 255f));
+        float t = Math.max(0f, Math.min(1f, (lum - .18f) / .30f)); // 0 = dark picture, 1 = strongest
         android.graphics.Paint g = new android.graphics.Paint();
         g.setDither(true);
-        // ≥80 % black under the whole text column (left ~55 %), so white/grey text keeps WCAG AA contrast on bright art
-        g.setShader(new android.graphics.LinearGradient(0, 0, w, 0, new int[] {0xF2000000, 0xE0000000, 0x70000000, 0x00000000},
-                new float[] {0f, .5f, .78f, 1f}, android.graphics.Shader.TileMode.CLAMP));
+        // left fade; on bright art it stays dark to the end of the text column and runs out slowly, without an edge
+        g.setShader(new android.graphics.LinearGradient(0, 0, w, 0,
+                new int[] {black(lerp(.55f, .90f, t)), black(lerp(.18f, .78f, t)), black(lerp(0f, .64f, t)), black(lerp(0f, .28f, t)), 0x00000000},
+                new float[] {0f, lerp(.30f, .36f, t), .52f, .70f, .88f}, android.graphics.Shader.TileMode.CLAMP));
         c.drawRect(0, 0, w, h, g);
-        g.setShader(new android.graphics.LinearGradient(0, h, 0, h * .38f, new int[] {0xFF000000, 0xE0000000, 0x00000000}, null,
-                android.graphics.Shader.TileMode.CLAMP));
-        c.drawRect(0, h * .38f, w, h, g);
-        // deep black shade under the top bar (menu, weather, clock), same curve as the trailer's top shade
-        float th = h * TOP_SHADE_DP / 540f;
+        // bottom fade into the black page
+        g.setShader(new android.graphics.LinearGradient(0, h, 0, h * (1f - lerp(.32f, .40f, t)),
+                new int[] {0xFF000000, black(lerp(.55f, .70f, t)), 0x00000000},
+                new float[] {0f, .12f / lerp(.32f, .40f, t), 1f}, android.graphics.Shader.TileMode.CLAMP));
+        c.drawRect(0, h * (1f - lerp(.32f, .40f, t)), w, h, g);
+        float th = h * .16f;
         g.setShader(new android.graphics.LinearGradient(0, 0, 0, th, TOP_SHADE, null, android.graphics.Shader.TileMode.CLAMP));
         c.drawRect(0, 0, w, th, g);
         return out;
     }
 
-    /** Top-bar shade: ~70 % black on the icons' centre line (≈37 dp), gone by 160 dp; evenly spaced, eased stops. */
-    static final int TOP_SHADE_DP = 160;
-    static final int[] TOP_SHADE = {0xE0000000, 0xB0000000, 0x6A000000, 0x28000000, 0x00000000};
+    private static float lerp(float a, float b, float t) { return a + (b - a) * t; }
+    private static int black(float a) { return ((int) (Math.max(0f, Math.min(1f, a)) * 255) << 24); }
+
+    /** Top-bar shade: ~70 % black on the icons' centre line, gone by 160 dp; evenly spaced, eased stops. */
+    static final int[] TOP_SHADE = {0x8C000000, 0x66000000, 0x3A000000, 0x14000000, 0x00000000};
 
     /**
      * The picture without black bars: edge rows/columns are cut while every sampled pixel in them is near black.
-     * At most 30 % per side, so a dark scene is never mistaken for a bar.
+     * At most 12 % per side, so a dark scene is never mistaken for a bar.
      */
     static android.graphics.Rect content(Bitmap b) {
         int w = b.getWidth(), h = b.getHeight(), l = 0, t = 0, r = w, btm = h;
-        while (t < h * .3f && dark(b, t, true)) t++;
-        while (btm > h * .7f && dark(b, btm - 1, true)) btm--;
-        while (l < w * .3f && dark(b, l, false)) l++;
-        while (r > w * .7f && dark(b, r - 1, false)) r--;
+        while (t < h * .12f && dark(b, t, true)) t++;
+        while (btm > h * .88f && dark(b, btm - 1, true)) btm--;
+        while (l < w * .12f && dark(b, l, false)) l++;
+        while (r > w * .88f && dark(b, r - 1, false)) r--;
         return new android.graphics.Rect(l, t, r, btm);
     }
 
@@ -132,6 +147,22 @@ final class Img {
             v.loading = false;
             if (!url.equals(v.getTag()) || !v.released) return;
             if (b != null) v.set(b, v.cur != null); else v.released = false; // no such picture: not asked for again on every scroll step
+        });
+    }
+
+    /** Backdrop with heroScrim, downloaded and baked off the main thread, kept in the memory cache as "<url>|s"; nothing happens without a picture. */
+    static void baked(Context c, Jf.Pic p, Done done) {
+        String k = p.url + "|s";
+        Bitmap hit = MEM.get(k);
+        if (hit != null) { done.on(hit); return; }
+        Context app = c.getApplicationContext();
+        POOL.execute(() -> {
+            Bitmap b = load(app, p.url, true);
+            if (b == null) return;
+            Bitmap out = heroScrim(b, 1280, 720);
+            if (!hidden) MEM.put(k, out);
+            MEM.remove(p.url); // the plain picture is on disk
+            MAIN.post(() -> done.on(out));
         });
     }
 
@@ -196,17 +227,18 @@ final class Img {
         if (hit != null) { done.on(hit); return; }
         Context app = c.getApplicationContext();
         POOL.execute(() -> {
-            Bitmap b = load(app, url);
+            Bitmap b = load(app, url, url.contains("/Images/Logo")); // logos need alpha
             if (b != null && !hidden) MEM.put(url, b);
             MAIN.post(() -> done.on(b));
         });
     }
 
-    static Bitmap load(Context c, String url) {
+    /** full: 32 bit; with 16 bit a dark full-screen picture shows steps. */
+    static Bitmap load(Context c, String url, boolean full) {
         File dir = new File(c.getCacheDir(), "img");
         File f = new File(dir, sha1(url)); // a 32-bit hashCode could map two images to one file
         BitmapFactory.Options o = new BitmapFactory.Options();
-        o.inPreferredConfig = url.contains("/Images/Logo") ? Bitmap.Config.ARGB_8888 : Bitmap.Config.RGB_565; // logos need alpha
+        o.inPreferredConfig = full ? Bitmap.Config.ARGB_8888 : Bitmap.Config.RGB_565;
         if (f.exists()) {
             Bitmap b = BitmapFactory.decodeFile(f.getPath(), o);
             if (b != null) return b;

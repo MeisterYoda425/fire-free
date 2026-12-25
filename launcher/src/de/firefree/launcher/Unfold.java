@@ -1,14 +1,10 @@
 package de.firefree.launcher;
 
 import android.animation.ValueAnimator;
-import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
-import android.graphics.Shader;
-import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -26,10 +22,10 @@ final class Unfold extends LinearLayout {
     private final TextView title;
     private final TextView[] rows = new TextView[7];
     private final Card.Bar bar;
-    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), sheen = new Paint(Paint.ANTI_ALIAS_FLAG), ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), ring = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path shape = new Path(), hole = new Path();
     private final RectF r = new RectF();
-    private View card;
+    private Tile card;
     private LinearLayout items;
     private ValueAnimator anim;
     private boolean left;
@@ -40,18 +36,17 @@ final class Unfold extends LinearLayout {
         super(act);
         a = act;
         setWillNotDraw(false);
-        fill.setColor(0xF20B0D12); // Card's near-black, denser: text sits on it
+        fill.setColor(Look.SHEET_FILL);
         ring.setStyle(Paint.Style.STROKE);
         ring.setColor(0xFFFFFFFF);
-        ring.setStrokeWidth(a.dp(2));
-        sheen.setDither(true);
+        ring.setStrokeWidth(Look.u(Look.RING));
         body = new LinearLayout(act);
         body.setOrientation(VERTICAL);
         body.setGravity(Gravity.CENTER_VERTICAL);
         body.setPadding(a.dp(14), a.dp(8), a.dp(12), a.dp(8));
-        title = line(14, MainActivity.INK, true);
+        title = line(Look.T_BODY, MainActivity.INK, true);
         body.addView(title);
-        for (int i = 0; i < rows.length; i++) body.addView(rows[i] = line(12, i == 0 ? MainActivity.INK : MainActivity.INK2, false));
+        for (int i = 0; i < rows.length; i++) body.addView(rows[i] = line(Look.T_CAPTION, i == 0 ? MainActivity.INK : MainActivity.INK2, false));
         bar = new Card.Bar(act);
         LayoutParams lb = new LayoutParams(-1, a.dp(3));
         lb.topMargin = a.dp(6);
@@ -60,42 +55,39 @@ final class Unfold extends LinearLayout {
     }
 
     private TextView line(int sp, int color, boolean bold) {
-        TextView t = a.text(sp, color, bold);
+        TextView t = Look.text(a, "", sp, color, bold ? Look.BOLD : Look.REGULAR);
         t.setEllipsize(TextUtils.TruncateAt.END);
         LayoutParams lp = new LayoutParams(-1, -2);
-        lp.topMargin = a.dp(2);
+        lp.topMargin = a.dp(3);
         t.setLayoutParams(lp);
         return t;
     }
 
-    boolean isOpen() { return card != null; }
-
-    void open(View card, LinearLayout items, int scrollX, int viewport, CardInfo c, boolean motion) {
+    void open(Tile card, LinearLayout items, int scrollX, int viewport, CardInfo c, boolean motion) {
         close(false);
-        int w = card.getWidth(), h = card.getHeight();
-        float cwNow = w * 1.1f;
+        int w = card.frame.getWidth(), h = card.frame.getHeight(); // the picture; its captions stay below
+        float cwNow = w * Geom.ZOOM;
         int[] at = new int[2];
         items.getLocationOnScreen(at); // screen position of the row's content: scroll included
-        float x = card.getLeft() - w * .05f;
+        float x = card.getLeft() - w * (Geom.ZOOM - 1) / 2;
         // 48 dp from either screen edge, whatever the row's scroll is; no room for the full panel: it gets narrower, never cut off
-        int[] side = Geom.unfoldSide(at[0] + x, cwNow, Math.round(w * (w > h ? 1.2f : w == h ? 1.9f : 1.7f)), a.getResources().getDisplayMetrics().widthPixels, a.dp(48));
+        int[] side = Geom.unfoldSide(at[0] + x, cwNow, Math.round(w * (w > h ? 1.2f : w == h ? 1.9f : 1.7f)), a.getResources().getDisplayMetrics().widthPixels, Look.u(Look.EDGE));
         if (side[1] < a.dp(80)) return; // too little room to read anything: the card stays a card
         this.card = card;
         this.items = items;
         cw = cwNow;
-        radius = a.dp(10) * 1.1f;
+        radius = Look.u(Look.R_CARD) * Geom.ZOOM;
         info = side[1];
         left = side[0] == 1;
-        int pw = Math.round(cw) + info, ph = Math.round(h * 1.1f);
-        sheen.setShader(new LinearGradient(0, 0, 0, ph * .6f, 0x12FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+        int pw = Math.round(cw) + info, ph = Math.round(h * Geom.ZOOM);
         setPadding(left ? 0 : Math.round(cw), 0, left ? Math.round(cw) : 0, 0);
         fill(c, ph);
         measure(MeasureSpec.makeMeasureSpec(pw, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(ph, MeasureSpec.EXACTLY));
-        int px = Math.round(left ? x - info : x), py = Math.round(card.getTop() - h * .05f);
+        int px = Math.round(left ? x - info : x), py = Math.round(card.getTop() - h * (Geom.ZOOM - 1) / 2);
         items.getOverlay().add(this);
         if (getParent() instanceof ViewGroup) ((ViewGroup) getParent()).setClipChildren(false); // the enlarged height sticks out of the row
         layout(px, py, px + pw, py + ph);
-        ((GradientDrawable) card.getForeground()).setStroke(0, 0);
+        ((Look.Ring) card.frame.getForeground()).on(false);
         if (!motion) { step(1); return; }
         step(0);
         anim = ValueAnimator.ofFloat(0f, 1f).setDuration(320);
@@ -126,7 +118,7 @@ final class Unfold extends LinearLayout {
     private void step(float v) {
         f = v;
         body.setAlpha(Math.max(0f, (v - .45f) / .55f));
-        shift((info + card.getWidth() * .05f) * v); // the gap to the neighbour stays 16 dp
+        shift((info + card.getWidth() * (Geom.ZOOM - 1) / 2) * v); // the gap to the neighbour stays the same
         invalidate();
     }
 
@@ -142,7 +134,7 @@ final class Unfold extends LinearLayout {
         if (anim != null) anim.cancel();
         anim = null;
         items.getOverlay().remove(this);
-        if (card.isFocused()) ((GradientDrawable) card.getForeground()).setStroke(a.dp(2), 0xFFFFFFFF);
+        if (card.isFocused()) ((Look.Ring) card.frame.getForeground()).on(true);
         for (int i = 0; i < items.getChildCount(); i++) {
             View n = items.getChildAt(i);
             if (n.getTranslationX() == 0) continue;
@@ -155,7 +147,7 @@ final class Unfold extends LinearLayout {
     }
 
     @Override protected void onDraw(Canvas c) {
-        float w = getWidth(), h = getHeight(), in = a.dp(1);
+        float w = getWidth(), h = getHeight(), in = Look.u(Look.RING) / 2f;
         float vis = cw + info * f, l = left ? w - vis : 0, rr = left ? w : vis; // what is unfolded so far
         hole.reset();
         r.set(left ? w - cw : 0, 0, left ? w : cw, h);
@@ -165,7 +157,6 @@ final class Unfold extends LinearLayout {
         shape.addRoundRect(r, radius, radius, Path.Direction.CW);
         shape.op(hole, Path.Op.DIFFERENCE); // the card itself stays uncovered, also its rounded corners
         c.drawPath(shape, fill);
-        c.drawPath(shape, sheen);
         r.inset(in, in);
         c.drawRoundRect(r, radius - in, radius - in, ring);
     }

@@ -4,20 +4,17 @@ import android.animation.ValueAnimator;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.view.animation.PathInterpolator;
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 
 /**
- * One calm accent colour pair taken from the picture behind the home screen. The nav focus sheen, the underline mark and
- * the Aurora read the current (gliding) values; grey pictures fall back to the brand pair. Main thread only, except pick().
+ * One calm accent colour pair taken from the picture behind the home screen. The quiet screen's
+ * light fields read the current (gliding) values; grey pictures fall back to the brand pair. Main thread only, except pick().
  */
 final class Accent {
     static final int BRAND_A = 0xFF7FB4F5, BRAND_B = 0xFF6FE0CF;
     private static final PathInterpolator EASE = new PathInterpolator(.2f, 0f, 0f, 1f);
     private static final Map<String, int[]> CACHE = new HashMap<>(); // picture key -> {a, b, k}; k 0 = brand (grey picture), 1 = from the picture
-    private static final List<Runnable> LISTENERS = new ArrayList<>();
     private static final int[] BRAND = {BRAND_A, BRAND_B, 0};
 
     /** Current values (change every frame during a glide). k: 0 = brand pair, 1 = fully from the picture. */
@@ -26,8 +23,6 @@ final class Accent {
     static int gen; // bumped on every change, so a view knows when to rebuild its shaders
     private static ValueAnimator anim;
 
-    static void listen(Runnable r) { if (!LISTENERS.contains(r)) LISTENERS.add(r); }
-    static void unlisten(Runnable r) { LISTENERS.remove(r); }
 
     static int[] cached(String key) { synchronized (CACHE) { return CACHE.get(key); } }
 
@@ -80,7 +75,7 @@ final class Accent {
         anim.setInterpolator(EASE);
         anim.addUpdateListener(v -> {
             float f = (float) v.getAnimatedValue();
-            set(BarItem.mix(fa, to[0], f), BarItem.mix(fb, to[1], f), fk + (to[2] - fk) * f);
+            set(Look.mix(fa, to[0], f), Look.mix(fb, to[1], f), fk + (to[2] - fk) * f);
         });
         anim.start();
     }
@@ -90,7 +85,6 @@ final class Accent {
     private static void set(int na, int nb, float nk) {
         a = na; b = nb; k = nk;
         gen++;
-        for (Runnable r : new ArrayList<>(LISTENERS)) r.run();
     }
 
     /** A saturated, deep cousin of an accent colour for light fields on black (pastel turns grey at low alpha). */

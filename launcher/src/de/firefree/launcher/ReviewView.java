@@ -1,8 +1,6 @@
 package de.firefree.launcher;
 
 import android.content.Context;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -43,13 +41,13 @@ final class ReviewView extends FrameLayout {
         stage = new LinearLayout(c);
         stage.setOrientation(LinearLayout.VERTICAL);
         LayoutParams ls = new LayoutParams(-2, -2, Gravity.CENTER_VERTICAL | Gravity.START);
-        ls.setMarginStart(dp(96));
+        ls.setMarginStart(Look.u(Look.EDGE));
         addView(stage, ls);
         dots = new LinearLayout(c);
         LayoutParams ld = new LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
-        ld.setMargins(dp(96), 0, 0, dp(56));
+        ld.setMargins(Look.u(Look.EDGE), 0, 0, Look.u(36));
         addView(dots, ld);
-        text("…", 20, 0xFFB0B0B0, false, stage);
+        text("…", 16, Look.INK2, Look.REGULAR);
         frame.run();
     }
 
@@ -69,13 +67,10 @@ final class ReviewView extends FrameLayout {
         dots.removeAllViews();
         for (int i = 0; i < c.size(); i++) {
             View d = new View(getContext());
-            GradientDrawable g = new GradientDrawable();
-            g.setShape(GradientDrawable.OVAL);
-            g.setColor(0xFFFFFFFF);
-            d.setBackground(g);
-            d.setAlpha(.18f);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(6), dp(6));
-            lp.setMarginEnd(dp(10));
+            d.setBackground(Look.box(Look.INK, 2.5f));
+            d.setAlpha(.3f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Look.u(5), Look.u(5));
+            lp.setMarginEnd(Look.u(6));
             dots.addView(d, lp);
         }
         show(0);
@@ -83,7 +78,7 @@ final class ReviewView extends FrameLayout {
 
     void failed(String msg) {
         stage.removeAllViews();
-        text(msg, 20, 0xFFB0B0B0, false, stage);
+        text(msg, 16, Look.INK2, Look.REGULAR);
     }
 
     void show(int i) {
@@ -95,25 +90,22 @@ final class ReviewView extends FrameLayout {
             if (g != gen || ended) return;
             YearReview.Card c = cards.get(at);
             stage.removeAllViews();
-            TextView k = text(c.kicker, 15, 0xFFB0B0B0, false, stage);
-            k.setLetterSpacing(.12f);
-            TextView h = text(c.head, i == 0 ? 96 : 44, 0xFFFFFFFF, false, stage);
-            h.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-            h.setMaxWidth(dp(640));
-            ((LinearLayout.LayoutParams) h.getLayoutParams()).topMargin = dp(14);
+            text(c.kicker, 16, Look.META, Look.MEDIUM);
+            TextView h = text(c.head, i == 0 ? 88 : 40, Look.INK, Look.BOLD);
+            h.setMaxWidth(Look.u(640));
+            ((LinearLayout.LayoutParams) h.getLayoutParams()).topMargin = Look.u(8);
             for (String l : c.lines) {
-                TextView t = text(l, 20, 0xFFB8B8C0, false, stage);
-                t.setMaxWidth(dp(620));
-                ((LinearLayout.LayoutParams) t.getLayoutParams()).topMargin = dp(12);
+                TextView t = text(l, 18, Look.META, Look.REGULAR);
+                t.setMaxWidth(Look.u(620));
+                ((LinearLayout.LayoutParams) t.getLayoutParams()).topMargin = Look.u(10);
             }
-            for (int d = 0; d < dots.getChildCount(); d++) dots.getChildAt(d).animate().alpha(d == at ? .9f : .18f).setDuration(motion ? 400 : 0).start();
+            for (int d = 0; d < dots.getChildCount(); d++) dots.getChildAt(d).animate().alpha(d == at ? 1f : .3f).setDuration(motion ? Look.PAGE_MS : 0).start();
             if (motion) {
-                stage.setTranslationY(dp(12));
-                stage.animate().alpha(1f).translationY(0).setDuration(900).setInterpolator(EASE).start();
+                stage.animate().alpha(1f).setDuration(Look.PAGE_MS).setInterpolator(EASE).start();
             } else stage.setAlpha(1f);
             if (at < cards.size() - 1) ui.postDelayed(advance, ADVANCE_MS);
         };
-        if (motion && stage.getChildCount() > 0 && stage.getAlpha() > 0f) stage.animate().alpha(0f).setDuration(380).withEndAction(fill).start();
+        if (motion && stage.getChildCount() > 0 && stage.getAlpha() > 0f) stage.animate().alpha(0f).setDuration(Look.FOCUS_MS).withEndAction(fill).start();
         else { stage.setAlpha(0f); fill.run(); }
     }
 
@@ -131,15 +123,10 @@ final class ReviewView extends FrameLayout {
         stage.animate().cancel();
     }
 
-    TextView text(String s, int sp, int color, boolean bold, LinearLayout into) {
-        TextView t = new TextView(getContext());
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        t.setText(s);
+    TextView text(String s, float size, int color, android.graphics.Typeface face) {
+        TextView t = Look.text(getContext(), s, size, color, face);
         t.setLineSpacing(0, 1.2f);
-        into.addView(t, new LinearLayout.LayoutParams(-2, -2));
+        stage.addView(t, new LinearLayout.LayoutParams(-2, -2));
         return t;
     }
-
-    int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 }

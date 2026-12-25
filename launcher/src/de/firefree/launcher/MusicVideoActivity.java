@@ -3,7 +3,6 @@ package de.firefree.launcher;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.graphics.Matrix;
-import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
@@ -47,7 +46,7 @@ public class MusicVideoActivity extends Activity {
     String currentId;
 
     @Override
-    protected void attachBaseContext(android.content.Context base) { super.attachBaseContext(MainActivity.designScaled(base)); }
+    protected void attachBaseContext(android.content.Context base) { super.attachBaseContext(Look.scaled(base)); }
 
     @Override
     protected void onCreate(Bundle b) {
@@ -68,30 +67,25 @@ public class MusicVideoActivity extends Activity {
         root.addOnLayoutChangeListener((v, l, t, r, b2, ol, ot, or, ob) -> { if (r - l != or - ol || b2 - t != ob - ot) fit(); });
         root.addView(view, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         shade = new View(this);
-        shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xC0000000, 0x70000000, 0x00000000}));
+        shade.setBackground(Look.fade(GradientDrawable.Orientation.BOTTOM_TOP, 0xC0000000, 0x70000000, 0x00000000));
         shade.setAlpha(0f);
-        root.addView(shade, new FrameLayout.LayoutParams(-1, dp(240), Gravity.BOTTOM));
+        root.addView(shade, new FrameLayout.LayoutParams(-1, Look.u(230), Gravity.BOTTOM));
         caption = new LinearLayout(this);
         caption.setOrientation(LinearLayout.VERTICAL);
         caption.setAlpha(0f);
-        title = text(30, 0xFFFFFFFF, true);
-        sub = text(18, 0xFFB0B0B0, false);
-        sub.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-        title.setSingleLine(true);
-        sub.setSingleLine(true);
-        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title = Look.line(this, "", Look.T_PAGE, Look.INK, Look.BOLD);
+        sub = Look.line(this, "", 16, Look.META, Look.REGULAR);
         caption.addView(title, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout.LayoutParams ls = new LinearLayout.LayoutParams(-1, -2);
-        ls.topMargin = dp(4);
+        ls.topMargin = Look.u(4);
         caption.addView(sub, ls);
         FrameLayout.LayoutParams lc = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.START);
-        lc.setMargins(dp(56), 0, dp(56), dp(48));
+        lc.setMargins(Look.u(Look.EDGE), 0, Look.u(Look.EDGE), Look.u(Look.EDGE));
         root.addView(caption, lc);
         black = new View(this);
         black.setBackgroundColor(0xFF000000);
         root.addView(black, new FrameLayout.LayoutParams(-1, -1));
-        note = text(18, 0xFFB0B0B0, false);
+        note = Look.text(this, "", 16, Look.INK2, Look.REGULAR);
         note.setAlpha(0f);
         root.addView(note, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
         setContentView(root);
@@ -109,14 +103,6 @@ public class MusicVideoActivity extends Activity {
                 ui.post(() -> end("Keine Verbindung zum Server"));
             }
         }).start();
-    }
-
-    TextView text(int sp, int color, boolean bold) {
-        TextView t = new TextView(this);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        if (bold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        return t;
     }
 
     int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -251,7 +237,7 @@ public class MusicVideoActivity extends Activity {
         ui.removeCallbacks(captionOff);
         String pre = it.artist + " - "; // the server names videos "artist - song"; the artist stands in the line below
         title.setText(it.artist != null && it.name.startsWith(pre) ? it.name.substring(pre.length()) : it.name);
-        sub.setText(it.artist == null ? (it.year > 0 ? String.valueOf(it.year) : "") : it.year > 0 ? it.artist + "  ·  " + it.year : it.artist);
+        sub.setText(it.artist == null ? (it.year > 0 ? String.valueOf(it.year) : "") : it.year > 0 ? it.artist + " · " + it.year : it.artist);
         fade(caption, 1f, 600);
         fade(shade, 1f, 600);
         if (ms > 0) ui.postDelayed(captionOff, ms);
@@ -296,8 +282,8 @@ public class MusicVideoActivity extends Activity {
         if (e.getAction() != KeyEvent.ACTION_DOWN) return k == KeyEvent.KEYCODE_BACK ? onBack(e) : super.dispatchKeyEvent(e);
         if (e.getRepeatCount() > 0) return true;
         switch (k) {
-            case KeyEvent.KEYCODE_DPAD_RIGHT: case KeyEvent.KEYCODE_MEDIA_NEXT: case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD: next(true); return true;
-            case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_MEDIA_PREVIOUS: case KeyEvent.KEYCODE_MEDIA_REWIND: next(false); return true;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: case KeyEvent.KEYCODE_MEDIA_NEXT: case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD: case KeyEvent.KEYCODE_CHANNEL_UP: next(true); return true;
+            case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_MEDIA_PREVIOUS: case KeyEvent.KEYCODE_MEDIA_REWIND: case KeyEvent.KEYCODE_CHANNEL_DOWN: next(false); return true;
             case KeyEvent.KEYCODE_DPAD_CENTER: case KeyEvent.KEYCODE_ENTER: case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: case KeyEvent.KEYCODE_MEDIA_PLAY: case KeyEvent.KEYCODE_MEDIA_PAUSE:
                 togglePause(); return true;
             case KeyEvent.KEYCODE_DPAD_UP: if (!paused) showCaption(items.get(currentId), CAPTION_MS); return true;

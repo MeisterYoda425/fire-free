@@ -101,6 +101,16 @@ final class MusicStage extends FrameLayout {
 
     boolean visible() { return shown; }
 
+    private String session = ""; // what plays the shown song
+
+    void skip(boolean next) {
+        String s = session;
+        a.net.execute(() -> {
+            try { a.jf.skip(s, next); a.ui.postDelayed(poll, 700); }
+            catch (Exception e) { a.ui.post(() -> a.toast("Nicht möglich auf diesem Gerät")); }
+        });
+    }
+
     /** Quiet screen appeared. selfDrive: no shared clock (motion off), so the stage counts its own frames while shown. */
     void start(boolean selfDrive) {
         on = true;
@@ -149,6 +159,7 @@ final class MusicStage extends FrameLayout {
     private void apply(JSONObject s) {
         if (s == null) { show(false); clock.clear(); track = ""; return; }
         JSONObject np = s.optJSONObject("NowPlayingItem"), ps = s.optJSONObject("PlayState");
+        session = s.optString("Id");
         Jf.Item it = Jf.item(np);
         boolean paused = ps != null && ps.optBoolean("IsPaused");
         long age = paused ? 0 : Jf.ageMs(s.optString("LastPlaybackCheckIn"), System.currentTimeMillis() + Jf.serverSkew);

@@ -1,7 +1,6 @@
 package de.firefree.launcher;
 
 import android.content.Context;
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
@@ -42,9 +41,9 @@ final class Aurora extends View {
 
     /** The four field colours (no alpha): the fixed set, blended towards deep cousins of the backdrop accent (Accent.k = 0: exactly the old look). */
     static int[] colors() {
-        int[] col = {Accent.deep(Accent.a), Accent.deep(Accent.b), BarItem.mix(COL[2] | 0xFF000000, Accent.deep(Accent.a), .35f), BarItem.mix(COL[3] | 0xFF000000, Accent.deep(Accent.b), .3f)};
+        int[] col = {Accent.deep(Accent.a), Accent.deep(Accent.b), Look.mix(COL[2] | 0xFF000000, Accent.deep(Accent.a), .35f), Look.mix(COL[3] | 0xFF000000, Accent.deep(Accent.b), .3f)};
         int[] out = new int[F.length];
-        for (int i = 0; i < F.length; i++) out[i] = BarItem.mix(COL[i] | 0xFF000000, col[i], Accent.k) & 0xFFFFFF;
+        for (int i = 0; i < F.length; i++) out[i] = Look.mix(COL[i] | 0xFF000000, col[i], Accent.k) & 0xFFFFFF;
         return out;
     }
 

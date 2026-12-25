@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- the player appears out of Cover: it waits until the card has grown (Cover.MS), counted from the system's window change -->
+<alpha xmlns:android="http://schemas.android.com/apk/res/android" android:fromAlpha="0" android:toAlpha="1"
+    android:startOffset="180" android:duration="200" android:interpolator="@android:interpolator/fast_out_slow_in" />

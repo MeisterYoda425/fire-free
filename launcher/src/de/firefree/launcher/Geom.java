@@ -4,6 +4,9 @@ package de.firefree.launcher;
 final class Geom {
     private Geom() {}
 
+    /** Zoom of a focused card (the player's focus look); Unfold builds its panel around it. */
+    static final float ZOOM = 1.05f;
+
     /** Milliseconds of a press dip (`ms` long, started at `downAt`) still to go at `now`; 0 = done or never started; never above `max`. */
     static long pressLeft(long downAt, long now, int ms, int max) {
         return downAt <= 0 ? 0 : Math.max(0, Math.min(max, ms - (now - downAt)));
@@ -22,7 +25,26 @@ final class Geom {
         return new int[] {l ? 1 : 0, Math.max(0, (int) Math.floor(l ? left : right))};
     }
 
+    /** Row reached from row `at` of `n` by `by` rows: stops at the first and the last; only up from the first leads out (-1). */
+    static int rowAt(int at, int n, int by) { return by > 0 ? Math.min(n - 1, at + by) : at > 0 ? Math.max(0, at + by) : -1; }
+
+    /** {l, t, r, b, radius} on the way from a card (t = 0) to the whole w x h screen (t = 1). */
+    static void grow(float[] from, float w, float h, float t, float[] out) {
+        out[0] = from[0] * (1 - t);
+        out[1] = from[1] * (1 - t);
+        out[2] = from[2] + (w - from[2]) * t;
+        out[3] = from[3] + (h - from[3]) * t;
+        out[4] = from[4] * (1 - t);
+    }
+
     public static void main(String[] a) {
+        assert rowAt(0, 5, 1) == 1 && rowAt(4, 5, 1) == 4 && rowAt(1, 5, -1) == 0 && rowAt(0, 5, -1) == -1;
+        assert rowAt(-1, 5, 3) == 2 && rowAt(3, 5, 3) == 4 && rowAt(2, 5, -3) == 0 && rowAt(0, 5, -3) == -1 && rowAt(-1, 0, 3) == -1;
+        float[] card = {100, 800, 368, 951, 12}, to = new float[5];
+        grow(card, 1920, 1080, 0, to);
+        assert java.util.Arrays.equals(card, to);
+        grow(card, 1920, 1080, 1, to);
+        assert java.util.Arrays.equals(to, new float[] {0, 0, 1920, 1080, 0});
         assert pressLeft(0, 500, 110, 140) == 0;
         assert pressLeft(1000, 1030, 110, 140) == 80;
         assert pressLeft(1000, 1200, 110, 140) == 0;

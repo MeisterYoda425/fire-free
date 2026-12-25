@@ -18,8 +18,12 @@ import android.view.accessibility.AccessibilityEvent;
  */
 public class HomeService extends AccessibilityService {
     static final String AMAZON_HOME = "com.amazon.tv.launcher";
+    static final String STORE = "com.amazon.venezia";
+    static final int STORE_MS = 5000; // a cold start of the store
     static final int LONG_PRESS_MS = 600;
     static volatile long allowAmazonUntil; // set by MainActivity before it opens Amazon's settings menu
+    static volatile long storeUntil; // set by MainActivity when it opens the App Store
+    static volatile boolean store; // the user is in it
 
     static volatile long sleepAt; // wall-clock end of the sleep timer, 0 = off; also in prefs "ui" so it survives a restart
     static HomeService inst;
@@ -53,7 +57,7 @@ public class HomeService extends AccessibilityService {
     };
 
     final Handler h = new Handler();
-    boolean homeDown, longFired;
+    boolean homeDown, longFired, backDown, amazonHome;
 
     final Runnable longPress = () -> {
         longFired = true;
@@ -64,6 +68,12 @@ public class HomeService extends AccessibilityService {
 
     @Override
     public boolean onKeyEvent(KeyEvent e) {
+        if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) { // Amazon's page has nothing behind it: back from the store means back to Fire Free
+            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) backDown = store && amazonHome;
+            if (!backDown) return false;
+            if (e.getAction() == KeyEvent.ACTION_UP) { backDown = false; goHome(this, false); }
+            return true;
+        }
         if (e.getKeyCode() != KeyEvent.KEYCODE_HOME) return false;
         if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
             homeDown = true;
@@ -86,9 +96,10 @@ public class HomeService extends AccessibilityService {
         lastWindow = String.valueOf(e.getPackageName());
         // only the Amazon home screen itself; its settings menu lives in the same package and must stay usable.
         // Amazon opens that menu through its home activity, so Fire Free pauses the bounce briefly when it opens it.
-        if (System.currentTimeMillis() < allowAmazonUntil) return;
-        if (e.getPackageName() != null && AMAZON_HOME.contentEquals(e.getPackageName())
-                && e.getClassName() != null && e.getClassName().toString().contains("HomeActivity"))
+        long now = System.currentTimeMillis();
+        amazonHome = HomeFix.amazonHome(lastWindow, String.valueOf(e.getClassName()));
+        store = HomeFix.inStore(lastWindow, store, now < storeUntil);
+        if (HomeFix.bounce(lastWindow, String.valueOf(e.getClassName()), store, now < allowAmazonUntil))
             goHome(this, !before.startsWith("com.amazon.tv.")); // out of Amazon's own menus: keep the page; from anywhere else only a Home press leads here
     }
 
@@ -97,6 +108,8 @@ public class HomeService extends AccessibilityService {
 
     /** homeKey: a real Home press (close pages, back to start); false: just bouncing off the Amazon home screen. */
     static void goHome(Context c, boolean homeKey) {
+        store = false;
+        storeUntil = 0;
         c.startActivity(new Intent(c, MainActivity.class).putExtra("homeKey", homeKey)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
     }

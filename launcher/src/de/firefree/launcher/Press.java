@@ -54,7 +54,7 @@ final class Press {
         downAt = SystemClock.uptimeMillis();
         isDown = true;
         float s = rest * depth;
-        v.animate().scaleX(s).scaleY(s).setDuration(MS).setInterpolator(EASE).start();
+        Tile.shown(v).animate().scaleX(s).scaleY(s).setDuration(MS).setInterpolator(EASE).start();
     }
 
     /** Key up (or long press taken): the view eases back once the dip is done. */
@@ -76,9 +76,12 @@ final class Press {
     /** Release whatever is held (safety net for an UP that reached another view). */
     static void release() { if (held != null) up(held); }
 
+    /** Scale `v` goes back to; the hero's buttons are chosen by `selected`, not by the focus. */
+    private static float rest(View v) { return v.isFocused() || v.isSelected() ? heldRest : 1f; }
+
     private static void settle(View v) {
-        float s = heldRest != 1f && !v.isFocused() ? 1f : heldRest;
-        v.animate().scaleX(s).scaleY(s).setDuration(MS).setInterpolator(EASE).start();
+        float s = rest(v);
+        Tile.shown(v).animate().scaleX(s).scaleY(s).setDuration(MS).setInterpolator(EASE).start();
     }
 
     /** Runs `a` after `wait` ms (now when 0). A second OK while one is waiting is dropped. */
@@ -103,10 +106,11 @@ final class Press {
         if (pending != null) { H.removeCallbacks(pending); pending = null; }
         if (releasing != null) { H.removeCallbacks(releasing); releasing = null; }
         if (held != null) {
-            held.animate().cancel();
-            float s = heldRest != 1f && !held.isFocused() ? 1f : heldRest;
-            held.setScaleX(s);
-            held.setScaleY(s);
+            View h = Tile.shown(held);
+            float s = rest(held);
+            h.animate().cancel();
+            h.setScaleX(s);
+            h.setScaleY(s);
         }
         held = null;
         isDown = false;

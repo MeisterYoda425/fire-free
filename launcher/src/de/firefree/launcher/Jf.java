@@ -20,7 +20,7 @@ import org.json.JSONObject;
 
 /** Minimal Jellyfin client (API of server 10.9+/12.x). All network calls block: call them off the main thread. */
 final class Jf {
-    static final String FIELDS = "&Fields=Overview,RemoteTrailers,LocalTrailerCount&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1";
+    static final String FIELDS = "&Fields=Overview,Genres,RemoteTrailers,LocalTrailerCount&EnableImageTypes=Primary,Backdrop,Thumb,Logo&ImageTypeLimit=1";
 
     final Context ctx;
     final SharedPreferences prefs;
@@ -191,8 +191,19 @@ final class Jf {
         return new JSONObject[] {album, kids};
     }
     String similar(String id) throws Exception { return http("GET", "/Items/" + id + "/Similar?userId=" + user() + "&Limit=14" + FIELDS, null); }
-    String seasons(String seriesId) throws Exception { return http("GET", "/Shows/" + seriesId + "/Seasons?userId=" + user() + FIELDS, null); }
-    String nextUp(String seriesId) throws Exception { return http("GET", "/Shows/NextUp?userId=" + user() + "&SeriesId=" + seriesId + "&Limit=1" + FIELDS, null); }
+    String seasons(String seriesId) throws Exception { return http("GET", "/Shows/" + seriesId + "/Seasons?userId=" + user() + "&IsMissing=false" + FIELDS, null); }
+    /** The episode to go on with. Jellyfin sorts an OVA without a number first: it only counts when no regular episode is left. */
+    String nextUp(String seriesId) throws Exception {
+        String json = http("GET", "/Shows/NextUp?userId=" + user() + "&SeriesId=" + seriesId + "&Limit=1" + FIELDS, null);
+        JSONObject n = new JSONObject(json).getJSONArray("Items").optJSONObject(0);
+        if (n == null || n.optInt("ParentIndexNumber") > 0 || n.optJSONObject("UserData") != null && n.optJSONObject("UserData").optLong("PlaybackPositionTicks") > 0) return json;
+        org.json.JSONArray all = new JSONObject(http("GET", "/Shows/" + seriesId + "/Episodes?userId=" + user() + "&IsMissing=false" + FIELDS, null)).getJSONArray("Items");
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject e = all.getJSONObject(i), u = e.optJSONObject("UserData");
+            if (e.optInt("ParentIndexNumber") > 0 && (u == null || !u.optBoolean("Played"))) return new JSONObject().put("Items", new org.json.JSONArray().put(e)).toString();
+        }
+        return json;
+    }
     String collection(String setId) throws Exception {
         return http("GET", "/Items?userId=" + user() + "&ParentId=" + setId + "&IncludeItemTypes=Movie&SortBy=PremiereDate,ProductionYear,SortName" + FIELDS, null);
     }
@@ -303,7 +314,7 @@ final class Jf {
     /** Unwatched films with genres and running time, for "Filmabend" (one request, filtered on the TV: genre names differ per library). */
     List<Item> unwatchedMovies() throws Exception {
         return parse(http("GET", "/Items?userId=" + user() + "&IncludeItemTypes=Movie&Recursive=true&Filters=IsUnplayed&SortBy=Random&Limit=600"
-                + FIELDS.replace("RemoteTrailers", "RemoteTrailers,Genres"), null));
+                + FIELDS, null));
     }
 
     /** Synced lyrics of a track as raw JSON, or null (none, or the server answers 404). */
@@ -373,6 +384,8 @@ final class Jf {
             return Math.max(0, Math.min(15_000, serverNowMs - t));
         } catch (Exception e) { return 0; }
     }
+
+    void skip(String sessionId, boolean next) throws Exception { http("POST", "/Sessions/" + sessionId + "/Playing/" + (next ? "NextTrack" : "PreviousTrack"), null); }
 
     void playPause(String sessionId) throws Exception { http("POST", "/Sessions/" + sessionId + "/Playing/PlayPause", null); }
 
@@ -462,7 +475,8 @@ final class Jf {
         boolean isAlbum() { return "MusicAlbum".equals(type); }
         /** Music is square art: album, artist, track. */
         boolean isSquare() { return isAlbum() || "MusicArtist".equals(type) || "Audio".equals(type); }
-        int season, episode, year;
+        int season, episode, year, unplayed; // unplayed: episodes of a series still to see
+        String rating; // age rating as the server sends it
         long runTicks, posTicks;
         double played, stars;
         boolean isPlayed, isFav;
@@ -516,6 +530,7 @@ final class Jf {
         it.overview = o.optString("Overview", "");
         it.caption = o.optString("FfCaption", null);
         it.stars = o.optDouble("CommunityRating", 0);
+        it.rating = o.optString("OfficialRating", "");
         it.season = o.optInt("ParentIndexNumber");
         it.episode = o.optInt("IndexNumber");
         it.year = o.optInt("ProductionYear");
@@ -525,6 +540,7 @@ final class Jf {
             it.played = ud.optDouble("PlayedPercentage", 0);
             it.posTicks = ud.optLong("PlaybackPositionTicks");
             it.isPlayed = ud.optBoolean("Played");
+            it.unplayed = ud.optInt("UnplayedItemCount");
             it.isFav = ud.optBoolean("IsFavorite");
         }
         JSONObject tags = o.optJSONObject("ImageTags");
@@ -584,7 +600,7 @@ final class Jf {
 
     /** Title logo (transparent PNG) of the movie/series, or null. */
     static Pic logo(Item it) {
-        String s = "maxHeight=180&maxWidth=640";
+        String s = "maxHeight=240&maxWidth=770";
         if (it.logoTag != null) return img(it, it.id, "Logo", it.logoTag, s);
         if (it.parentLogoId != null) return img(it, it.parentLogoId, "Logo", it.parentLogoTag, s);
         return null;

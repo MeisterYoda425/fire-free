@@ -61,7 +61,7 @@ final class YearReview {
         List<String> topAlb = top(albums, 5);
         if (!topAlb.isEmpty()) {
             List<String> l = new ArrayList<>();
-            for (String k : topAlb) { String[] a = k.split("\u0001", -1); l.add(a.length > 1 && !a[1].isEmpty() ? a[0] + "  ·  " + a[1] : a[0]); }
+            for (String k : topAlb) { String[] a = k.split("\u0001", -1); l.add(a.length > 1 && !a[1].isEmpty() ? a[0] + " · " + a[1] : a[0]); }
             data.add(new Card("Meistgehörte Alben", l.get(0), l.subList(1, l.size()).toArray(new String[0])));
         }
         List<String> topArt = top(artists, 5);

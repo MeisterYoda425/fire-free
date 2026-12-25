@@ -11,12 +11,12 @@ import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 
 /**
- * Quiet-screen card: a dark translucent surface (no blur), light from the top edge and a faint hairline.
- * Depth comes from light, not from a frame: the hairline is barely there (the owner finds visible rims clunky).
+ * Quiet-screen card: a dark translucent surface (no blur), evenly dark, and a faint hairline lit from above.
+ * The hairline is barely there (the owner finds visible rims clunky).
  */
 final class Card extends Drawable {
     private final float radius, hair;
-    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), sheen = new Paint(Paint.ANTI_ALIAS_FLAG), line = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF r = new RectF();
 
     Card(float radiusPx, float hairPx) {
@@ -25,19 +25,16 @@ final class Card extends Drawable {
         fill.setColor(0x9E0B0D12); // near-black, a touch cool, ~62 %
         line.setStyle(Paint.Style.STROKE);
         line.setStrokeWidth(hairPx);
-        sheen.setDither(true);
         line.setDither(true);
     }
 
     @Override protected void onBoundsChange(Rect b) {
-        sheen.setShader(new LinearGradient(0, b.top, 0, b.top + b.height() * .6f, 0x12FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
         line.setShader(new LinearGradient(0, b.top, 0, b.bottom, 0x24FFFFFF, 0x0AFFFFFF, Shader.TileMode.CLAMP)); // lit from above
     }
 
     @Override public void draw(Canvas c) {
         r.set(getBounds());
         c.drawRoundRect(r, radius, radius, fill);
-        c.drawRoundRect(r, radius, radius, sheen);
         r.inset(hair / 2, hair / 2);
         c.drawRoundRect(r, radius, radius, line);
     }

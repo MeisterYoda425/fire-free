@@ -61,7 +61,7 @@ final class RoundImage extends View {
     }
 
     final Paint empty = new Paint(Paint.ANTI_ALIAS_FLAG);
-    { empty.setColor(MainActivity.TILE); }
+    { empty.setColor(Look.CARD); }
 
     @Override
     protected void onDraw(Canvas c) {

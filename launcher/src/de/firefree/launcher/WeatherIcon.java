@@ -10,8 +10,8 @@ import android.os.SystemClock;
 import android.view.View;
 
 /**
- * Weather symbol of the top bar in the same line language as the nav glyphs (BarItem): 24-unit box drawn at 24 dp,
- * BarItem.STROKE_DP strokes with round caps and joins, one light grey, no fills, no colour, no glow.
+ * Weather symbol of the top bar in the same line language as the the icons in Look: 24-unit box drawn at 24 dp,
+ * STROKE_DP strokes with round caps and joins, one light grey, no fills, no colour, no glow.
  * One calm 8 s loop per condition, driven by a Handler at 10 fps (every step is below a pixel), invalidating only
  * this view; it runs only while setActive(true) and the view is shown, otherwise a still frame.
  */
@@ -19,9 +19,10 @@ final class WeatherIcon extends View {
     static final int CLEAR = 0, PARTLY = 1, CLOUDY = 2, FOG = 3, DRIZZLE = 4, RAIN = 5, SNOW = 6, STORM = 7;
     private static final long FRAME_MS = 100, LOOP_MS = 8000;
     private float glyphDp = 24f, boxDp = 30f;
+    private static final float STROKE_DP = 1.6f;
     private static final int INK = 0xFFC8C8CF; // between an unfocused nav glyph and the selected one
 
-    private int kind = CLOUDY, centreShift = -1;
+    private int kind = CLOUDY;
     private boolean night, active, driven; // driven: someone else's frame clock calls invalidate() (quiet screen)
     private final float d;
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -78,13 +79,10 @@ final class WeatherIcon extends View {
         invalidate();
     }
 
-    /** Baseline-aligned row: the icon's centre sits `px` above the shared baseline (half the clock's digit height). */
-    void setCentreAboveBaseline(int px) { centreShift = px; requestLayout(); }
-
-    @Override public int getBaseline() { return centreShift >= 0 ? getMeasuredHeight() / 2 + centreShift : super.getBaseline(); }
+    WeatherIcon size(float glyph, float box) { glyphDp = glyph; boxDp = box; requestLayout(); return this; }
 
     /** Bigger glyph (same stroke width) whose loop is advanced by the caller's own frame clock. */
-    WeatherIcon sized(float glyph, float box) { glyphDp = glyph; boxDp = box; driven = true; requestLayout(); return this; }
+    WeatherIcon sized(float glyph, float box) { driven = true; return size(glyph, box); }
 
     void setActive(boolean on) {
         if (on == active) return;
@@ -110,12 +108,12 @@ final class WeatherIcon extends View {
         setMeasuredDimension(s, s);
     }
 
-    private float unitStroke; // BarItem.STROKE_DP in box units
+    private float unitStroke; // STROKE_DP in box units
 
     @Override protected void onDraw(Canvas cv) {
         float t = active ? (SystemClock.uptimeMillis() % LOOP_MS) / (float) LOOP_MS : 0.3f;
         float s = glyphDp * d / 24f;
-        unitStroke = BarItem.STROKE_DP * d / s;
+        unitStroke = STROKE_DP * d / s;
         cv.save();
         cv.translate((getWidth() - 24 * s) / 2f, (getHeight() - 24 * s) / 2f);
         cv.scale(s, s);

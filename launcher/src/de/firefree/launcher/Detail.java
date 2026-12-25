@@ -1,10 +1,8 @@
 package de.firefree.launcher;
 
 import android.content.Context;
-import android.graphics.Bitmap;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
-import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
@@ -40,7 +38,7 @@ import org.json.JSONObject;
 
 /**
  * Detail page of a title, an overlay inside the home activity (so the home screen below keeps its state and the focus returns exactly):
- * backdrop, logo, meta, overview, actions, then rows: next episode / seasons, collection, cast, similar titles.
+ * laid out like the player's DetailView: full-screen picture, logo, meta, overview, actions at its foot, then rows: next episode / seasons, collection, cast, similar titles.
  * Everything below the header loads lazily and is cached for a few minutes; the header draws at once from the card's own data.
  * The home activity decides what Play and the flags do (PIN lock, refresh): see Host.
  */
@@ -53,8 +51,7 @@ final class Detail extends FrameLayout {
         float trailerVolume();
     }
 
-    static final DecelerateInterpolator EASE = new DecelerateInterpolator(1.6f);
-    static final int INK = 0xFFFFFFFF, INK2 = 0xFFB0B0B0;
+    static final DecelerateInterpolator EASE = Look.EASE;
     static final ExecutorService POOL = Executors.newFixedThreadPool(3);
     static final Handler MAIN = new Handler(Looper.getMainLooper());
 
@@ -66,7 +63,8 @@ final class Detail extends FrameLayout {
 
     final Jf jf;
     final Host host;
-    final RoundImage back;
+    final ImageView back;
+    final FrameLayout tvBox;
     final TextureView tv;
     final ScrollView scroll;
     final LinearLayout col;
@@ -76,8 +74,9 @@ final class Detail extends FrameLayout {
     int gen, videoW, videoH;
     boolean fav, seen, left;
     MediaPlayer player;
-    TextView meta, overview, playBtn, trailerBtn, favBtn, seenBtn;
-    LinearLayout actions;
+    TextView meta, overview, playText;
+    View playBtn;
+    ImageView trailerBtn, favBtn, seenBtn;
     LinearLayout[] boxes; // next episode, seasons, collection, cast, similar
 
     Detail(Context c, Jf jf, Host host) {
@@ -87,30 +86,31 @@ final class Detail extends FrameLayout {
         setBackgroundColor(0xFF000000);
         setClickable(true);
         setTranslationZ(30);
-        back = new RoundImage(c, 0);
+        back = new ImageView(c); // gradients baked in, leaves with the page
+        back.setScaleType(ImageView.ScaleType.FIT_XY);
         back.setAlpha(0f);
         addView(back, new LayoutParams(-1, -1));
+        tvBox = new FrameLayout(c);
+        tvBox.setAlpha(0f);
         tv = new TextureView(c);
-        tv.setAlpha(0f);
         tv.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> crop());
-        addView(tv, new LayoutParams(-1, -1));
-        View scrim = new View(c);
-        scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[] {0x73000000, 0xA6000000, 0xF5000000}));
-        addView(scrim, new LayoutParams(-1, -1));
-        View side = new View(c);
-        side.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[] {0xE0000000, 0x66000000, 0x00000000}));
-        addView(side, new LayoutParams(-1, -1));
+        tvBox.addView(tv, new LayoutParams(-1, -1));
+        View shade = new View(c); // carries the text over a running trailer
+        shade.setBackground(Look.fade(GradientDrawable.Orientation.TOP_BOTTOM, 0x00000000, 0x59000000, 0xE6000000));
+        tvBox.addView(shade, new LayoutParams(-1, -1));
+        addView(tvBox, new LayoutParams(-1, -1));
         scroll = new ScrollView(c) {
-            @Override public boolean requestChildRectangleOnScreen(View child, android.graphics.Rect rect, boolean immediate) { return false; } // scrolling is ours (calm, smooth)
+            @Override protected int computeScrollDeltaToGetChildRectOnScreen(android.graphics.Rect rect) { return 0; } // scrolling is ours: follow
+            @Override public void requestChildFocus(View child, View focused) { super.requestChildFocus(child, focused); follow(focused); }
         };
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setFocusable(false);
         scroll.setClipChildren(false);
+        scroll.setOnScrollChangeListener((v, x, y, ox, oy) -> { back.setTranslationY(-y); tvBox.setTranslationY(-y); });
         col = new LinearLayout(c);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setClipChildren(false);
-        col.setClipToPadding(false);
-        col.setPadding(dp(64), dp(56), dp(64), dp(120));
+        col.setPadding(0, 0, 0, Look.u(60));
         scroll.addView(col, new ViewGroup.LayoutParams(-1, -2));
         addView(scroll, new LayoutParams(-1, -1));
     }
@@ -123,7 +123,7 @@ final class Detail extends FrameLayout {
         load(seed, false);
         if (host.motion()) {
             setAlpha(0f);
-            animate().alpha(1f).setDuration(380).setInterpolator(EASE).start();
+            animate().alpha(1f).setDuration(Look.PAGE_MS).setInterpolator(EASE).start();
         }
     }
 
@@ -149,15 +149,18 @@ final class Detail extends FrameLayout {
         col.removeAllViews();
         fav = it.isFav;
         seen = it.isPlayed;
-        Img.into(back, Jf.backdrop(it, 1280));
         back.animate().cancel();
-        back.animate().alpha(1f).setDuration(host.motion() ? 700 : 0).setInterpolator(EASE).start();
+        back.setAlpha(0f);
+        Img.baked(getContext(), Jf.backdrop(it, 1280), b -> {
+            if (g != gen) return;
+            back.setImageBitmap(b);
+            back.animate().alpha(1f).setDuration(host.motion() ? Look.PAGE_MS : 0).setInterpolator(EASE).start();
+        });
         buildHeader(it);
         boxes = new LinearLayout[5];
         String[] heads = {null, null, null, "Besetzung", "Ähnlich"};
         for (int i = 0; i < 5; i++) boxes[i] = rowBox(heads[i]);
-        if (host.motion()) { col.setAlpha(0f); col.setTranslationY(dp(10)); col.animate().alpha(1f).translationY(0).setDuration(fade ? 360 : 640).setInterpolator(EASE).start(); }
-        else { col.setAlpha(1f); col.setTranslationY(0); }
+        if (host.motion() && fade) { col.setAlpha(0f); col.animate().alpha(1f).setDuration(Look.PAGE_MS).setInterpolator(EASE).start(); } else col.setAlpha(1f);
         scroll.scrollTo(0, 0);
         playBtn.requestFocus();
         // the full record (people, genres, overview): one request, drawn over the card data
@@ -194,71 +197,84 @@ final class Detail extends FrameLayout {
     // ------------------------------------------------------------------ header
 
     void buildHeader(Jf.Item it) {
-        LinearLayout head = new LinearLayout(getContext());
+        Context c = getContext();
+        LinearLayout head = new LinearLayout(c);
         head.setOrientation(LinearLayout.VERTICAL);
-        head.setMinimumHeight(dp(330));
-        head.setClipChildren(false); // the focused pill grows 6 %: its left corner must not be cut at the head's edge
+        head.setGravity(Gravity.BOTTOM);
+        head.setMinimumHeight(getResources().getDisplayMetrics().heightPixels);
+        head.setClipChildren(false); // zoom and ring of the buttons
         head.setClipToPadding(false);
+        head.setPadding(Look.u(Look.EDGE), Look.u(72), 0, Look.u(64));
+        int w = Look.u(Look.HERO_TEXT_W);
         Jf.Pic logo = Jf.logo(it);
-        TextView title = text(34, INK, false);
-        title.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
-        title.setText(it.isEpisode() && it.series != null ? it.series : it.name);
+        TextView title = Look.text(c, it.isEpisode() && it.series != null ? it.series : it.name, Look.T_HERO, Look.INK, Look.BOLD);
         title.setMaxLines(2);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        head.addView(title, new LinearLayout.LayoutParams(dp(520), -2));
+        head.addView(title, new LinearLayout.LayoutParams(w, -2));
         if (logo != null) {
-            ImageView lg = new ImageView(getContext());
-            lg.setAdjustViewBounds(true);
-            lg.setMaxHeight(dp(110));
-            lg.setMaxWidth(dp(420));
-            lg.setScaleType(ImageView.ScaleType.FIT_START);
+            ImageView lg = new ImageView(c);
+            lg.setScaleType(ImageView.ScaleType.FIT_XY);
             lg.setVisibility(View.GONE);
-            lg.setTag(logo.url);
             head.addView(lg, 0, new LinearLayout.LayoutParams(-2, -2));
-            Img.get(getContext(), logo.url, b -> {
-                if (b == null || !logo.url.equals(lg.getTag())) return;
+            int g = gen;
+            Img.get(c, logo.url, b -> {
+                if (b == null || g != gen) return;
+                float s = Math.min(Look.u(Look.LOGO_W) / (float) b.getWidth(), Look.u(Look.LOGO_H) / (float) b.getHeight());
+                lg.setLayoutParams(new LinearLayout.LayoutParams(Math.round(b.getWidth() * s), Math.round(b.getHeight() * s)));
                 lg.setImageBitmap(b);
                 lg.setVisibility(View.VISIBLE);
                 title.setVisibility(View.GONE);
             });
         }
         if (it.isEpisode()) {
-            TextView ep = text(18, INK, false);
-            ep.setText(it.episodeLabel(" · ") + "  ·  " + it.name);
-            head.addView(ep, margins(new LinearLayout.LayoutParams(dp(520), -2), 8));
+            TextView ep = Look.text(c, it.episodeLabel(" · ") + " · " + it.name, 16, Look.INK, Look.MEDIUM);
+            ep.setMaxLines(2);
+            head.addView(ep, MainActivity.below(w, 10));
         }
-        meta = text(15, INK2, false);
-        meta.setLetterSpacing(.03f);
-        meta.setText(metaOf(it, null));
-        head.addView(meta, margins(new LinearLayout.LayoutParams(-2, -2), 12));
-        overview = text(16, 0xFFD0D0D6, false);
-        overview.setLineSpacing(0, 1.3f);
-        overview.setMaxLines(5);
+        meta = Look.line(c, metaOf(it), Look.T_META, Look.META, Look.REGULAR);
+        head.addView(meta, MainActivity.below(w, 10));
+        overview = Look.text(c, it.overview == null ? "" : it.overview, Look.T_BODY, Look.BODY, Look.REGULAR);
+        overview.setLineSpacing(0, 1.45f);
+        overview.setMaxLines(4);
         overview.setEllipsize(TextUtils.TruncateAt.END);
-        overview.setText(it.overview == null ? "" : it.overview);
-        head.addView(overview, margins(new LinearLayout.LayoutParams(dp(540), -2), 16));
-        actions = new LinearLayout(getContext());
+        head.addView(overview, MainActivity.below(w, 8));
+        LinearLayout actions = new LinearLayout(c);
         actions.setClipChildren(false);
-        playBtn = pill(it.posTicks > 0 && !it.isPlayed ? "Weiterschauen" : "Abspielen", true, () -> host.play(playTarget()));
-        trailerBtn = pill("Trailer", false, this::trailer);
+        playText = Look.text(c, "", Look.T_BODY, 0xFF000000, Look.BOLD);
+        playText.setGravity(Gravity.CENTER);
+        playText.setPadding(Look.u(28), 0, Look.u(28), 0);
+        playText.setCompoundDrawablesWithIntrinsicBounds(new Look.Icon(Look.Icon.PLAY, Look.u(16), 0xFF000000), null, null, null);
+        playText.setCompoundDrawablePadding(Look.u(8));
+        playText.setBackground(Look.box(Look.INK, Look.CTA / 2f));
+        playBtn = playText;
+        Look.focus(playBtn, Look.CTA / 2f, Look.ZOOM);
+        Press.click(playBtn, Look.ZOOM, .94f, () -> host.play(playTarget()));
+        playLabel(it.posTicks > 0 && !it.isPlayed);
+        actions.addView(playBtn, new LinearLayout.LayoutParams(-2, Look.u(Look.CTA)));
+        favBtn = roundButton(actions, Look.Icon.HEART, this::toggleFav);
+        seenBtn = roundButton(actions, Look.Icon.CHECK, this::toggleSeen);
+        trailerBtn = roundButton(actions, Look.Icon.TRAILER, this::trailer);
+        trailerBtn.setContentDescription("Trailer");
         trailerBtn.setVisibility(it.localTrailers > 0 || it.remoteTrailer != null ? View.VISIBLE : View.GONE);
-        favBtn = pill(fav ? "Gemerkt" : "Merken", false, this::toggleFav);
-        seenBtn = pill(seen ? "Gesehen" : "Als gesehen", false, this::toggleSeen);
-        for (View b : new View[] {playBtn, trailerBtn, favBtn, seenBtn}) actions.addView(b, margins(new LinearLayout.LayoutParams(-2, dp(46)), 0, 12));
-        head.addView(actions, margins(new LinearLayout.LayoutParams(-2, -2), 24));
+        favState(fav);
+        seenState(seen);
+        head.addView(actions, MainActivity.below(-2, 18));
         col.addView(head, new LinearLayout.LayoutParams(-1, -2));
     }
 
+    void playLabel(boolean begun) { playText.setText(begun ? "Fortsetzen" : "Abspielen"); }
+
     Jf.Item playTarget() { return "Series".equals(cur.type) && nextEp != null ? nextEp : cur; }
 
-    String metaOf(Jf.Item it, String rating) {
+    CharSequence metaOf(Jf.Item it) {
         List<String> p = new ArrayList<>();
+        String fsk = CardInfo.fsk(it.rating == null ? "" : it.rating);
         if (it.year > 0) p.add(String.valueOf(it.year));
+        if (!fsk.isEmpty()) p.add("\u0001" + fsk);
         if (it.runTicks > 0) p.add(MainActivity.duration(it.runTicks));
-        if (it.stars > 0) p.add("★ " + String.format(java.util.Locale.GERMANY, "%.1f", it.stars));
-        if (rating != null && !rating.isEmpty()) p.add(rating);
-        for (int i = 0; i < it.genres.size() && i < 3; i++) p.add(it.genres.get(i));
-        return TextUtils.join("  ·  ", p);
+        if (it.stars > 0) p.add(String.format(java.util.Locale.GERMANY, "★ %.1f", it.stars));
+        p.addAll(it.genres.subList(0, Math.min(3, it.genres.size())));
+        return Look.meta(p);
     }
 
     void applyFull(String json) {
@@ -274,7 +290,8 @@ final class Detail extends FrameLayout {
             c.genres.addAll(f.genres);
             if (f.runTicks > 0) c.runTicks = f.runTicks;
             if (f.stars > 0) c.stars = f.stars;
-            meta.setText(metaOf(c, o.optString("OfficialRating")));
+            c.rating = f.rating;
+            meta.setText(metaOf(c));
             c.localTrailers = f.localTrailers;
             c.remoteTrailer = f.remoteTrailer;
             c.posTicks = f.posTicks;
@@ -282,9 +299,9 @@ final class Detail extends FrameLayout {
             c.isFav = f.isFav;
             fav = f.isFav;
             seen = f.isPlayed;
-            favBtn.setText(fav ? "Gemerkt" : "Merken");
-            seenBtn.setText(seen ? "Gesehen" : "Als gesehen");
-            playBtn.setText(c.posTicks > 0 && !c.isPlayed ? "Weiterschauen" : "Abspielen");
+            favState(fav);
+            seenState(seen);
+            playLabel(c.posTicks > 0 && !c.isPlayed);
             trailerBtn.setVisibility(c.localTrailers > 0 || c.remoteTrailer != null ? View.VISIBLE : View.GONE);
             JSONArray pe = o.optJSONArray("People");
             if (pe != null && pe.length() > 0) fillCast(pe);
@@ -301,7 +318,7 @@ final class Detail extends FrameLayout {
         row.addView(still(nextEp));
         b.addView(scrollRow(row));
         reveal(b);
-        if ("Series".equals(cur.type)) playBtn.setText(nextEp.season > 1 || nextEp.episode > 1 ? "Weiterschauen" : "Abspielen");
+        if ("Series".equals(cur.type)) playLabel(nextEp.season > 1 || nextEp.episode > 1 || nextEp.posTicks > 0);
     }
 
     void fillSeasons(List<Jf.Item> seasons) {
@@ -309,7 +326,7 @@ final class Detail extends FrameLayout {
         LinearLayout b = boxes[1];
         TextView h = heading("Staffeln");
         LinearLayout row = new LinearLayout(getContext());
-        for (Jf.Item s : seasons) row.addView(poster(s, 104, 156, s.name, () -> host.play(s)));
+        for (Jf.Item s : seasons) row.addView(poster(s, () -> host.play(s)));
         b.addView(h);
         b.addView(scrollRow(row));
         reveal(b);
@@ -321,7 +338,7 @@ final class Detail extends FrameLayout {
         b.removeAllViews();
         b.addView(heading(name));
         LinearLayout row = new LinearLayout(getContext());
-        for (Jf.Item f : films) row.addView(poster(f, 104, 156, f.name, () -> goTo(f)));
+        for (Jf.Item f : films) row.addView(poster(f, () -> goTo(f)));
         b.addView(scrollRow(row));
         reveal(b);
     }
@@ -334,7 +351,6 @@ final class Detail extends FrameLayout {
             JSONObject p = people.optJSONObject(i);
             if (p == null || !"Actor".equals(p.optString("Type", "Actor")) && !"GuestStar".equals(p.optString("Type"))) continue;
             View pv = person(p);
-            if (row.getChildCount() == 0) ((LinearLayout.LayoutParams) pv.getLayoutParams()).setMarginStart(-dp(12)); // 104 dp column, 80 dp circle: first circle's edge on the label's edge
             row.addView(pv);
             n++;
         }
@@ -347,7 +363,7 @@ final class Detail extends FrameLayout {
         if (items.isEmpty()) return;
         LinearLayout b = boxes[4];
         LinearLayout row = new LinearLayout(getContext());
-        for (Jf.Item s : items) row.addView(poster(s, 104, 156, s.name, () -> goTo(s)));
+        for (Jf.Item s : items) row.addView(poster(s, () -> goTo(s)));
         b.addView(scrollRow(row));
         reveal(b);
     }
@@ -361,10 +377,10 @@ final class Detail extends FrameLayout {
 
     void toggleFav() {
         String id = cur.isEpisode() && cur.seriesId != null ? cur.seriesId : cur.id;
-        flag("/UserFavoriteItems/", id, fav, now -> { fav = now; cur.isFav = now; favBtn.setText(now ? "Gemerkt" : "Merken"); });
+        flag("/UserFavoriteItems/", id, fav, now -> { fav = now; cur.isFav = now; favState(now); });
     }
 
-    void toggleSeen() { flag("/UserPlayedItems/", cur.id, seen, now -> { seen = now; cur.isPlayed = now; seenBtn.setText(now ? "Gesehen" : "Als gesehen"); }); }
+    void toggleSeen() { flag("/UserPlayedItems/", cur.id, seen, now -> { seen = now; cur.isPlayed = now; seenState(now); }); }
 
     void flag(String path, String id, boolean was, Consumer<Boolean> apply) {
         boolean now = !was;
@@ -417,7 +433,7 @@ final class Detail extends FrameLayout {
             p.setOnCompletionListener(x -> { if (x == player) stopTrailer(); });
             p.setOnInfoListener((x, what, extra) -> {
                 if (what != MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START || x != player) return false;
-                tv.animate().alpha(1f).setDuration(900).setInterpolator(EASE).start();
+                tvBox.animate().alpha(1f).setDuration(900).setInterpolator(EASE).start();
                 float vol = Math.max(host.trailerVolume(), .3f);
                 try { x.setVolume(vol, vol); } catch (IllegalStateException ignored) {}
                 return true;
@@ -432,8 +448,8 @@ final class Detail extends FrameLayout {
     void stopTrailer() {
         MediaPlayer p = player;
         player = null;
-        tv.animate().cancel();
-        tv.setAlpha(0f);
+        tvBox.animate().cancel();
+        tvBox.setAlpha(0f);
         if (p != null) try { p.release(); } catch (Exception ignored) {}
     }
 
@@ -454,7 +470,7 @@ final class Detail extends FrameLayout {
         b.setClipChildren(false);
         if (head != null) b.addView(heading(head));
         b.setVisibility(View.GONE);
-        col.addView(b, margins(new LinearLayout.LayoutParams(-1, -2), 20));
+        col.addView(b, new LinearLayout.LayoutParams(-1, -2));
         rowBoxes.add(b);
         return b;
     }
@@ -462,153 +478,86 @@ final class Detail extends FrameLayout {
     void reveal(LinearLayout b) {
         if (b.getVisibility() == View.VISIBLE) return;
         b.setVisibility(View.VISIBLE);
-        if (host.motion()) { b.setAlpha(0f); b.animate().alpha(1f).setDuration(500).setInterpolator(EASE).start(); }
+        if (host.motion()) { b.setAlpha(0f); b.animate().alpha(1f).setDuration(Look.PAGE_MS).setInterpolator(EASE).start(); }
     }
 
     TextView heading(String s) {
-        TextView h = text(15, INK2, false);
-        h.setLetterSpacing(.04f);
-        h.setText(s);
-        h.setPadding(0, 0, 0, dp(10));
+        TextView h = Look.text(getContext(), s, Look.T_ROW, Look.INK, Look.BOLD);
+        h.setPadding(Look.u(Look.EDGE), 0, 0, 0);
         return h;
     }
 
     HorizontalScrollView scrollRow(LinearLayout row) {
-        HorizontalScrollView hs = new HorizontalScrollView(getContext());
+        HorizontalScrollView hs = new MainActivity.FocusRow(getContext());
         hs.setHorizontalScrollBarEnabled(false);
         hs.setFocusable(false);
         hs.setClipChildren(false);
         hs.setClipToPadding(false);
-        hs.setPadding(0, dp(10), dp(8), dp(14)); // first card's visible edge = the label's edge (a zoomed card grows into the page margin, nothing clips it)
+        hs.setPadding(Look.u(Look.EDGE), Look.u(Look.ROW_TOP), Look.u(Look.EDGE), Look.u(Look.ROW_BOTTOM));
         row.setClipChildren(false);
         hs.addView(row);
         return hs;
     }
 
-    /** Poster card with name below: ring and a slight lift on focus. */
-    View poster(Jf.Item it, int wDp, int hDp, String name, Runnable click) {
-        LinearLayout c = new LinearLayout(getContext());
-        c.setOrientation(LinearLayout.VERTICAL);
-        FrameLayout box = new FrameLayout(getContext());
-        RoundImage img = new RoundImage(getContext(), dp(10));
-        Img.into(img, Jf.poster(it, 360));
-        box.addView(img, new LayoutParams(-1, -1));
-        ring(box, 10);
-        Press.click(box, 1.06f, .95f, click);
-        box.setContentDescription(name);
-        c.addView(box, new LinearLayout.LayoutParams(dp(wDp), dp(hDp)));
-        TextView t = text(12, INK2, false);
-        t.setSingleLine(true);
-        t.setEllipsize(TextUtils.TruncateAt.END);
-        t.setText(name);
-        c.addView(t, margins(new LinearLayout.LayoutParams(dp(wDp), -2), 8));
-        c.setLayoutParams(margins(new LinearLayout.LayoutParams(-2, -2), 0, 14));
+    View poster(Jf.Item it, Runnable click) {
+        Tile c = new Tile(getContext(), Look.u(Look.POSTER_W), Look.u(Look.POSTER_H), Look.R_CARD).caption(it.name, it.year > 0 ? String.valueOf(it.year) : null);
+        Img.into(c.image, Jf.poster(it, 360));
+        c.setContentDescription(it.name);
+        Press.click(c, Look.ZOOM, .94f, click);
         return c;
     }
 
-    /** The next episode: wide still with "S1 · E3" and the title. */
+    /** The next episode: wide still with its name and "S1 · E3". */
     View still(Jf.Item ep) {
-        LinearLayout c = new LinearLayout(getContext());
-        c.setOrientation(LinearLayout.VERTICAL);
-        FrameLayout box = new FrameLayout(getContext());
-        RoundImage img = new RoundImage(getContext(), dp(10));
-        Img.into(img, Jf.img(ep, ep.id, "Primary", ep.primaryTag, "maxWidth=640"));
-        box.addView(img, new LayoutParams(-1, -1));
-        ring(box, 10);
-        Press.click(box, 1.06f, .95f, () -> host.play(ep));
-        box.setContentDescription(ep.name);
-        c.addView(box, new LinearLayout.LayoutParams(dp(220), dp(124)));
-        TextView t = text(13, INK, false);
-        t.setSingleLine(true);
-        t.setEllipsize(TextUtils.TruncateAt.END);
-        t.setText(ep.episodeLabel(" · ") + "  " + ep.name);
-        c.addView(t, margins(new LinearLayout.LayoutParams(dp(220), -2), 8));
-        c.setLayoutParams(margins(new LinearLayout.LayoutParams(-2, -2), 0, 14));
+        Tile c = new Tile(getContext(), Look.u(Look.WIDE_W), Look.u(Look.WIDE_H), Look.R_CARD)
+                .caption(ep.name, ep.episodeLabel(" · ") + (ep.posTicks > 0 && ep.runTicks > ep.posTicks ? " · " + MainActivity.remaining(ep) : ""));
+        Img.into(c.image, Jf.img(ep, ep.id, "Primary", ep.primaryTag, "maxWidth=400"));
+        if (ep.played > 0) c.progress((float) ep.played / 100);
+        c.setContentDescription(ep.name);
+        Press.click(c, Look.ZOOM, .94f, () -> host.play(ep));
         return c;
     }
 
     View person(JSONObject p) {
-        LinearLayout c = new LinearLayout(getContext());
-        c.setOrientation(LinearLayout.VERTICAL);
-        c.setGravity(Gravity.CENTER_HORIZONTAL);
-        FrameLayout box = new FrameLayout(getContext());
-        RoundImage img = new RoundImage(getContext(), dp(40));
+        int d = Look.u(90);
+        Tile c = new Tile(getContext(), d, d, 45).caption(p.optString("Name"), p.optString("Role"));
+        for (int i = 1; i < c.getChildCount(); i++) ((TextView) c.getChildAt(i)).setGravity(Gravity.CENTER);
         String tag = p.optString("PrimaryImageTag", "");
-        if (!tag.isEmpty()) Img.into(img, new Jf.Pic(Jf.base + "/Items/" + p.optString("Id") + "/Images/Primary?maxHeight=240&quality=80&tag=" + tag, null));
-        box.addView(img, new LayoutParams(-1, -1));
-        ring(box, 40);
-        box.setContentDescription(p.optString("Name"));
-        c.addView(box, new LinearLayout.LayoutParams(dp(80), dp(80)));
-        TextView n = text(13, INK, false), r = text(12, INK2, false);
-        for (TextView t : new TextView[] {n, r}) { t.setSingleLine(true); t.setEllipsize(TextUtils.TruncateAt.END); t.setGravity(Gravity.CENTER); }
-        n.setText(p.optString("Name"));
-        r.setText(p.optString("Role"));
-        c.addView(n, margins(new LinearLayout.LayoutParams(dp(104), -2), 8));
-        c.addView(r, new LinearLayout.LayoutParams(dp(104), -2));
-        c.setLayoutParams(margins(new LinearLayout.LayoutParams(-2, -2), 0, 10));
+        if (!tag.isEmpty()) Img.into(c.image, new Jf.Pic(Jf.base + "/Items/" + p.optString("Id") + "/Images/Primary?maxHeight=240&quality=80&tag=" + tag, null));
+        c.setContentDescription(p.optString("Name"));
         return c;
     }
 
-    /** Focus ring + lift; also scrolls the page so the focused row sits calmly near the top. */
-    void ring(FrameLayout box, int radiusDp) {
-        GradientDrawable ring = new GradientDrawable();
-        ring.setCornerRadius(dp(radiusDp));
-        ring.setColor(0);
-        box.setForeground(ring);
-        box.setFocusable(true);
-        box.setOnFocusChangeListener((v, has) -> {
-            ring.setStroke(has ? dp(2) : 0, 0xFFFFFFFF);
-            v.animate().scaleX(has ? 1.06f : 1f).scaleY(has ? 1.06f : 1f).setDuration(host.motion() ? 200 : 0).setInterpolator(EASE).start();
-            if (has) follow(v);
-        });
-    }
-
+    /** The head shows whole; a row rests at the same height as on the home screen. */
     void follow(View v) {
         View x = v;
         while (x.getParent() != null && x.getParent() != col) { if (!(x.getParent() instanceof View)) return; x = (View) x.getParent(); }
         if (x.getParent() != col) return;
-        int y = x == col.getChildAt(0) ? 0 : Math.max(0, x.getTop() - dp(96));
+        int y = x == col.getChildAt(0) ? 0 : Math.max(0, x.getTop() - Look.u(Look.ANCHOR));
+        if (y > 0 && player != null) stopTrailer(); // out of sight: no sound either
         if (host.motion()) scroll.smoothScrollTo(0, y); else scroll.scrollTo(0, y);
     }
 
-    /** Pill: grey text; primary = faint disc; focused = white disc, dark text (like the top bar). */
-    TextView pill(String label, boolean primary, Runnable click) {
-        TextView c = text(17, INK2, false);
-        c.setText(label);
-        c.setGravity(Gravity.CENTER);
-        c.setPadding(dp(22), 0, dp(22), 0);
-        c.setFocusable(true);
-        c.setTag(primary ? "x" : null);
-        Press.click(c, 1.06f, .95f, click);
-        c.setOnFocusChangeListener((v, has) -> {
-            paint((TextView) v, has);
-            v.animate().scaleX(has ? 1.06f : 1f).scaleY(has ? 1.06f : 1f).setDuration(host.motion() ? 200 : 0).setInterpolator(EASE).start();
-            if (has) follow(v);
-        });
-        paint(c, false);
-        return c;
+    /** Round glass button with an icon, like the player's secondary actions. */
+    ImageView roundButton(LinearLayout into, int kind, Runnable click) {
+        ImageView v = Look.icon(getContext(), kind, 20, Look.INK);
+        v.setBackground(Look.glass(Look.CTA / 2f, Look.BAR_FILL));
+        Look.focus(v, Look.CTA / 2f, Look.ZOOM);
+        Press.click(v, Look.ZOOM, .94f, click);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Look.u(Look.CTA), Look.u(Look.CTA));
+        lp.leftMargin = Look.u(12);
+        into.addView(v, lp);
+        return v;
     }
 
-    void paint(TextView c, boolean focus) {
-        boolean primary = c.getTag() != null;
-        GradientDrawable g = new GradientDrawable();
-        g.setCornerRadius(dp(23));
-        g.setColor(focus ? 0xFFFFFFFF : primary ? 0x2EFFFFFF : 0x12FFFFFF);
-        c.setBackground(g);
-        c.setTextColor(focus ? 0xFF000000 : primary ? INK : INK2);
+    void favState(boolean on) { state(favBtn, on, on ? "Gemerkt" : "Merken"); }
+
+    void seenState(boolean on) { state(seenBtn, on, on ? "Gesehen" : "Als gesehen"); }
+
+    /** On = filled icon on a brighter disc; the name is for screen readers. */
+    void state(ImageView v, boolean on, String label) {
+        v.setContentDescription(label);
+        ((Look.Icon) v.getDrawable()).on(on);
+        ((Glass) v.getBackground()).setColor(on ? 0x66FFFFFF : Look.BAR_FILL);
     }
-
-    TextView text(int sp, int color, boolean bold) {
-        TextView t = new TextView(getContext());
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        if (bold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        return t;
-    }
-
-    LinearLayout.LayoutParams margins(LinearLayout.LayoutParams p, int top) { p.topMargin = dp(top); return p; }
-
-    LinearLayout.LayoutParams margins(LinearLayout.LayoutParams p, int top, int end) { p.topMargin = dp(top); p.setMarginEnd(dp(end)); return p; }
-
-    int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 }

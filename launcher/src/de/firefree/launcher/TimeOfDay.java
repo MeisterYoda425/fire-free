@@ -8,7 +8,7 @@ import java.util.List;
 final class TimeOfDay {
     static final int DAY = 0, MORNING = 1, EVENING = 2, NIGHT = 3;
     /** The rows below "Jetzt läuft" in their normal order. */
-    static final List<String> BASE = Arrays.asList("fav", "latest", "upcoming", "suggest", "sets", "musicRecent", "musicTop", "music");
+    static final List<String> BASE = Arrays.asList("ff", "fav", "latest", "upcoming", "suggest", "sets", "musicRecent", "musicTop", "music");
     private static final List<String> MUSIC = Arrays.asList("musicRecent", "musicTop", "music");
     private static final List<String> FILMS = Arrays.asList("latest", "suggest", "sets", "upcoming", "fav");
 

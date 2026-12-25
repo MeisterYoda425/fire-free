@@ -15,14 +15,14 @@ final class CardInfo {
     /** short facts in one line */
     private void facts(String... f) {
         StringBuilder b = new StringBuilder();
-        for (String s : f) if (s != null && !s.isEmpty()) b.append(b.length() > 0 ? "  ·  " : "").append(s);
+        for (String s : f) if (s != null && !s.isEmpty()) b.append(b.length() > 0 ? " · " : "").append(s);
         if (b.length() > 0) lines.add(b.toString());
     }
 
     /**
-     * o = the full item; kids = an album's tracks or null; hero = the hero beside it already shows title, year, rating, overview.
+     * o = the full item; kids = an album's tracks or null.
      */
-    static CardInfo of(JSONObject o, JSONArray kids, boolean hero) {
+    static CardInfo of(JSONObject o, JSONArray kids) {
         CardInfo c = new CardInfo();
         String type = o.optString("Type"), name = o.optString("Name");
         JSONObject ud = o.optJSONObject("UserData");
@@ -32,15 +32,16 @@ final class CardInfo {
         String y = year > 0 ? String.valueOf(year) : "", genres = first(o.optJSONArray("Genres"), 2);
         String artist = o.optString("AlbumArtist", "");
         if (artist.isEmpty() || "Audio".equals(type) || "MusicVideo".equals(type)) { String a = first(o.optJSONArray("Artists"), 2); if (!a.isEmpty()) artist = a; }
-        c.title = hero ? "" : name;
+        c.title = name;
         switch (type) {
             case "Movie": case "Series": case "Episode": {
                 boolean ep = "Episode".equals(type);
-                if (ep && !hero) { c.title = o.optString("SeriesName", name); c.lines.add(name); }
+                if (ep) { c.title = o.optString("SeriesName", name); c.lines.add(name); }
                 long pos = ud.optLong("PlaybackPositionTicks");
                 boolean begun = pos > 0 && run > pos;
                 String r = stars(o.optDouble("CommunityRating", 0)), len = "Series".equals(type) ? "" : dur(run), fsk = fsk(o.optString("OfficialRating", ""));
-                if (hero) c.facts(fsk, genres); else { c.facts(r, y, len, fsk); c.facts(genres); }
+                c.facts(r, y, len, fsk);
+                c.facts(genres);
                 int open = ud.optInt("UnplayedItemCount"), all = o.optInt("RecursiveItemCount");
                 if ("Series".equals(type)) c.facts(open > 0 ? open == 1 ? "1 Folge offen" : open + (all > open ? " von " + all : "") + " Folgen offen" : all > 0 ? all + " Folgen, alle gesehen" : "", ended(o.optString("Status", "")));
                 String dir = people(o.optJSONArray("People"), "Director", 1), cast = people(o.optJSONArray("People"), "Actor", 3);
@@ -82,6 +83,13 @@ final class CardInfo {
                 if (!genres.isEmpty()) c.lines.add(genres);
         }
         return c;
+    }
+
+    /** A wide card already shows title, time left and progress itself: they are not said twice. */
+    void underCaption() {
+        title = "";
+        if (progress >= 0) lines.remove(lines.size() - 1); // the time left is always the last line
+        progress = -1;
     }
 
     boolean worth() { return lines.size() > 0; }
@@ -127,6 +135,15 @@ final class CardInfo {
         assert fsk("DE-16").equals("FSK 16") && fsk("FSK-12").equals("FSK 12") && fsk("6").equals("FSK 6") && fsk("PG-13").equals("PG-13") && fsk("").isEmpty();
         assert dur(0).isEmpty() && dur(600_000_000L).equals("1 Min.") && dur(120 * 600_000_000L).equals("2 Std.") && dur(111 * 600_000_000L).equals("1 Std. 51 Min.");
         assert clock(2_450_000_000L).equals("4:05") && clock(0).isEmpty() && stars(7.94).equals("★ 7,9") && stars(0).isEmpty();
+        CardInfo c = new CardInfo();
+        c.title = "Film";
+        c.lines.add("2020");
+        c.lines.add("noch 5 Min.");
+        c.progress = .5f;
+        c.underCaption();
+        assert c.title.isEmpty() && c.progress < 0 && c.lines.size() == 1 && c.lines.get(0).equals("2020");
+        c.underCaption(); // nothing begun: no line is lost
+        assert c.lines.size() == 1;
         System.out.println("CardInfo OK");
     }
 }

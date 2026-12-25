@@ -30,10 +30,29 @@ final class HomeFix {
         if (serviceOn) return false;
         return changed || laterAt <= 0 || now - laterAt >= SNOOZE_MS || now < laterAt;
     }
+
+    /** The App Store has app pages of its own, but its front page is a page of the Amazon home screen: that one stays open for whoever came from the store. */
+    static boolean inStore(String pkg, boolean was, boolean opening) {
+        if ("de.firefree.launcher".equals(pkg)) return false;
+        return was || HomeService.STORE.equals(pkg) || opening && HomeService.AMAZON_HOME.equals(pkg);
+    }
+
+    static boolean amazonHome(String pkg, String cls) { return HomeService.AMAZON_HOME.equals(pkg) && cls.contains("HomeActivity"); }
+
+    /** Is this window the Amazon home screen, to be left for Fire Free at once? */
+    static boolean bounce(String pkg, String cls, boolean store, boolean paused) {
+        return amazonHome(pkg, cls) && !store && !paused;
+    }
 }
 
 final class HomeFixCheck {
     public static void main(String[] a) {
+        String own = "de.firefree.launcher", page = HomeService.AMAZON_HOME + ".ui.HomeActivity_vNext";
+        assert HomeFix.bounce(HomeService.AMAZON_HOME, page, false, false) && !HomeFix.bounce(HomeService.AMAZON_HOME, page, false, true) && !HomeFix.bounce(HomeService.AMAZON_HOME, page, true, false);
+        assert !HomeFix.bounce(HomeService.AMAZON_HOME, HomeService.AMAZON_HOME + ".Settings", false, false) && !HomeFix.bounce("com.netflix.ninja", "HomeActivity", false, false);
+        assert !HomeFix.inStore(own, true, true) && HomeFix.inStore(HomeService.AMAZON_HOME, false, true) && !HomeFix.inStore(HomeService.AMAZON_HOME, false, false); // our tile opens it, nothing else does
+        assert HomeFix.inStore(HomeService.STORE, false, false) && HomeFix.inStore(HomeService.AMAZON_HOME, true, false); // back from an app page
+        assert !HomeFix.inStore("com.netflix.ninja", false, true) && HomeFix.inStore("com.netflix.ninja", true, false); // opened from the store: back leads there again
         String p = "de.firefree.launcher", c = "de.firefree.launcher.HomeService";
         assert HomeFix.serviceOn("de.firefree.launcher/.HomeService", 1, p, c);
         assert HomeFix.serviceOn("x.y/.Z:de.firefree.launcher/de.firefree.launcher.HomeService", 1, p, c);
