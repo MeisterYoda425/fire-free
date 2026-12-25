@@ -15,6 +15,10 @@ Pipeline per song:  audio -> vocal stem (MDX-Net ONNX) -> CTC emissions (MMS-300
 
 Heavy packages (numpy, onnxruntime, uroman) are imported lazily; `self_check` needs none of them.
 
+Japanese lyrics are read with janome (Apache-2.0, with the IPADIC dictionary under its own BSD-style licence; not part of
+this repository, installed into <home>/site by the service). Imported only when a Japanese song shows up; without it
+Japanese songs are handled as before.
+
 Usage (inside the venv, see fire-free-lyricalign/README in the report):
     python3 lyricsalign.py self_check
     python3 lyricsalign.py refs   --backup /data/Musik-Tag-Backup.jsonl --root /data/Musik
@@ -50,6 +54,9 @@ REALIGN = 0.6            # ... alone, in a window this much around (LRC time + m
 MAX_CELLS = 3e8          # frames x states above this -> per-line windows (align_lines) to bound memory
 MIN_LATIN_SHARE = 0.5    # lyrics with a smaller share of Latin letters are skipped
 ALGO = "v3"              # changes -> every stored result is recomputed
+# Japanese only: the checks above let completely WRONG lyrics through (measured 25.12.2026), so the text must also beat
+# itself put on the wrong times. Median line confidence right/shuffled: right lyrics 1.34 .. 4.02 (8 songs), wrong ones <= 1.16.
+JA_MIN_RATIO = 1.25
 FRAME = 0.02           # wav2vec2 stride: 320 samples at 16 kHz
 
 # ============================================================ pure logic (no heavy imports)
@@ -339,6 +346,157 @@ def line_windows(lines, duration):
     return res
 
 
+# ---- Japanese: no spaces between words, kanji readings depend on the context (uroman reads them as Chinese) ----
+_KANA = re.compile(r"[ぁ-ゖァ-ヺｦ-ﾟ]")
+_JA = re.compile(r"([ぁ-ゖ゛-ゟァ-ヺー-ヿｦ-ﾟ㐀-鿿豈-﫿々〆]+)")  # a run for the reader; punctuation and Latin stay outside
+_KANJI = re.compile(r"[㐀-鿿豈-﫿々〆]")
+_ROMAJI = dict(zip("アイウエオカキクケコガギグゲゴサシスセソザジズゼゾタチツテトダヂヅデドナニヌネノハヒフヘホバビブベボパピプペポマミムメモヤユヨラリルレロワヰヱヲンヴ",
+                   ("a i u e o ka ki ku ke ko ga gi gu ge go sa shi su se so za ji zu ze zo ta chi tsu te to da ji zu de do "
+                    "na ni nu ne no ha hi fu he ho ba bi bu be bo pa pi pu pe po ma mi mu me mo ya yu yo ra ri ru re ro wa i e o n vu").split()))
+_SMALL_Y = {"ャ": "a", "ュ": "u", "ョ": "o"}
+_SMALL_V = dict(zip("ァィゥェォヮ", "aiueoa"))
+
+
+def romaji(kana):
+    """Hiragana/katakana -> Hepburn as sung: きゃ kya, ファ fa, っ doubles the next consonant, ー holds the vowel."""
+    out, double = [], False
+    for c in unicodedata.normalize("NFKC", kana):
+        if "ぁ" <= c <= "ゖ":
+            c = chr(ord(c) + 0x60)
+        prev = out[-1] if out else ""
+        if c == "ッ":
+            double = True
+            continue
+        if c == "ー":
+            if prev[-1:] in tuple("aiueo"):
+                out.append(prev[-1])
+            continue
+        if c in _SMALL_Y and prev.endswith("i"):
+            out[-1] = prev[:-1] + ("" if prev.endswith(("shi", "chi", "ji")) else "y") + _SMALL_Y[c]
+            continue
+        if c in _SMALL_V and len(prev) > 1:
+            out[-1] = prev[:-1] + _SMALL_V[c]
+            continue
+        if c == "ァ" or c in _SMALL_V or c in _SMALL_Y:
+            r = _SMALL_V.get(c) or "y" + _SMALL_Y[c]
+            if prev == "u" and c in _SMALL_V:  # ウィ wi
+                out[-1], r = "w", r
+        else:
+            r = _ROMAJI.get(c, "")
+        if double and r[:1] not in ("", "a", "i", "u", "e", "o", "n"):
+            r = ("t" if r.startswith("ch") else r[0]) + r
+        double = False
+        out.append(r)
+    return "".join(out)
+
+
+def is_japanese(texts):
+    """A Japanese song: several lines with kana. One quoted line in an English song or a stray の in a Chinese text is not."""
+    n = sum(1 for t in texts if len(_KANA.findall(t)) >= 2)
+    return n >= max(2, 0.1 * len(texts))
+
+
+_READER = []  # [tokenizer or None], filled at the first Japanese song
+
+
+def japanese_reader():
+    if not _READER:
+        try:
+            from janome.tokenizer import Tokenizer
+            _READER.append(Tokenizer())
+        except Exception as e:
+            print("Japanisch: janome fehlt (%s), japanische Lieder wie bisher" % e, file=sys.stderr)
+            _READER.append(None)
+    return _READER[0]
+
+
+def readable(texts):
+    """Can the aligner read these lyrics at all?"""
+    return latin_share(" ".join(texts)) >= MIN_LATIN_SHARE or (is_japanese(texts) and japanese_reader() is not None)
+
+
+def japanese_units(text, reader):
+    """One line -> [(unit, latin spelling)]: words with their particles/endings, every character of the line in order (only
+    white space between units). None when a kanji has no reading: the line then keeps its line time."""
+    out = []
+    for chunk in text.split():
+        units = []
+        head, lead = "", ""  # opening bracket or prefix (and its sound) waiting for the next word
+        for i, part in enumerate(_JA.split(chunk)):
+            if not part:
+                continue
+            if not i % 2:  # Latin words, digits, punctuation
+                if any(c.isalnum() for c in part):
+                    units.append([head + part, lead + latin_fold(part)])
+                    head = lead = ""
+                elif units and not head and part[0] not in "(（[「『【〈《“\"":
+                    units[-1][0] += part
+                else:
+                    head += part
+                continue
+            tokens = list(reader.tokenize(part))
+            if "".join(t.surface for t in tokens) != part:
+                return None
+            for t in tokens:
+                pos = t.part_of_speech.split(",")
+                said = t.phonetic if pos[0] == "助詞" else t.reading  # particles: は is said wa, へ e
+                if said in ("", "*"):
+                    if _KANJI.search(t.surface):
+                        return None
+                    said = t.surface
+                said = romaji(said)
+                glue = pos[0] in ("助詞", "助動詞") or pos[1:2] in (["接尾"], ["非自立"]) or t.surface[0] in "ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮー"
+                if pos[0] == "接頭詞":
+                    head, lead = head + t.surface, lead + said
+                elif glue and units and not head:
+                    units[-1][0] += t.surface
+                    units[-1][1] += said
+                else:
+                    units.append([head + t.surface, lead + said])
+                    head = lead = ""
+        if head:  # a closing rest: stays with the last word
+            if units:
+                units[-1][0] += head
+                units[-1][1] += lead
+            else:
+                units.append([head, lead])
+        out += [(u, r) for u, r in units]
+    return out
+
+
+def line_units(lines, vocab, rom):
+    """Per line: (units, token ids per unit, why the line cannot be aligned or None)."""
+    ja = is_japanese([l["text"] for l in lines])
+    reader = japanese_reader() if ja else None
+    twins = set()  # translation / romanisation lines on the same stamp: only the Japanese one is sung along
+    if reader:
+        kana = {round(l["t"], 2) for l in lines if l["t"] is not None and _KANA.search(l["text"])}
+        sung = set()
+        for i, l in enumerate(lines):
+            if l["t"] is None or round(l["t"], 2) not in kana:
+                continue
+            first = next(j for j, x in enumerate(lines) if x["t"] is not None and round(x["t"], 2) == round(l["t"], 2) and _KANA.search(x["text"]))
+            if i != first:
+                twins.add(i)
+    out = []
+    for i, ln in enumerate(lines):
+        if i in twins:
+            out.append(([], [], "uebersetzung"))
+            continue
+        if reader:
+            pairs = japanese_units(ln["text"], reader)
+            if pairs is None:
+                out.append(([], [], "keine-lesung"))
+                continue
+            units = [u for u, _ in pairs]
+            toks = [[vocab[c] for c in r if c in vocab] for _, r in pairs]
+        else:
+            units = split_units(ln["text"])
+            toks = [tokens_for(u, rom, vocab) for u in units]
+        out.append((units, toks, None))
+    return out
+
+
 def fill_units(units, per_unit, ws):
     """Every unit of the line stays in the output. Units without tokens (digits, '&', unromanisable) borrow timing:
     start/end = end of the previous word (or start of the next one at the line start), confidence None.
@@ -359,13 +517,28 @@ def fill_units(units, per_unit, ws):
     return out
 
 
+def gaps(text, units):
+    """White space in front of each unit, as the line has it (Japanese words follow each other without any)."""
+    out, pos = [], 0
+    for u in units:
+        i = text.find(u, pos)
+        if i < 0:
+            return [""] + [" "] * (len(units) - 1)
+        out.append(text[pos:i])
+        pos = i + len(u)
+    return out
+
+
 def to_elrc(lines):
     """Lines with words -> enhanced LRC text. Fallback lines are plain line-level."""
     out = []
     for ln in lines:
         if ln.get("words"):
-            parts = ["%s%s" % (fmt_t(w["s"], "<>"), w["w"]) for w in ln["words"]]
-            out.append("%s%s %s" % (fmt_t(ln["t"]), " ".join(parts), fmt_t(ln["words"][-1]["e"], "<>")))
+            ws = [w["w"] for w in ln["words"]]
+            sep = gaps(ln.get("text") or " ".join(ws), ws)
+            body = "".join("%s%s%s" % (g, fmt_t(w["s"], "<>"), w["w"]) for g, w in zip(sep, ln["words"]))
+            end = "" if _JA.search(ws[-1]) else " "
+            out.append("%s%s%s%s" % (fmt_t(ln["t"]), body, end, fmt_t(ln["words"][-1]["e"], "<>")))
         elif ln["t"] is not None:
             out.append("%s%s" % (fmt_t(ln["t"]), ln["text"]))
         else:
@@ -432,12 +605,30 @@ def latin_share(text):
     return sum(1 for c in let if ord(c) < 0x250 or is_arabic(c) or unicodedata.name(c, "").startswith("LATIN")) / len(let)
 
 
+def median_conf(res):
+    c = sorted(l["conf"] for l in res if l["src"] == "words")
+    return percentile(c, 50)
+
+
+def control_ratio(res, lines, align):
+    """Counter-check: the same lines with their texts rotated onto other times. align(lines) -> result lines. About 1 means
+    the confidences say nothing about this text."""
+    lines = [l for l, r in zip(lines, res) if r.get("why") != "uebersetzung"]
+    n, control = len(lines), 0.0
+    for part in (0.5, 0.3):
+        k = max(1, int(n * part))
+        control = max(control, median_conf(align([dict(l, text=lines[(i + k) % n]["text"]) for i, l in enumerate(lines)])))
+    return median_conf(res) / max(control, 1e-6)
+
+
 def judge_song(res, live=False):
     """Whole-song rejection on the result lines (those carry 'off' = first word start - line time when accepted).
     Returns (ok, reason). Rejected songs stay line-timed."""
     if live:
         return False, "live-aufnahme"
     acc = [l for l in res if l["src"] == "words"]
+    ratio = next((l["ratio"] for l in res if "ratio" in l), None)  # set for Japanese songs (compute_song)
+    res = [l for l in res if l.get("why") != "uebersetzung"]  # a translation under each line is nothing that could be sung
     if len(acc) < MIN_ACCEPTED_LINES:
         return False, "zu-wenige-zeilen %d" % len(acc)
     if len(acc) < MIN_ACCEPTED_SHARE * len(res):
@@ -446,6 +637,8 @@ def judge_song(res, live=False):
     iqr = percentile(off, 75) - percentile(off, 25)
     if iqr > MAX_OFFSET_IQR:
         return False, "streuung %.2f" % iqr
+    if ratio is not None and ratio < JA_MIN_RATIO:
+        return False, "gegenprobe %.2f" % ratio
     return True, ""
 
 
@@ -686,19 +879,14 @@ def align_lines(lines, emis, blank, vocab, duration, rom):
     """Per line forced alignment inside its window. Returns result lines."""
     wins = line_windows(lines, duration)
     res, prev_last = [], None
-    for ln, win in zip(lines, wins):
+    for ln, win, (units, tks, why) in zip(lines, wins, line_units(lines, vocab, rom)):
         entry = {"t": ln["t"], "text": ln["text"], "src": "line", "conf": None, "words": None}
         res.append(entry)
-        units = split_units(ln["text"])
-        toks, counts, per_unit = [], [], []
-        for u in units:
-            tk = tokens_for(u, rom, vocab)
-            per_unit.append(len(tk))
-            if tk:
-                toks.extend(tk)
-                counts.append(len(tk))
+        toks = [x for tk in tks for x in tk]
+        per_unit = [len(tk) for tk in tks]
+        counts = [n for n in per_unit if n]
         if not toks or win is None:
-            entry["why"] = "no-tokens" if not toks else "no-time"
+            entry["why"] = why or ("no-tokens" if not toks else "no-time")
             continue
         f0, f1 = int(win[0] / FRAME), min(int(win[1] / FRAME) + 1, len(emis))
         sub = emis[f0:f1]
@@ -762,14 +950,14 @@ def align_song(lines, emis, blank, vocab, duration, rom):
     emis = np.asarray(emis, np.float32)
     T, V = emis.shape
     res, items = [], []
+    split = line_units(lines, vocab, rom)
     for i, ln in enumerate(lines):
         entry = {"t": ln["t"], "text": ln["text"], "src": "line", "conf": None, "words": None}
         res.append(entry)
-        units = split_units(ln["text"])
-        per_unit = [tokens_for(u, rom, vocab) for u in units]
+        units, per_unit, why = split[i]
         toks = [x for tk in per_unit for x in tk]
         if not toks or ln["t"] is None:
-            entry["why"] = "no-tokens" if not toks else "no-time"
+            entry["why"] = why or ("no-tokens" if not toks else "no-time")
             continue
         nxt = next((l["t"] for l in lines[i + 1:] if l["t"] is not None and l["t"] > ln["t"] + 0.05), None)
         end = nxt if nxt is not None else ln["t"] + LAST_LINE_SPAN
@@ -956,9 +1144,9 @@ def song_lang(text):
     return "en" if e > 1.5 * d and e >= 5 else "de" if d > 1.5 * e and d >= 5 else "?"
 
 
-def pick_aligner(models, text):
+def pick_aligner(models, text, japanese=False):
     """(aligner, vocab, word shift): the language's own large model when its files are there, else the default one."""
-    d, m = os.path.dirname(models[1]), LANG_MODELS.get(song_lang(text))
+    d, m = os.path.dirname(models[1]), None if japanese else LANG_MODELS.get(song_lang(text))  # English lines in a Japanese song: still MMS
     if m and all(os.path.exists(os.path.join(d, f)) for f in m[:2]):
         return os.path.join(d, m[0]), os.path.join(d, m[1]), m[2]
     return models[1], models[2], 0.0
@@ -978,7 +1166,7 @@ def shift_words(res, sec):
 def cap_arabic(res):
     for l in res:
         for w in l.get("words") or []:
-            if any(map(is_arabic, w["w"])):
+            if any(map(is_arabic, w["w"])) or _JA.search(w["w"]):
                 w["e"] = min(w["e"], w["s"] + MAX_ARABIC_WORD)
 
 
@@ -996,7 +1184,7 @@ def compute_song(path, lines, models, threads, rom=None, save_emis=None, rel="")
     t2 = time.time()
     wav16 = _resample(voc, 44100, 16000)
     del voc
-    aligner, vocab, shift = pick_aligner(models, " ".join(l["text"] for l in lines))
+    aligner, vocab, shift = pick_aligner(models, " ".join(l["text"] for l in lines), is_japanese([l["text"] for l in lines]))
     em = Emitter(aligner, vocab, threads)
     emis = em.emissions(wav16)
     blank, single = em.blank, em.single
@@ -1008,6 +1196,9 @@ def compute_song(path, lines, models, threads, rom=None, save_emis=None, rel="")
         __import__("numpy").save(os.path.join(save_emis, hashlib.sha1(rel.encode()).hexdigest()[:12]), emis.astype("float16"))
     t3 = time.time()
     res = align_song(lines, emis, blank, single, dur, rom)
+    texts = [l["text"] for l in lines]
+    if res and is_japanese(texts) and japanese_reader():
+        res[0]["ratio"] = round(control_ratio(res, lines, lambda x: align_song(x, emis, blank, single, dur, rom)), 3)
     shift_words(res, shift)
     cap_arabic(res)
     t4 = time.time()
@@ -1025,7 +1216,7 @@ def process_song(rel, root, out, models, rom, threads, log):
         return {"status": "no-lyrics"}
     if not any(l["t"] is not None for l in lines):
         return {"status": "unsynced-skipped"}
-    if latin_share(" ".join(l["text"] for l in lines)) < MIN_LATIN_SHARE:
+    if not readable([l["text"] for l in lines]):
         return {"status": "non-latin-skipped"}
     res, dur, tm = compute_song(path, lines, models, threads, rom, os.environ.get("SAVE_EMIS"), rel)
     ok, why = judge_song(res, is_live(os.path.splitext(os.path.basename(rel))[0], os.path.basename(os.path.dirname(rel))))
@@ -1268,7 +1459,7 @@ def classify(song, text):
     # all lines on one stamp (e.g. every line [00:00.00]) is plain text in LRC dress: no usable line times to align against
     if len({l["t"] for l in lines if l["t"] is not None}) < max(1, len(lines) / 2):
         return dict(base, status="skipped", why="nicht-synchron"), lines, h
-    if latin_share(" ".join(l["text"] for l in lines)) < MIN_LATIN_SHARE:
+    if not readable([l["text"] for l in lines]):
         return dict(base, status="skipped", why="nicht-lateinisch"), lines, h
     stem = os.path.splitext(os.path.basename(song["rel"]))[0]
     if is_live(stem, os.path.basename(os.path.dirname(song["rel"]))):
@@ -1303,6 +1494,16 @@ def prepare(songs, st, out, log):
                     remove_result(out, s["key"])
                     del st["songs"][s["key"]]
                     rec = None
+            except OSError:
+                pass
+        if rec is not None and "ja" not in rec and rec["status"] == "rejected":  # once, as soon as Japanese can be read
+            try:
+                if is_japanese([l["text"] for l in parse_lrc(read_text(s["lrc"]))]) and japanese_reader():
+                    remove_result(out, s["key"])
+                    del st["songs"][s["key"]]
+                    rec = None
+                elif _READER:
+                    rec["ja"] = 1
             except OSError:
                 pass
         if rec is not None and not (rec["status"] == "error" and rec.get("fails", 0) < MAX_FAILS):
@@ -1414,6 +1615,8 @@ def make_processor(out, models, threads, rom):
         n_w = sum(1 for l in res if l["src"] == "words")
         rec = {"sig": song["sig"], "h": h, "out": None, "ar": 1, "aligned": n_w, "lines": len(res), "secs": round(tm["total"], 1),
                "peak_mb": peak_mb(), "dur": round(dur, 1)}
+        if _READER and _READER[0]:
+            rec["ja"] = 1  # judged with the Japanese reader at hand
         if not ok:
             return dict(rec, status="rejected", why=why)
         p = out_path(out, song)
@@ -1782,6 +1985,66 @@ def new_checks():
     print("batch checks OK")
 
 
+def japanese_checks():
+    """Made-up words and a fake reader: needs no janome."""
+    for kana, latin in (("きょう", "kyou"), ("しゃしん", "shashin"), ("まっちゃ", "matcha"), ("がっこう", "gakkou"), ("ラーメン", "raamen"),
+                        ("ファイル", "fairu"), ("ティー", "tii"), ("ウィ", "wi"), ("ﾊﾝﾄﾞ", "hando"), ("じょ", "jo"), ("ん", "n")):
+        assert romaji(kana) == latin, (kana, romaji(kana))
+    assert is_japanese(["あさの そら", "yeah", "ひるの うみ"]) and not is_japanese(["天空の海", "明月", "我的心"])
+    assert not is_japanese(["hello"] * 30 + ["ありがとう"])
+
+    class Tok:
+        def __init__(self, s, r="*", pos="名詞,一般", p=None):
+            self.surface, self.reading, self.part_of_speech, self.phonetic = s, r, pos, p or r
+
+    words = [Tok("朝", "アサ"), Tok("は", "ハ", "助詞,係助詞", "ワ"), Tok("青い", "アオイ", "形容詞,自立"), Tok("空", "ソラ"), Tok("うみ", "ウミ"),
+             Tok("へ", "ヘ", "助詞,格助詞", "エ"), Tok("お", "オ", "接頭詞,名詞接続"), Tok("水", "ミズ"), Tok("龘")]
+
+    class Reader:
+        def tokenize(self, run):
+            while run:
+                t = next((w for w in words if run.startswith(w.surface)), None) or Tok(run)
+                yield t
+                run = run[len(t.surface):]
+
+    before = list(_READER)
+    _READER[:] = [Reader()]
+    try:
+        line = "朝は青い空、 「うみへ」　love お水!"
+        pairs = japanese_units(line, _READER[0])
+        assert pairs == [("朝は", "asawa"), ("青い", "aoi"), ("空、", "sora"), ("「うみへ」", "umie"), ("love", "love"), ("お水!", "omizu")], pairs
+        assert japanese_units("朝 龘", _READER[0]) is None
+        vocab = {c: i + 2 for i, c in enumerate("abcdefghijklmnopqrstuvwxyz'")}
+        lines = [{"t": 1.0, "text": line}, {"t": 1.0, "text": "a made up translation"}, {"t": 5.0, "text": "うみへ"}, {"t": 9.0, "text": "朝龘"}]
+        lu = line_units(lines, vocab, None)
+        assert [x[2] for x in lu] == [None, "uebersetzung", None, "keine-lesung"], lu
+        full = fill_units(lu[0][0], [len(t) for t in lu[0][1]], [{"s": float(i), "e": i + 0.5, "c": 1.0} for i in range(6)])
+        el = to_elrc([{"t": 1.0, "text": line, "words": full}])
+        assert parse_lrc(el)[0]["text"] == line and "<00:00.00>朝は<00:01.00>青い<00:02.00>空、 <00:03.00>「うみへ」　<00:04.00>love <00:05.00>お水!<00:05.50>" in el, el
+        assert to_elrc([{"t": 1.0, "text": "朝は", "words": full[:1]}]).strip().endswith("朝は<00:00.50>")
+        assert readable([l["text"] for l in lines]) and not readable(["Звезда по имени"])
+        good = [{"src": "words", "off": 0.0}] * 5 + [{"src": "line", "why": "uebersetzung"}] * 40
+        assert judge_song(good) == (True, "")
+        # counter-check: confidences that follow the text pass, confidences that are the same for any text do not
+        said = [{"t": float(i), "text": "x%d" % i} for i in range(10)]
+        aligner = lambda good: lambda ls: [{"src": "words", "conf": 0.3 if good and l["text"] == "x%d" % l["t"] else 0.1} for l in ls]
+        for good, want in ((True, 3.0), (False, 1.0)):
+            assert abs(control_ratio(aligner(good)(said), said, aligner(good)) - want) < 1e-9
+        flat = [{"src": "words", "off": 0.0, "conf": 0.1}] * 6
+        assert judge_song([dict(flat[0], ratio=1.09)] + flat)[1] == "gegenprobe 1.09"
+        assert judge_song([dict(flat[0], ratio=1.46)] + flat) == (True, "") == judge_song(flat)  # other songs carry no ratio
+        _READER[:] = [None]  # without the package: as before
+        assert not readable(["朝は青い空", "うみへ"]) and line_units(lines, vocab, None)[2][0] == list("うみへ")
+    finally:
+        _READER[:] = before
+    big = ("s.onnx", os.path.join(os.path.dirname(os.path.abspath(__file__)), "m.onnx"), "v.json")
+    exists, os.path.exists = os.path.exists, lambda p: True
+    try:  # English words in a Japanese song must not pick the English model
+        assert pick_aligner(big, "you and me and my love so I know it", True)[0] == big[1] != pick_aligner(big, "you and me and my love so I know it")[0]
+    finally:
+        os.path.exists = exists
+
+
 def self_check():
     # LRC parsing: voice prefix, metadata, word stamps, multi-stamp lines
     lrc = "[ti:X]\n[00:07.57]v1:<00:07.6>Hi <00:08.0>there\n[00:09.5]Bye\n[01:00.00][02:00.50]Loop\n"
@@ -1879,6 +2142,7 @@ def self_check():
     assert "<00:01.40>2" in to_elrc([{"t": 1.0, "text": line, "words": full}])
     assert stats([0.1, -0.3], 4)["coverage"] == 0.5
     new_checks()
+    japanese_checks()
     elrc_checks()
     # MDX STFT round trip (needs numpy; skipped where it is missing, run it on the NAS venv)
     try:

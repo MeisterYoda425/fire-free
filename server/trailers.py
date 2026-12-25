@@ -16,6 +16,7 @@ Environment:
 """
 import http.server
 import base64
+import contextlib
 import errno
 import hashlib
 import hmac
@@ -46,10 +47,13 @@ import lyricsearch  # next to this file (GET /lyrics/search over the .lrc files)
 import mixfind  # next to this file (mix playlists found automatically)
 import watchdog  # next to this file (library counts, conversion lengths)
 import appapi  # next to this file (/api/... for the apps, signed in with the user's Jellyfin token)
+import beats  # next to this file (tempo, beats, key, audible part of every song)
 import karaoke  # next to this file (instrumental tracks on request)
 import libcheck  # next to this file (covers, lyrics, duplicates, seasons; read only)
 import platz  # next to this file (biggest films and series; read only)
 import playlog  # next to this file (what ran when, per user)
+import stories  # next to this file (something to tell about every song)
+import voice  # next to this file (the DJ's sentences as sound)
 
 URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
 KEY = os.environ.get("JELLYFIN_API_KEY", "")
@@ -204,6 +208,7 @@ def scrub(s):
     if KEY:
         s = s.replace(KEY, "***")
     s = re.sub(r"(?i)(api_?key|token)=\S+", r"\1=***", s)
+    s = re.sub(r"\bAIza[\w-]{20,}|\bAQ\.[\w-]{20,}", "***", s)  # keys of Google
     return re.sub(r"(?<![\w.])/(?!data/)(?:[\w.\- ]+/)+", ".../", s)
 
 
@@ -424,6 +429,7 @@ def status_snapshot(now=None, full=True):
                 "waechter": [] if shut else [{"art": n["art"], "id": n["id"] if controls_on() else None, "text": n["text"]} for n in watchdog.NOTICES],
                 "steuerung": control_state(full), "einstellungen": settings_view(), "pruefungen": list(CHECKS),
                 "hinweise": [] if shut else [scrub(x) for x in saved_config().errors],
+                "geschichten": stories_view(), "stimme": voice_view(),
                 "mix": [dict(id=mediafix.job_id(x["pfad"]), name=x["name"], n=x["n"], grund=x["grund"], entscheidung=x["entscheidung"])
                         for x in mixfind.NOTICES] if full and controls_on() else []}
 
@@ -503,6 +509,17 @@ def do_settings(body):
         return 200, "Wird geladen und erscheint danach in deiner Musik." if new else "Wird schon geladen.", None
     if act in ("protokoll_liste", "protokoll", "protokoll_loeschen"):
         return playlog_settings(act, key, body)
+    if act == "gemini_schluessel":
+        return (*set_gemini_key(body.get("wert")), None)
+    if act in ("geschichten_grenze", "stimme_grenze"):
+        name = {"geschichten_grenze": "geschichten_anfragen", "stimme_grenze": "stimme_platz"}[act]
+        v = body.get("wert")
+        if name in saved_config().fixed:
+            return 409, "Durch eine Umgebungsvariable festgelegt.", None
+        if not isinstance(v, str) or not v.isascii() or not ffconfig.VALUES[name][2](v):
+            return 400, "Bitte eine Zahl von 1 bis 50." if act == "stimme_grenze" else "Bitte eine Zahl von 0 bis 500.", None
+        ffconfig.set_key("werte", name, v)
+        return 200, f"Höchstens {int(v)} GB." if act == "stimme_grenze" else f"Höchstens {int(v)} Anfragen am Tag.", None
     if act == "ordner_liste":
         s = saved_config()
         return 200, "", {"ordner": ffconfig.list_folders(ffconfig.CUR), "bereiche": [[a, l] for a, l, _t in ffconfig.AREAS] + [["nicht_anfassen", "Nicht anfassen"]],
@@ -928,6 +945,11 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <div id="mixbox" hidden><h2>Mix-Playlists</h2><div id="mix"></div></div>
 <h2>Prüfungen</h2><div id="checks"></div>
 <h2>Einstellungen</h2><div id="smsg" role="status"></div><div id="set"></div>
+<div id="vobox" hidden><h2>Stimme des KI-DJs</h2><div class="lab" id="vostat"></div>
+<div class="ctl" id="voedit" hidden><label class="lab" for="vomax">Platz in GB</label><input id="vomax" type="number" min="1" max="50" style="width:5em"><button id="vomaxsave" type="button">Grenze speichern</button></div></div>
+<div id="djbox" hidden><h2>Hintergründe zu Liedern</h2><div class="lab" id="djstat"></div>
+<div class="ctl" id="djedit" hidden><input id="djkey" type="password" autocomplete="off" aria-label="Gemini-Schlüssel"><button id="djsave" type="button">Schlüssel speichern</button><button id="djdrop" type="button">Schlüssel löschen</button>
+<label class="lab" for="djmax">Anfragen am Tag</label><input id="djmax" type="number" min="0" max="500" style="width:5em"><button id="djmaxsave" type="button">Grenze speichern</button></div></div>
 <div id="logusers" hidden><div class="ctl" style="margin-top:28px"><button id="lub" type="button">Hörprotokoll: Benutzer wählen</button></div><div id="lul"></div></div>
 <div id="dirbox" hidden><div class="ctl" style="margin-top:28px"><button id="dirb" type="button">Ordner auswählen</button></div><div id="dirs"></div></div>
 <h2>Geschafft</h2><div id="counts" class="grid"></div>
@@ -976,6 +998,7 @@ let SET='';
 function settings(d){
   const edit=!!(d.steuerung||{}).aktiv,neu=!!(d.steuerung||{}).einrichten,key=JSON.stringify([edit,neu,d.einstellungen,d.hinweise]);
   $('dirbox').hidden=$('logusers').hidden=!edit;
+  told(d.geschichten||{},edit);talks(d.stimme||{},edit);
   if(SET===key)return;SET=key;
   const s=$('set');s.replaceChildren();
   for(const h of d.hinweise||[]){const r=el('div','ev bad');r.append(el('span',null,h));s.append(r)}
@@ -1046,6 +1069,22 @@ async function users(){
   }
 }
 $('lub').onclick=users;
+function told(g,edit){
+  $('djbox').hidden=!g.an&&!edit;$('djedit').hidden=!edit;
+  $('djstat').textContent=(g.an?num(g.fertig||0)+' fertig · '+num(g.ohne||0)+' ohne Fund · '+num(g.offen||0)+' offen · heute '+num(g.heute||0)+' von '+num(g.grenze||0)+' Anfragen'+(g.pause?' · '+g.pause:''):'Ausgeschaltet.')+(g.schluessel?' · Schlüssel ist hinterlegt':' · kein Schlüssel');
+  $('djkey').placeholder=g.schluessel?'Neuer Gemini-Schlüssel':'Gemini-Schlüssel';$('djdrop').hidden=!g.schluessel;
+  if(document.activeElement!==$('djmax'))$('djmax').value=g.grenze??'';
+}
+function talks(v,edit){
+  $('vobox').hidden=!v.an&&!edit;$('voedit').hidden=!edit||!v.bereit;
+  const h=(v.rest_s||0)/3600;
+  $('vostat').textContent=!v.an?'Ausgeschaltet.':!v.bereit?'Wird eingerichtet.':num(v.gesprochen)+' gesprochen · '+num(v.offen)+' offen · '+num(Math.round(v.platz/1e6))+' MB von '+num(v.grenze/1e9)+' GB'+(v.offen?' · noch etwa '+(h<1?'eine Stunde':h<48?Math.round(h)+' Stunden':Math.round(h/24)+' Tage')+' Rechenzeit':'')+(v.pause?' · Pause: '+v.pause:'');
+  if(document.activeElement!==$('vomax'))$('vomax').value=v.grenze?v.grenze/1e9:'';
+}
+$('vomaxsave').onclick=async()=>{$('vomax').blur();await post('stimme_grenze',undefined,$('vomax').value);tick()};
+$('djsave').onclick=async()=>{const v=$('djkey').value.trim();if(!v)return;const r=await post('gemini_schluessel',undefined,v);if(r.ok)$('djkey').value='';tick()};
+$('djdrop').onclick=async()=>{await post('gemini_schluessel',undefined,'');tick()};
+$('djmaxsave').onclick=async()=>{$('djmax').blur();await post('geschichten_grenze',undefined,$('djmax').value);tick()};
 function mixes(d){
   $('mixbox').hidden=!(d.mix||[]).length;const m=$('mix');m.replaceChildren();
   for(const x of d.mix||[]){
@@ -1423,6 +1462,18 @@ def mem_available(path="/proc/meminfo"):
     return None
 
 
+def box_memory(folder="/sys/fs/cgroup"):
+    """Bytes this container may still take (its file cache counts as free), None without a limit."""
+    for most, used, cache in (("memory.max", "memory.current", "inactive_file"), ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes", "total_inactive_file")):
+        try:
+            with open(os.path.join(folder, most)) as f, open(os.path.join(folder, used)) as g, open(os.path.join(folder, os.path.dirname(most), "memory.stat")) as h:
+                limit, now, stat = f.read().strip(), int(g.read()), dict(ln.split()[:2] for ln in h)
+            return int(limit) - now + int(stat.get(cache, 0)) if limit.isdigit() and int(limit) < 1 << 60 else None
+        except (OSError, ValueError):
+            pass
+    return None
+
+
 def arc_spare(path="/proc/spl/kstat/zfs/arcstats"):
     try:
         d = {f[0]: int(f[2]) for f in (ln.split() for ln in open(path, encoding="utf-8")) if len(f) == 3 and f[2].isdigit()}
@@ -1557,6 +1608,7 @@ def lyrics_loop(popen=subprocess.Popen, waitf=None, clock=time.time, first_wait=
             if waitf(600):
                 return
             continue
+        japanese_setup()
         if karaoke_wants():  # one heavy job at a time
             take_flag(LYRICS_NOW)  # a run follows anyway; the file would end every wait at once
             if waitf(30):
@@ -1635,6 +1687,26 @@ def fetch_checked(url, dst, sha, opener=urllib.request.urlopen):
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
+
+_JA_SETUP_AT = [0.0]
+
+
+def japanese_setup():
+    """Kanji readings for Japanese lyrics: janome (Apache-2.0), loaded by the user's own install under the same switch as the
+    models. Also on installations that already have everything else; without it Japanese songs stay as they are."""
+    site = os.path.join(LYRIC_HOME, "site")
+    if os.path.isdir(os.path.join(site, "janome")) or not ffconfig.CUR.on("wortgenau_laden") or time.time() - _JA_SETUP_AT[0] < 6 * 3600:
+        return
+    _JA_SETUP_AT[0] = time.time()
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", "--target", site, "janome==0.5.3"],
+                           capture_output=True, text=True, timeout=3600)
+        if r.returncode:
+            raise RuntimeError((r.stderr.strip().splitlines() or ["pip fehlgeschlagen"])[-1])
+        log("✓ Wortgenaue Texte: Japanisch eingerichtet")
+    except Exception as e:
+        err("Wortgenaue Texte", "Japanisch einrichten", e, " (neuer Versuch in 6 Std.)")
 
 
 def lyrics_setup():
@@ -1718,10 +1790,147 @@ def karaoke_command(src, dst):
 
 KARAOKE = karaoke.Karaoke(lambda: os.path.join(LYRIC_HOME, "karaoke"), karaoke_command, lyrics_env, karaoke_problem, someone_watches, log,
                           float(os.environ.get("KARAOKE_MAX_GB") or 5) * 1e9)
+
+
+def takt_command(src):
+    return [sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "beats.py"), "--in", src]
+
+
+def takt_env():
+    return dict(lyrics_env(), OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")  # one core is enough
+
+
+def takt_songs():
+    """[(id, path)] of every song below the music and playlist folders."""
+    roots, out, start = ffconfig.CUR.roots["musik"] + ffconfig.CUR.roots["playlists"], [], 0
+    while True:
+        page = api(f"/Items?IncludeItemTypes=Audio&Recursive=true&Fields=Path&EnableImages=false&SortBy=DateCreated&StartIndex={start}&Limit=1000")["Items"]
+        out += [(i["Id"], i["Path"]) for i in page if i.get("Path") and ffconfig.under(i["Path"], roots)]
+        if len(page) < 1000:
+            return out
+        start += 1000
+
+
+def takt_problem():
+    if not ffconfig.CUR.on("takt"):
+        return "Messen ist ausgeschaltet"
+    if not os.path.isdir(os.path.join(LYRIC_HOME, "site", "numpy")):
+        return "numpy fehlt (Schalter „Modelle für wortgenaue Liedtexte herunterladen“)"
+    return None
+
+
+def takt_busy():
+    """Why nothing is measured right now, or None: everything else goes first."""
+    if not auto_on():
+        return "Durchläufe automatisch ist aus"
+    if someone_watches():
+        return "es wird ein Video geschaut"
+    if mediafix.BUSY.locked() or mediafix.CHILDREN:
+        return "eine Umwandlung läuft"
+    if LYRICS_PROC[0] is not None and LYRICS_PROC[0].poll() is None:
+        return "wortgenaue Texte werden berechnet"
+    if karaoke_wants():
+        return "Karaoke wird berechnet"
+    return None
+
+
+def voice_problem():
+    if not ffconfig.CUR.on("dj_stimme"):
+        return "Die eigene DJ-Stimme ist ausgeschaltet"
+    if not VOICE.ready():
+        return "Die eigene DJ-Stimme ist noch nicht geladen"
+    if VOICE.proc is not None:
+        return None
+    if (box := box_memory()) is not None and box < voice.MIN_MEM:
+        return f"der Container darf zu wenig Arbeitsspeicher benutzen ({voice.MIN_MEM // 1024 ** 3} GB müssen darin frei sein)"
+    mem = mem_available()
+    return "zu wenig Speicher frei" if mem is not None and mem < voice.MIN_MEM else None
+
+
+def voice_busy():
+    return stories_busy() or ("Karaoke wird berechnet" if karaoke_wants() else None)
+
+
+def voice_view():
+    on = ffconfig.CUR.on("dj_stimme")
+    if not on or not VOICE.ready():
+        return {"an": on, "bereit": False}
+    return dict(VOICE.progress(), an=True, bereit=True)
+
+
+GEMINI_FILE = os.path.join(HOME, "gemini.key")  # typed in on the page, readable for the service only; never shown again, never logged
+
+
+def gemini_key():
+    try:
+        with open(GEMINI_FILE, encoding="ascii") as f:
+            return f.read().strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def set_gemini_key(v):
+    """-> (code, text). "" takes it away."""
+    if not isinstance(v, str) or not re.fullmatch(r"[\w.\-]{20,200}|", v.strip(), re.A):
+        return 400, "Das sieht nicht wie ein Gemini-Schlüssel aus."
+    if v.strip():
+        tmp = GEMINI_FILE + ".tmp"
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(v.strip())
+        os.replace(tmp, GEMINI_FILE)
+        STORIES.unstop()
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(GEMINI_FILE)
+    log("Einstellungen: Gemini-Schlüssel " + ("gespeichert" if v.strip() else "gelöscht"))
+    return 200, "Schlüssel gespeichert." if v.strip() else "Schlüssel gelöscht."
+
+
+def story_songs():
+    """Every song Jellyfin knows, as stories.py wants it."""
+    out, start = [], 0
+    while True:
+        page = api(f"/Items?IncludeItemTypes=Audio&Recursive=true&EnableImages=false&SortBy=DateCreated&StartIndex={start}&Limit=1000")["Items"]
+        out += [{"id": i["Id"], "title": i.get("Name") or "", "artist": (i.get("Artists") or [i.get("AlbumArtist") or ""])[0], "album": i.get("Album") or "",
+                 "year": i.get("ProductionYear") or 0} for i in page]
+        if len(page) < 1000:
+            return out
+        start += 1000
+
+
+def story_ranks():
+    """{song: how much it is heard}, of all users together: favourites and what ran lately first."""
+    out, month = {}, time.strftime("%Y-%m-%d", time.gmtime(time.time() - 30 * 86400))
+    for u in api("/Users"):
+        for only in ("IsPlayed", "IsFavorite"):
+            for i in api(f"/Items?userId={u['Id']}&IncludeItemTypes=Audio&Recursive=true&EnableImages=false&Filters={only}")["Items"]:
+                d = i.get("UserData") or {}
+                n = 20 if only == "IsFavorite" else min(d.get("PlayCount") or 0, 50) + (30 if (d.get("LastPlayedDate") or "") >= month else 0)
+                out[i["Id"]] = out.get(i["Id"], 0) + n
+    return out
+
+
+def stories_busy():
+    """Nearly all of it is waiting for the net: only a video goes first."""
+    return "Durchläufe automatisch ist aus" if not auto_on() else "es wird ein Video geschaut" if someone_watches() else None
+
+
+def stories_view():
+    return dict(STORIES.progress() if STORIES.file else {}, an=ffconfig.CUR.on("dj_geschichten"), schluessel=os.path.exists(GEMINI_FILE))
+
+
+STORIES = stories.Stories(story_songs, story_ranks, gemini_key, lambda: int(saved_config().get("geschichten_anfragen") or 40),
+                          lambda: ffconfig.CUR.on("dj_geschichten"), stories_busy, log)
+VOICE = voice.Voice(lambda: os.path.join(HOME, "stimme"), voice_problem, log, voice_busy, lambda: int(saved_config().get("stimme_platz") or 2) * 10 ** 9,
+                    lambda: STORIES.texts() if ffconfig.CUR.on("dj_geschichten") else [], lambda: (ffmpeg_args() or [None, "ffmpeg"])[1])
+STORIES.spoken = VOICE.has
+TAKT = beats.Takt(takt_command, takt_env, takt_songs, takt_problem, takt_busy, log)
 APP = appapi.Api(lambda: URL, words_item_path,
                  {"platz": appapi.Report(lambda: platz.build(api), log),
                   "check": appapi.Report(lambda: libcheck.build(api, ffconfig.CUR.roots["musik"] + ffconfig.CUR.roots["playlists"]), log)},
-                 KARAOKE, lambda key: ffconfig.CUR.on(key))
+                 KARAOKE, lambda key: ffconfig.CUR.on(key), takt=TAKT, voice=VOICE, stories=STORIES)
 
 
 def target_for(item):
@@ -2767,6 +2976,8 @@ def on_term(*_, leave=os._exit):
     finally:
         try:
             KARAOKE.terminate()
+            TAKT.terminate()
+            VOICE.end()
             lyrics_terminate(3)  # the word-alignment child must not outlive the service
         finally:
             try:
@@ -3021,6 +3232,22 @@ def settings_checks(post):
         assert S({"aktion": "funktion", "id": "filmordner", "wert": "an"})[0] == 428 and not saved_config().on("filmordner")
         assert S({"aktion": "funktion", "id": "filmordner", "wert": "an", "bestaetigt": True})[0] == 200 and saved_config().on("filmordner")
         assert S({"aktion": "funktion", "id": "wortgenau_laden", "wert": "an"})[0] == 428
+        g["GEMINI_FILE"], old_key = os.path.join(home, "gemini.key"), g["GEMINI_FILE"]
+        STORIES.start(os.path.join(home, "g.db"))
+        probe = "AIza" + "x" * 35
+        assert S({"aktion": "gemini_schluessel", "wert": "kurz"})[0] == 400 and S({"aktion": "gemini_schluessel", "wert": probe}, auth=None)[0] == 401 and not stories_view()["schluessel"]
+        code, j = S({"aktion": "gemini_schluessel", "wert": probe})
+        assert code == 200 and gemini_key() == probe and stories_view()["schluessel"] and probe not in json.dumps([j, status_snapshot()]) and probe not in scrub("Fehler " + probe)
+        assert S({"aktion": "gemini_schluessel", "wert": ""})[0] == 200 and gemini_key() == "" and not os.path.exists(GEMINI_FILE)
+        assert S({"aktion": "geschichten_grenze", "wert": "501"})[0] == 400 and S({"aktion": "geschichten_grenze", "wert": "25"})[0] == 200 and STORIES.limit() == 25
+        assert S({"aktion": "stimme_grenze", "wert": "0"})[0] == 400 and S({"aktion": "stimme_grenze", "wert": "5"})[0] == 200 and VOICE.limit() == 5 * 10 ** 9
+        box = os.path.join(d, "cgroup")
+        os.makedirs(box)
+        for name, text in (("memory.max", "2000"), ("memory.current", "1500"), ("memory.stat", "anon 5\ninactive_file 300\n")):
+            with open(os.path.join(box, name), "w") as f:
+                f.write(text)
+        assert box_memory(box) == 800 and box_memory(os.path.join(d, "x")) is None
+        g["GEMINI_FILE"], STORIES.file = old_key, None
         code, j = S({"aktion": "ordner_liste"})
         assert code == 200 and os.path.join(media, "Anderes") in [x["pfad"] for x in j["daten"]["ordner"]] and home not in [x["pfad"] for x in j["daten"]["ordner"]]
         f = os.path.join(media, "Filme")
@@ -3192,6 +3419,7 @@ def self_check():
     c = ffconfig.Config(True)
     c.values, c.roots = ffconfig.defaults(True), {a: list(v) for a, v in ffconfig.LEGACY_FOLDERS.items()}
     ffconfig.CUR = c
+    _JA_SETUP_AT[0] = time.time()  # the self check never loads packages
     try:
         ffconfig.self_check()
         mixfind.self_check()
@@ -3200,6 +3428,9 @@ def self_check():
         platz.self_check()
         libcheck.self_check()
         karaoke.self_check()
+        beats.self_check()
+        voice.self_check()
+        stories.self_check()
         appapi.self_check()
         api_http_check()
         playlog_settings_check()
@@ -3360,7 +3591,7 @@ def _self_check():
     count("trailers")
     Progress("Test3", 10, logf=lambda m: None).step("Y")
     snapshot = status_snapshot()
-    assert set(snapshot) == {"zeit", "gestartet", "stufen", "zaehler", "ereignisse", "fehler", "waechter", "steuerung", "einstellungen", "pruefungen", "hinweise", "mix"}, snapshot.keys()
+    assert set(snapshot) == {"zeit", "gestartet", "stufen", "zaehler", "ereignisse", "fehler", "waechter", "steuerung", "einstellungen", "pruefungen", "hinweise", "mix", "geschichten", "stimme"}, snapshot.keys()
     assert {"name", "status", "cur", "total", "prozent", "eta_s", "item", "seit", "aktualisiert"} <= set(snapshot["stufen"][0])
     assert {z["key"] for z in snapshot["zaehler"]} >= {"trailers", "themes", "videos", "gb"} and json.dumps(snapshot)
     assert "Test3 1/10" in heartbeat_text() and heartbeat_text().startswith("♥ läuft: ")
@@ -3642,6 +3873,14 @@ if __name__ == "__main__":
     except Exception as e:  # a full or read-only disk must not stop the rest
         err("Hörprotokoll", "startet nicht", e)
     threading.Thread(target=KARAOKE.loop, name="karaoke", daemon=True).start()
+    TAKT.file = os.path.join(HOME, "takt.db")
+    threading.Thread(target=TAKT.loop, name="takt", daemon=True).start()
+    try:
+        STORIES.start(os.path.join(HOME, "geschichten.db"))
+        threading.Thread(target=STORIES.loop, name="geschichten", daemon=True).start()
+    except Exception as e:  # as above
+        err("Hintergründe zu Liedern", "starten nicht", e)
+    threading.Thread(target=VOICE.loop, args=(lambda: ffconfig.CUR.on("dj_stimme"), fetch_checked), name="stimme", daemon=True).start()
     for _what, _flags in GUARDS.items():  # a flag from before the restart: no new conversion until its step has run
         if guard_on(_what) and any(os.path.exists(f) for f in _flags):
             mediafix.want(_what)
@@ -3690,5 +3929,7 @@ if __name__ == "__main__":
         RESTART.clear()  # still converting: it stays the last one (Neustart stays wanted), media_loop wakes us when it is over
     # restart this file for the next run, so an updated script takes effect without restarting the app
     KARAOKE.terminate()
+    TAKT.terminate()
+    VOICE.end()
     lyrics_terminate()  # else the old child runs on next to the one the new process starts
     os.execv(sys.executable, [sys.executable, "-u", os.path.abspath(__file__)])

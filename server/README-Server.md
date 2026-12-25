@@ -99,6 +99,9 @@ Den Ordner `server` kopieren, `env.example` als `.env` ausfüllen, darin `docker
 | Musik-Tags, Genres | Tags und Liedtexte werden geändert, alte Werte liegen in `sicherung` |
 | Mix-Playlists | Songs aus Mix-Ordnern werden zu Wiedergabelisten und ziehen um |
 | Wortgenaue Liedtexte | schreibt nur in den Ordner des Dienstes; braucht etwa 3 GB Speicher (`MEM_LIMIT=5g`) und viel Zeit. Modelle (400 MB) lädt ein eigener Schalter; das Sprachmodell ist CC-BY-NC, also nur privat |
+| Eigene Stimme für den KI-DJ | schreibt nur in den Ordner des Dienstes (`stimme`; gesprochene Sätze höchstens 2 GB, einstellbar). Lädt einmalig etwa 6 GB (14 GB müssen frei sein) und braucht beim Sprechen etwa 10 GB Arbeitsspeicher und bis zu 8 Kerne: `MEM_LIMIT` in der `.env` auf mindestens `13g` setzen. Rechnet etwa fünfmal so lange, wie der Ton dauert, deshalb spricht der Dienst im Hintergrund vor; beim Videoschauen nur, worauf eine App gerade wartet. Endet nach 3 Minuten Ruhe. Qwen3-TTS 1.7B Base, Apache-2.0; die Vorlage `dj-stimme.wav` ist eine künstliche Stimme, keine echte Person |
+| Hintergründe zu Liedern für den KI-DJ | schreibt nur `geschichten.db` und `gemini.key` im Ordner des Dienstes. An Wikipedia gehen Titel, Interpret und Album, an Gemini zusätzlich kurze Auszüge der gefundenen Artikel. Ohne Schlüssel gibt es nur belegte Jahreszahlen. Höchstens 40 Anfragen am Tag (einstellbar), Pause beim Videoschauen. Was noch fehlt, darf ein Gerät mit seinem eigenen Schlüssel schreiben; der Dienst prüft den Text und speichert ihn |
+| Tempo und Tonart messen | liest die Lieder nur, Ergebnisse im Ordner des Dienstes; braucht die Pakete der wortgenauen Liedtexte |
 | Videos umwandeln | Videos werden umgepackt oder neu kodiert, Originale bleiben in `.originale` (doppelter Platz) |
 
 **Schwache NAS:** „Bild neu kodieren“ aus lassen. Ein Film kann dort Tage dauern.

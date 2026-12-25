@@ -137,7 +137,7 @@ def main():
                     {"Id": "p", "Name": "Privat", "Type": "Movie", "Path": px("video/Privat/x.avi"), "LocalTrailerCount": 0, "ProductionYear": 2001}]
         t0 = tree(media)
         keys = [l.split('"')[1] for l in open(os.path.join(HERE, "ffconfig.py"), encoding="utf-8") if l.startswith('    ("') and l.count('", "') >= 5]
-        assert len(keys) == 27, keys
+        assert len(keys) == 30, keys
         block = """
 import subprocess, socket, urllib.request
 def deny(*a, **k): raise AssertionError(('network/process', a))

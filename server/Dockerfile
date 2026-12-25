@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 COPY requirements.txt /opt/fire-free/
 RUN pip install --no-cache-dir --only-binary=:all: -r /opt/fire-free/requirements.txt
-COPY *.py /opt/fire-free/
+COPY *.py dj-stimme.* /opt/fire-free/
 ENV FF_HOME=/config HOME=/config/.home PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 VOLUME /config
 EXPOSE 8095

@@ -1,11 +1,12 @@
 """
 /api/... on the status port, for the Fire Free apps. Every request needs the Jellyfin sign-in of its user: the app's
 Authorization header goes unchanged to Jellyfin's /Users/Me. History is only ever the caller's own; "platz" and "check"
-are for administrators.
+are for administrators. "takt" and "lauf" only name songs the caller's own song list contains. "stimme" speaks the text it is given.
 """
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -52,17 +53,18 @@ class Report:
 
 
 class Api:
-    def __init__(self, url, song_path, reports, maker, on, opener=urllib.request.urlopen):
+    def __init__(self, url, song_path, reports, maker, on, opener=urllib.request.urlopen, takt=None, voice=None, stories=None):
         """url() -> Jellyfin; song_path(id) -> file of an audio item; reports {"platz": Report, "check": Report}; on(switch)."""
         self.url, self.song_path, self.reports, self.maker, self.on, self.opener = url, song_path, reports, maker, on, opener
         self.users, self.lock, self.slots = {}, threading.Lock(), threading.BoundedSemaphore(4)
+        self.takt, self.songs, self.voice, self.stories = takt, {}, voice, stories
 
-    def ask(self, path, authorization):
+    def ask(self, path, authorization, timeout=10):
         """GET at Jellyfin with the caller's own sign-in -> (200, answer), (refusal code, None) or (503, None) when unreachable."""
         if not self.slots.acquire(timeout=5):
             return 503, None
         try:
-            with self.opener(urllib.request.Request(self.url() + path, headers={"Authorization": authorization, "Accept": "application/json"}), timeout=10) as r:
+            with self.opener(urllib.request.Request(self.url() + path, headers={"Authorization": authorization, "Accept": "application/json"}), timeout=timeout) as r:
                 return 200, json.load(r)
         except urllib.error.HTTPError as e:
             return (e.code if e.code in (400, 401, 403, 404) else 503), None
@@ -92,7 +94,7 @@ class Api:
             self.users[key] = (now + 60, who)
         return who
 
-    def answer(self, method, target, authorization):
+    def answer(self, method, target, authorization, body=b""):
         """-> (code, JSON object) or (200, path of an audio file)."""
         path, _, query = target.partition("?")
         who = self.user(authorization)
@@ -109,6 +111,12 @@ class Api:
             if not admin:
                 return 403, {"text": "nur für Administratoren"}
             return 200, self.reports[parts[0]].get(q.get("neu") == "1")
+        if method == "GET" and parts in (["takt"], ["lauf"]):
+            return self.tempo(uid, parts[0], q, authorization)
+        if parts == ["stimme"]:
+            return self.speak(method, uid, body)
+        if method == "POST" and parts in (["geschichten"], ["geschichten", "antwort"]):
+            return self.tell(uid, authorization, body, len(parts) == 2)
         if len(parts) == 2 and parts[0] == "karaoke":
             return self.song(method, uid, parts[1], authorization)
         return 404, {"text": "nicht gefunden"}
@@ -139,6 +147,85 @@ class Api:
         else:
             return 404, {"text": "nicht gefunden"}
         return 200, dict(out, aktiv=uid in playlog.chosen())
+
+    def visible(self, uid, authorization):
+        """Ids of every song this user may see, cached 10 min; None when Jellyfin cannot be asked.
+        The whole list, not Ids=...: a query for given ids may skip the user's library restrictions."""
+        with self.lock:
+            hit = self.songs.get(uid)
+        if hit and hit[0] > time.time():
+            return hit[1]
+        code, out = self.ask(f"/Items?userId={uid}&IncludeItemTypes=Audio&Recursive=true&EnableImages=false&EnableUserData=false", authorization, 60)
+        if code != 200 or not isinstance(out, dict):
+            return None
+        ids = {i.get("Id") for i in out.get("Items") or []}
+        with self.lock:
+            if len(self.songs) >= 32:
+                self.songs.clear()
+            self.songs[uid] = (time.time() + 600, ids)
+        return ids
+
+    def tempo(self, uid, what, q, authorization):
+        if not self.on("takt"):
+            return 403, {"text": "Messen ist ausgeschaltet"}
+        if not self.takt or not self.takt.file:
+            return 503, {"text": "Messung ist nicht bereit"}
+        if what == "takt":
+            ids = q.get("ids", "").split(",")
+            if len(ids) > 100 or not all(map(ID.match, ids)):
+                return 400, {"text": "ids: 1 bis 100 IDs, durch Komma getrennt"}
+        else:
+            try:
+                bpm, span, limit = float(q.get("bpm", "")), float(q.get("spanne", 6)), int(q.get("limit", 100))
+            except ValueError:
+                bpm = span = limit = math.nan
+            if not (40 <= bpm <= 250 and 0 <= span <= 30 and 1 <= limit <= 500):
+                return 400, {"text": "bpm=40..250, spanne=0..30, limit=1..500"}
+        seen = self.visible(uid, authorization)
+        if seen is None:
+            return 503, {"text": "Jellyfin antwortet nicht"}
+        if what == "takt":
+            got = self.takt.get([i for i in ids if i in seen])
+            return 200, {"lieder": {i: got.get(i, {"status": "nicht gefunden"}) for i in ids}, **self.takt.progress()}
+        return 200, {"lieder": self.takt.lauf(seen, bpm, span, limit), **self.takt.progress()}
+
+    def speak(self, method, uid, body):
+        """GET: is there a voice, which, and what it can say at once. POST {"text": ...}: the text as a WAV file, or 202 while it is being spoken."""
+        if not self.voice or not self.on("dj_stimme"):
+            return 403, {"text": "Die eigene DJ-Stimme ist ausgeschaltet"}
+        if method != "POST":
+            return 200, self.voice.status()
+        try:
+            text = json.loads(body)["text"]
+        except (ValueError, KeyError, TypeError):
+            return 400, {"text": "JSON mit text erwartet"}
+        return self.voice.say(uid, text)
+
+    def tell(self, uid, authorization, body, answer):
+        """{"ids": [...]} -> {"lieder": {id: {"art", "text"}}, "offen": [ids]}: the next text about each song. A POST: it is remembered as told.
+        "frei": the app may ask Gemini with its own key, see Stories.ask_for; `answer`: what came of that. "anfragen": how often the app asked Gemini since the last time."""
+        if not self.stories or not self.on("dj_geschichten"):
+            return 403, {"text": "Hintergründe zu Liedern sind ausgeschaltet"}
+        try:
+            job = json.loads(body)
+        except (ValueError, RecursionError):
+            job = None
+        if not isinstance(job, dict):
+            return 400, {"text": "JSON erwartet"}
+        ids, asked = job.get("ids"), job.get("anfragen")
+        asked = min(40, max(0, asked)) if type(asked) is int else 0
+        if answer:
+            text = job.get("antwort")
+            if text is not None and (not isinstance(text, str) or len(text) > 40000):
+                return 400, {"text": "Antwort zu lang"}
+            got = self.stories.answered(uid, job.get("auftrag"), text, job.get("verweigert") is True, asked)
+            return (409, {"text": "Kein offener Auftrag"}) if got is None else (200, {"lieder": got})
+        if not isinstance(ids, list) or not 0 < len(ids) <= 50 or not all(isinstance(i, str) and ID.match(i) for i in ids):
+            return 400, {"text": "JSON mit 1 bis 50 ids erwartet"}
+        seen = self.visible(uid, authorization)
+        if seen is None:
+            return 503, {"text": "Jellyfin antwortet nicht"}
+        return 200, self.stories.ask_for(uid, [i for i in dict.fromkeys(ids) if i in seen], job.get("frei") is True, job.get("jetzt") is True, asked)
 
     def song(self, method, uid, name, authorization):
         ident, audio = name.removesuffix(".m4a"), name.endswith(".m4a")
@@ -173,11 +260,12 @@ class Api:
             h.send_header("Content-Length", "0")
             h.end_headers()
             return
-        if method == "POST":  # nothing in the body counts; unread bytes would reset the connection
+        body = b""
+        if method == "POST":  # unread bytes would reset the connection
             n = h.headers.get("Content-Length") or "0"
-            h.rfile.read(min(int(n), 4096) if n.isdigit() else 0)
+            body = h.rfile.read(min(int(n), 160000 if h.path == "/api/geschichten/antwort" else 4096) if n.isdigit() else 0)
         try:
-            code, out = self.answer(method, h.path, h.headers.get("Authorization"))
+            code, out = self.answer(method, h.path, h.headers.get("Authorization"), body)
         except Exception as e:  # never the details to the outside
             code, out = 500, {"text": f"Fehler ({type(e).__name__})"}
         if isinstance(out, str):
@@ -225,7 +313,7 @@ def stream(h, path):
         span = byte_range(h.headers.get("Range"), size)
         h.send_response(416 if span is None else 206 if h.headers.get("Range") else 200)
         first, last = span or (0, -1)
-        for k, v in dict(AUTH, **{"Content-Type": "audio/mp4", "Content-Length": str(last - first + 1), "Accept-Ranges": "bytes",
+        for k, v in dict(AUTH, **{"Content-Type": "audio/wav" if path.endswith(".wav") else "audio/mp4", "Content-Length": str(last - first + 1), "Accept-Ranges": "bytes",
                                   "Cache-Control": "private, no-cache", "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges"}).items():
             h.send_header(k, v)
         if h.headers.get("Range"):
@@ -291,6 +379,44 @@ def self_check():
             assert api.reports["platz"].get()["filme"] == []
             assert api.answer("POST", "/api/karaoke/" + "c" * 32, a) == (200, {"status": "wartet"}) and any("/Items/" + "c" * 32 in u for u in seen)
             assert api.answer("GET", "/api/karaoke/" + "c" * 32 + ".m4a", a)[0] == 404 and api.answer("GET", "/api/karaoke/../x", a)[0] == 404
+            class FakeVoice:
+                def status(self): return {"bereit": True}
+                def say(self, uid, text): return 200, [uid, text]
+            assert api.answer("GET", "/api/stimme", a)[0] == 403  # a service without one
+            api.voice = FakeVoice()
+            assert api.answer("GET", "/api/stimme", a) == (200, {"bereit": True}) and api.answer("POST", "/api/stimme", None, b'{"text": "x"}')[0] == 401
+            assert api.answer("POST", "/api/stimme", a, '{"text": "Schön"}'.encode()) == (200, ["a" * 32, "Schön"])
+            for bad in (b"", b"[]", b"5", b"{}", b"\xff", b'{"text": "abge'):
+                assert api.answer("POST", "/api/stimme", a, bad)[0] == 400, bad
+            api.on = lambda k: k != "dj_stimme"
+            assert api.answer("POST", "/api/stimme", a, b'{"text": "x"}')[0] == 403
+            api.on = lambda k: True
+
+            class FakeTakt:
+                file = "x"
+                def get(self, ids): return {i: {"status": "fertig"} for i in ids}
+                def lauf(self, seen, bpm, span, limit): return [bpm, span, limit, sorted(seen)]
+                def progress(self): return {"gemessen": 1, "gesamt": 2}
+            api.takt = FakeTakt()
+            api.songs["a" * 32] = (time.time() + 60, {"c" * 32})
+            assert api.answer("GET", f"/api/takt?ids={'c' * 32},{'d' * 32}", a)[1]["lieder"] == {"c" * 32: {"status": "fertig"}, "d" * 32: {"status": "nicht gefunden"}}
+            class FakeStories:
+                def ask_for(self, uid, ids, free, now, asked): return {"lieder": {i: {"art": "jahr", "text": uid} for i in ids}, "offen": [free, now, asked]}
+                def answered(self, uid, key, text, refused, asked): return {key: text} if key == "k" else None
+            tell = lambda ids, auth=a: api.answer("POST", "/api/geschichten", auth, json.dumps({"ids": ids}).encode())  # noqa: E731
+            assert tell(["c" * 32])[0] == 403
+            api.stories = FakeStories()
+            assert tell(["c" * 32, "d" * 32, "c" * 32]) == (200, {"lieder": {"c" * 32: {"art": "jahr", "text": "a" * 32}}, "offen": [False, False, 0]}) and tell(["c" * 32], None)[0] == 401
+            assert [tell(x)[0] for x in ([], "c" * 32, ["x"], [5], ["c" * 32] * 51)] == [400] * 5 and api.answer("GET", "/api/geschichten", a)[0] == 404
+            back = lambda o: api.answer("POST", "/api/geschichten/antwort", a, json.dumps(o).encode())  # noqa: E731
+            assert back({"auftrag": "k", "antwort": "x"}) == (200, {"lieder": {"k": "x"}}) and back({"auftrag": "z"})[0] == 409 and back({"auftrag": "k", "antwort": "x" * 40001})[0] == 400 and back([])[0] == 400
+            assert api.answer("POST", "/api/geschichten", a, json.dumps({"ids": ["c" * 32], "frei": True, "anfragen": 10 ** 9}).encode())[1]["offen"] == [True, False, 40]
+            for bad in ("takt", "takt?ids=x", "takt?ids=" + ",".join(["c" * 32] * 101), "lauf", "lauf?bpm=nan", "lauf?bpm=160&spanne=inf", "lauf?bpm=160&limit=0"):
+                assert api.answer("GET", "/api/" + bad, a)[0] == 400, bad
+            assert api.answer("GET", "/api/lauf?bpm=160", a) == (200, {"lieder": [160.0, 6.0, 100, ["c" * 32]], "gemessen": 1, "gesamt": 2})
+            assert api.answer("GET", "/api/lauf?bpm=160", None)[0] == 401
+            api.songs.clear()
+            assert api.answer("GET", "/api/lauf?bpm=160", boss)[0] == 200 and api.songs["b" * 32][1] == set()
             down.append(1)
             assert api.answer("GET", "/api/karaoke/" + "c" * 32, a)[0] == 503  # signed in (cached), Jellyfin gone
             api.users.clear()
