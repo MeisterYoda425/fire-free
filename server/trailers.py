@@ -1451,7 +1451,7 @@ def lyrics_ready():
 
 
 def mem_available(path="/proc/meminfo"):
-    """MemAvailable in bytes plus half of the ZFS cache above its minimum (the kernel does not count it as available, yet ZFS
+    """MemAvailable in bytes plus three quarters of the ZFS cache above its minimum (the kernel does not count it as available, yet ZFS
     gives it back), None where unknown."""
     try:
         for ln in open(path, encoding="utf-8"):
@@ -1477,7 +1477,7 @@ def box_memory(folder="/sys/fs/cgroup"):
 def arc_spare(path="/proc/spl/kstat/zfs/arcstats"):
     try:
         d = {f[0]: int(f[2]) for f in (ln.split() for ln in open(path, encoding="utf-8")) if len(f) == 3 and f[2].isdigit()}
-        return max(0, d["size"] - d["c_min"]) // 2
+        return max(0, d["size"] - d["c_min"]) * 3 // 4  # measured: ZFS gave back this much while the voice model loaded
     except (OSError, ValueError, KeyError):
         return 0
 
