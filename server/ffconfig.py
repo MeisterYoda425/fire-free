@@ -63,6 +63,8 @@ FEATURES = [
     ("umwandeln_video", "Videos umwandeln", "· Bild neu kodieren", "s", "aus", "an", True, "Sehr viel Rechenzeit, auf schwachen NAS Tage je Film."),
     ("umwandeln_gpu", "Videos umwandeln", "· mit Grafikeinheit statt Prozessor", "s", "aus", "aus", False,
      "Braucht /dev/dri (Intel/AMD) oder NVIDIA im Container; sonst wird nicht neu kodiert."),
+    ("umwandeln_beim_schauen", "Videos umwandeln", "· weiterrechnen, während jemand schaut", "s", "aus", "aus", False,
+     "Aus: Neu kodieren macht Pause, solange ein Video läuft. An: schneller fertig, Videos starten dafür langsamer."),
     ("umwandeln_kleiner", "Videos umwandeln", "· große Filme und Folgen verkleinern", "s", "aus", "aus", True,
      "Nachts, alle Ton- und Untertitelspuren bleiben. Platz wird erst frei, wenn auch die Originale gelöscht werden."),
     ("umwandeln_originale_loeschen", "Videos umwandeln", "· geprüfte Originale nach 7 Tagen löschen", "s", "aus", "aus", True,

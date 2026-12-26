@@ -1524,7 +1524,7 @@ def someone_watches(ask=None, clock=time.time):
     return _WATCH[1]
 
 
-mediafix.WATCHING[0] = someone_watches
+mediafix.WATCHING[0] = lambda: not ffconfig.CUR.on("umwandeln_beim_schauen") and someone_watches()
 
 
 def lyrics_hold(p, held, want):

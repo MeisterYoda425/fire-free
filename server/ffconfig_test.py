@@ -37,7 +37,7 @@ def run():
         assert F.is_legacy(h2)
         c = F.bootstrap(logs.append, h2, env)
         assert c.legacy and "vorhandene Installation" in logs[-1] and not c.errors, c.errors
-        assert {f[0] for f in F.FEATURES if not c.on(f[0])} == {"wortgenau_laden", "dj_stimme", "dj_geschichten", "umwandeln_gpu", "umwandeln_kleiner", "umwandeln_originale_loeschen", "mix_erkennen"} and c.dry("mix_erkennen")
+        assert {f[0] for f in F.FEATURES if not c.on(f[0])} == {"wortgenau_laden", "dj_stimme", "dj_geschichten", "umwandeln_gpu", "umwandeln_beim_schauen", "umwandeln_kleiner", "umwandeln_originale_loeschen", "mix_erkennen"} and c.dry("mix_erkennen")
         if os.name != "nt":  # "/data/..." is an absolute path only there
             assert c.roots["filme"] == ["/data/Filme"] and c.convert_roots() == ["/data/Filme", "/data/Serien", "/data/GFilme", "/data/GSerien"], c.roots
             assert c.music_roots() == ["/data/Musik", "/data/Musik-Playlists"] and c.roots["musikvideos"] == ["/data/Musikvideos"]
