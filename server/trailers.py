@@ -601,6 +601,7 @@ def set_config(c):
     mediafix.KINDS = {k for k, s in (("remux", "umwandeln_umpacken"), ("audio", "umwandeln_ton"), ("video", "umwandeln_video")) if c.on(s)}
     mediafix.DRY[0] = os.path.join(HOME, "umwandlung-plan.txt") if c.dry("umwandeln") else None
     mediafix.HOURS[0], mediafix.GPU[0] = c.get("umwandeln_zeit"), c.on("umwandeln_gpu")
+    mediafix.SHRINK[0], mediafix.FREE[0] = c.on("umwandeln_kleiner"), c.on("umwandeln_originale_loeschen")
     mediafix.GEN[0] += 1
     ffconfig.guard(ffconfig.policy_for(c, extra=[LYRIC_HOME]))
 

@@ -61,6 +61,12 @@ KINDS = {"remux", "audio", "video"}  # what may be done (settings: umwandeln_ump
 DRY = [None]  # Probelauf: a path = only write the plan there, change nothing
 HOURS = [None]  # settings.ini umwandeln_zeit; CONVERT_HOURS (environment) wins
 GPU = [False]  # re-encode on the graphics unit
+SHRINK = [False]  # settings: umwandeln_kleiner. Big H.264 videos -> HEVC, uncompressed sound -> FLAC (lossless); every track stays
+SHRINK_CRF, SHRINK_PRESET = "20", "medium"
+SHRINK_KBPS = 3000  # H.264 pictures below this are small enough already
+SHRINK_MAX = 0.75  # a result bigger than this share of the source is thrown away, the source stays
+FREE = [False]  # settings: umwandeln_originale_loeschen
+FREE_DAYS = 7  # an original stays this long next to its converted film
 GEN = [0]  # counted up when the settings change: run() stops between two files and is called again
 _LOG = [print]
 _SAID = set()
@@ -194,6 +200,89 @@ def decide(info, ext):
     return {"kind": kind, "out": out, "reasons": reasons}
 
 
+def _tracks(info):
+    """What must survive a conversion: (kind, codec, language, channels, default, forced) of every sound and subtitle track."""
+    codec = lambda c: "flac" if c.startswith("pcm_") else "subrip" if c in SUB_TO_SRT or c == "srt" else c
+    lang = lambda x: "" if x == "und" else x
+    return [(s["type"], codec(s["codec"]), lang(s["lang"]), s.get("channels", 0), s["default"], "(forced)" in s["rest"])
+            for s in info["streams"] if s["type"] in ("audio", "subtitle")]
+
+
+def _count(info, kind):
+    return len([s for s in info["streams"] if s["type"] == kind])
+
+
+def shrink(info, plan):
+    """The plan that makes a finished file smaller, or None. Only SDR, progressive H.264 with a high picture bitrate
+    (HEVC would lose quality for little gain) and only files where decide() keeps every track."""
+    pics = [s for s in info["streams"] if s["type"] == "video" and not s["cover"]]
+    if plan["kind"] != "none" or len(pics) != 1 or not info["duration"]:
+        return None
+    v = pics[0]
+    sound = sum(int(m.group(1)) for s in info["streams"] if s["type"] == "audio" for m in [re.search(r"(\d+) kb/s", s["rest"])] if m)
+    kbps = v["kbps"] or info.get("kbps", 0) - sound
+    if v["codec"] != "h264" or v["hdr"] or v["interlaced"] or kbps < SHRINK_KBPS:
+        return None
+    out, by = [dict(o) for o in plan["out"]], {s["idx"]: s for s in info["streams"]}
+    for o in out:
+        s = by[o["src"]]
+        if s is v:
+            o.update(act="hevc", crf=SHRINK_CRF, preset=SHRINK_PRESET, w=v["w"], h=v["h"], kbps=kbps, color=v["color"])
+        elif re.fullmatch(r"pcm_(s16|s24)(le|be)", s["codec"]):
+            o["act"] = "flac"
+    return {"kind": "video", "shrink": True, "out": out, "reasons": [f"h264 {kbps} kb/s -> hevc"]}
+
+
+def covered(old, new):
+    """Does the converted film hold everything the original has? Returns '' or what is missing."""
+    if not old["duration"] or not new["duration"] or abs(old["duration"] - new["duration"]) > 1.0:
+        return f"Länge {old['duration']} / {new['duration']}"
+    left = [t[:4] for t in _tracks(new)]
+    for t in _tracks(old):
+        if t[0] == "subtitle" and t[1] in SUB_DROP:
+            return f"Untertitel {t[1]} fehlt"
+        if t[:4] not in left:
+            return f"Spur {t[1]} {t[2] or '?'} fehlt"
+        left.remove(t[:4])
+    pic = lambda i: max([s["h"] for s in i["streams"] if s["type"] == "video" and not s["cover"]] or [0])
+    if not pic(new) or pic(new) < pic(old) - 1:
+        return f"Bild {pic(old)} / {pic(new)}"
+    if _count(new, "attachment") < _count(old, "attachment"):
+        return "Schriften fehlen"
+    return ""
+
+
+def free_originals(exe, log, now=None):
+    """Delete originals that were set aside at least FREE_DAYS ago, but only where the converted film next to them is
+    complete (checked again now). Everything else stays and is named once. Returns (files, bytes)."""
+    now, n, size = now or time.time(), 0, 0
+    for lib in LIBRARIES:
+        store = os.path.join(lib, ".originale")
+        for d, dirs, files in os.walk(store):
+            dirs[:] = sorted(x for x in dirs if x != ".work")
+            for f in sorted(files):
+                plain, path = re.sub(r"\.\d+$", "", f), os.path.join(d, f)
+                if not plain.lower().endswith(VIDEO) or paused() or holding():
+                    continue
+                final = os.path.join(DATA if ffconfig.below(lib, DATA) else os.sep, os.path.relpath(d, store), os.path.splitext(plain)[0] + ".mkv")
+                try:
+                    st = os.stat(path)  # ctime = when it was moved here
+                    if now - st.st_ctime < FREE_DAYS * 86400 or st.st_nlink > 1:
+                        continue
+                    why = covered(probe(exe, path), probe(exe, final)) if os.path.isfile(final) else "kein Film dazu"
+                    if why:
+                        _say_once(f"Umwandlung: Original bleibt ({why}): {os.path.relpath(path, DATA)}")
+                        continue
+                    if not DRY[0]:
+                        os.remove(path)
+                    n, size = n + 1, size + st.st_size
+                except Exception as e:
+                    _say_once(f"✗ Umwandlung: Original nicht prüfbar: {f}: {str(e).splitlines()[0][:100] if str(e) else type(e).__name__}")
+    if n:
+        log(f"Umwandlung: {n} geprüfte Originale {'würden gelöscht' if DRY[0] else 'gelöscht'}, {size_de(size)} frei")
+    return n, size
+
+
 def vbv(o):
     """x265 params capping the bitrate at CAP_FACTOR x the source's (when known)."""
     if not CAP_FACTOR or not o.get("kbps"):
@@ -240,7 +329,7 @@ def build_cmd(exe, src, dst, plan):
             if enc:
                 cmd += [f"-c:{i}", enc] + [x.format(i=i) for x in GPU_ENC[enc]]
             else:
-                cmd += [f"-c:{i}", "libx265", f"-preset:{i}", PRESET, f"-crf:{i}", CRF, f"-pix_fmt:{i}", "yuv420p10le",
+                cmd += [f"-c:{i}", "libx265", f"-preset:{i}", o.get("preset", PRESET), f"-crf:{i}", o.get("crf", CRF), f"-pix_fmt:{i}", "yuv420p10le",
                         f"-x265-params:{i}", "log-level=error" + vbv(o)]
             if o.get("color") and "unknown" not in o["color"]:  # keep HDR10 / HLG / BT.709 tags explicitly
                 cs, pr, tr = o["color"]
@@ -257,12 +346,14 @@ def build_cmd(exe, src, dst, plan):
         elif a == "new":
             cmd += [f"-c:{i}", o["codec"], f"-b:{i}", o["br"], f"-ac:{i}", str(o["ch"]), f"-metadata:s:{i}", f"title={o['title']} (compat)",
                     f"-disposition:{i}", "+default"]
-        elif a == "srt":
-            cmd += [f"-c:{i}", "srt"]
+        elif a in ("srt", "flac"):
+            cmd += [f"-c:{i}", a]
         else:
             cmd += [f"-c:{i}", "copy"]
             if t == "audio" and o.get("clear_default"):
                 cmd += [f"-disposition:{i}", "-default"]
+    if plan.get("shrink"):
+        cmd += ["-default_mode", "passthrough"]  # the muxer must not mark a track as default by itself
     return cmd + ["-metadata", MARKER, "-f", "matroska", dst]
 
 
@@ -283,6 +374,9 @@ def verify(info_in, plan, info_out):
     di, do = info_in["duration"], info_out["duration"]
     if di and (do is None or abs(di - do) > 1.0):
         return f"duration {do} vs {di}"
+    if plan.get("shrink"):
+        if _tracks(info_in) != _tracks(info_out) or _count(info_in, "attachment") != _count(info_out, "attachment"):
+            return "Spuren weichen ab"
     return ""
 
 
@@ -527,6 +621,10 @@ def sibling_originals(path, backup=True):
 
 
 class SourceIncomplete(RuntimeError):
+    pass
+
+
+class NotSmaller(RuntimeError):
     pass
 
 
@@ -785,6 +883,8 @@ def convert(exe, path, owner, plan, info, tick=None, pending=None, intent=None):
             raise RuntimeError("verify: " + bad)
         if os.path.getmtime(path) != before:
             raise RuntimeError("source changed during conversion")
+        if plan.get("shrink") and os.path.getsize(tmp) > SHRINK_MAX * os.path.getsize(path):
+            raise NotSmaller(f"{size_de(os.path.getsize(path))} → {size_de(os.path.getsize(tmp))}")
         backup = backup_name(store, path)
         os.makedirs(os.path.dirname(backup), exist_ok=True)
         if intent and final != path:
@@ -858,13 +958,17 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
                 _say_once(f"✗ Umwandlung: Original ohne Film: {o}")
     except Exception as e:
         log(f"✗ Umwandlung: Aufräumen: {str(e).splitlines()[0][:120] if str(e) else type(e).__name__}")
-    changes = {"ok": {}, "fail": {}, "pend": {}}  # what THIS run learned; merged into the file's current content on every save
+    if FREE[0] and time.time() - run.freed > 86400:
+        run.freed = time.time()
+        free_originals(exe, log)
+    changes = {"ok": {}, "fail": {}, "pend": {}, "small": {}}  # what THIS run learned; merged into the file's current content on every save
 
     def load():
         st = load_json(state_path, {})
         mn = st.setdefault(SEEN_KEY, {})
         mn.setdefault("ok", {})
         mn.setdefault("fail", {})
+        mn.setdefault("small", {})  # path -> mtime of files shrink() has decided about
         if not isinstance(mn.get("pend"), dict):
             mn["pend"] = {}  # {final: source} of a swap in progress
         return st, mn
@@ -873,7 +977,7 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
         """Reload first: tidy_once may have renamed keys of the file meanwhile; only our own entries are put on top."""
         nonlocal state, mine
         state, mine = load()
-        for k in ("ok", "fail", "pend"):
+        for k in ("ok", "fail", "pend", "small"):
             mine[k].update(changes[k])
         for k in [k for k, v in mine["pend"].items() if v is None]:
             del mine["pend"][k]  # swap finished (None = done)
@@ -887,7 +991,7 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
             m = os.path.getmtime(path)
         except OSError:
             continue
-        if mine["ok"].get(path) == m or fail_blocks(mine["fail"].get(path), m) or time.time() - m < MIN_AGE:
+        if (mine["ok"].get(path) == m and (not SHRINK[0] or mine["small"].get(path) == m)) or fail_blocks(mine["fail"].get(path), m) or time.time() - m < MIN_AGE:
             continue
         try:
             info = probe(exe, path)
@@ -896,8 +1000,13 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
             log(f"✗ Umwandlung: {os.path.basename(path)} nicht lesbar: {str(e).splitlines()[0][:120] if str(e) else type(e).__name__}")
             changes["fail"][path] = fail_entry(mine["fail"].get(path), m, is_transient(e))
             continue
+        small = shrink(info, plan) if SHRINK[0] and "video" in KINDS else None
+        if small:
+            plan = small
         if plan["kind"] == "none":
             changes["ok"][path] = m
+            if SHRINK[0]:
+                changes["small"][path] = m
         elif plan["kind"] in KINDS:
             jobs.append((RANK[plan["kind"]], path, m, info, plan))
     commit()
@@ -955,6 +1064,14 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
             with BUSY:  # steps that move library files (exclusive()) wait for / skip this one
                 final, backup = convert(exe, path, owner, plan, info, tick=P.fraction if P else None, pending=mine["pend"],
                                         intent=lambda fin, src: (changes["pend"].__setitem__(fin, src), commit()))
+        except NotSmaller as e:
+            log(f"Umwandlung: {name} bleibt, wie es ist: kaum kleiner ({e})")
+            changes["ok"][path] = changes["small"][path] = m
+            commit()
+            heavy += 1
+            if P:
+                P.step(name)
+            continue
         except Exception as e:
             tr = is_transient(e) and not isinstance(e, SourceIncomplete)
             entry = fail_entry(mine["fail"].get(path), m, tr)
@@ -995,6 +1112,7 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
 
 run.last = None
 run.scanned = 0.0
+run.freed = 0.0
 
 
 def self_check():
@@ -1042,6 +1160,26 @@ def self_check():
     assert d(H264, AAC, "Subtitle: eia_608")["kind"] == "remux"
     cmd = build_cmd("ffmpeg", "a.avi", "b.mkv", d("Video: mpeg4 (Simple Profile), yuv420p, 853x479", AAC, ext=".avi"))
     assert "scale=trunc(iw/2)*2:trunc(ih/2)*2" in cmd and "libx265" in cmd and cmd[-1] == "b.mkv"
+    # shrinking: only big SDR H.264; every track stays, PCM becomes FLAC
+    def small(*lines, kb=9000):
+        text = f"Input #0, x, from 'f':\n  Duration: 01:00:00.00, start: 0.0, bitrate: {kb} kb/s\n" + "\n".join(f"  Stream #0:{i}: {l}" for i, l in enumerate(lines))
+        info = parse_probe(text)
+        return info, shrink(info, decide(info, ".mkv"))
+    PCM, SUB = "Audio: pcm_s16be, 48000 Hz, stereo, s16, 1536 kb/s", "Subtitle: hdmv_pgs_subtitle (forced)"
+    src, p = small(H264, AAC, PCM.replace("Audio", "Audio", 1), SUB, "Attachment: ttf")
+    assert p["shrink"] and [o["act"] for o in p["out"]] == ["hevc", "copy", "flac", "copy", "copy"], p
+    cmd = build_cmd("ffmpeg", "a.mkv", "b.mkv", p)
+    assert cmd[cmd.index("-crf:0") + 1] == SHRINK_CRF and cmd[cmd.index("-c:2") + 1] == "flac" and "passthrough" in cmd
+    assert small(H264, AAC, kb=2500)[1] is None and small(H264, PCM, PCM, AAC, kb=5500)[1] is None  # the sound is big, not the picture
+    assert small("Video: hevc (Main), yuv420p(tv), 1920x1080", AAC)[1] is None and small(HEVC10, AAC)[1] is None
+    assert small(H264.replace("progressive", "top first"), AAC)[1] is None and small(H264, AAC, "Subtitle: eia_608")[1] is None
+    X265, FLAC = "Video: hevc (Main 10), yuv420p10le(tv), 1920x1080", "Audio: flac, 48000 Hz, stereo, s16"
+    good = small(X265, AAC, FLAC, SUB, "Attachment: ttf")[0]
+    assert verify(src, p, good) == "" and covered(src, good) == ""
+    for bad in ((X265, AAC, FLAC, SUB), (X265, AAC, FLAC, SUB.replace(" (forced)", ""), "Attachment: ttf"), (X265, FLAC, AAC, SUB, "Attachment: ttf")):
+        assert verify(src, p, small(*bad)[0]), bad
+    assert "fehlt" in covered(src, small(X265, AAC, SUB, "Attachment: ttf")[0]) and "Schriften" in covered(src, small(X265, AAC, FLAC, SUB)[0])
+    assert "Bild" in covered(src, small(X265.replace("1920x1080", "1280x720"), AAC, FLAC, SUB, "Attachment: ttf")[0])
     # probe parsing details
     assert channels_of(", 48000 Hz, 7.1, s32") == 8 and channels_of(", 44100 Hz, mono, fltp") == 1
     assert parse_probe("  Duration: 01:42:03.50, start: 0")["duration"] == 6123.5
