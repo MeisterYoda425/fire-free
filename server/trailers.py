@@ -1930,7 +1930,7 @@ TAKT = beats.Takt(takt_command, takt_env, takt_songs, takt_problem, takt_busy, l
 APP = appapi.Api(lambda: URL, words_item_path,
                  {"platz": appapi.Report(lambda: platz.build(api), log),
                   "check": appapi.Report(lambda: libcheck.build(api, ffconfig.CUR.roots["musik"] + ffconfig.CUR.roots["playlists"]), log)},
-                 KARAOKE, lambda key: ffconfig.CUR.on(key), takt=TAKT, voice=VOICE, stories=STORIES)
+                 KARAOKE, lambda key: ffconfig.CUR.on(key), takt=TAKT, voice=VOICE, stories=STORIES, settings=(settings_view, do_settings))
 
 
 def target_for(item):
@@ -3368,8 +3368,11 @@ def api_http_check():
             def path(self, i): return song
             def request(self, i, s, user): return {"status": "wartet"}
 
-        me = lambda req, timeout: io.BytesIO(json.dumps({"Id": "a" * 32, "Type": "Audio", "RunTimeTicks": 10 ** 9}).encode())
-        APP = appapi.Api(lambda: "http://jf", lambda i: song, {}, Maker(), lambda k: True, me)
+        me = lambda req, timeout: io.BytesIO(json.dumps({"Id": "a" * 32, "Type": "Audio", "RunTimeTicks": 10 ** 9,
+                                                         "Policy": {"IsAdministrator": "boss" in req.get_header("Authorization")}}).encode())
+        saved = []
+        APP = appapi.Api(lambda: "http://jf", lambda i: song, {}, Maker(), lambda k: True, me,
+                         settings=(lambda: ["schalter"], lambda b: (saved.append(b), (428, "sicher?", None))[1]))
         srv = StatusServer(("127.0.0.1", 0), StatusHandler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -3390,6 +3393,13 @@ def api_http_check():
             assert code == 204 and "Authorization" in head["Access-Control-Allow-Headers"], code
             code, _, body = call("POST", one, Authorization=ok)
             assert (code, json.loads(body)) == (200, {"status": "wartet"}), (code, body)
+            boss, own = 'MediaBrowser Token="boss"', "/api/einstellungen"
+            assert call("GET", own)[0] == 401 and call("GET", own, Authorization=ok)[0] == call("POST", own, Authorization=ok)[0] == 403 and not saved
+            code, _, body = call("GET", own, Authorization=boss)
+            assert (code, json.loads(body)) == (200, {"funktionen": ["schalter"]}), (code, body)
+            code, _, body = call("POST", own, Authorization=boss)
+            assert (code, json.loads(body)) == (428, {"text": "sicher?"}), (code, body)
+            assert saved == [{"aktion": "funktion", "id": None, "wert": None, "bestaetigt": False}], saved  # nothing but switches gets through
             assert call("POST", "/aktion", Authorization=ok)[0] in (401, 403)  # a Jellyfin sign-in opens none of the status page's buttons
             code, head, body = call("GET", one + ".m4a", Authorization=ok)
             assert (code, body, head["Content-Type"]) == (200, b"0123456789", "audio/mp4"), (code, body)

@@ -53,11 +53,11 @@ class Report:
 
 
 class Api:
-    def __init__(self, url, song_path, reports, maker, on, opener=urllib.request.urlopen, takt=None, voice=None, stories=None):
+    def __init__(self, url, song_path, reports, maker, on, opener=urllib.request.urlopen, takt=None, voice=None, stories=None, settings=None):
         """url() -> Jellyfin; song_path(id) -> file of an audio item; reports {"platz": Report, "check": Report}; on(switch)."""
         self.url, self.song_path, self.reports, self.maker, self.on, self.opener = url, song_path, reports, maker, on, opener
         self.users, self.lock, self.slots = {}, threading.Lock(), threading.BoundedSemaphore(4)
-        self.takt, self.songs, self.voice, self.stories = takt, {}, voice, stories
+        self.takt, self.songs, self.voice, self.stories, self.settings = takt, {}, voice, stories, settings  # settings: (list, save)
 
     def ask(self, path, authorization, timeout=10):
         """GET at Jellyfin with the caller's own sign-in -> (200, answer), (refusal code, None) or (503, None) when unreachable."""
@@ -111,6 +111,8 @@ class Api:
             if not admin:
                 return 403, {"text": "nur für Administratoren"}
             return 200, self.reports[parts[0]].get(q.get("neu") == "1")
+        if parts == ["einstellungen"] and self.settings:
+            return self.switches(method, admin, body)
         if method == "GET" and parts in (["takt"], ["lauf"]):
             return self.tempo(uid, parts[0], q, authorization)
         if parts == ["stimme"]:
@@ -120,6 +122,21 @@ class Api:
         if len(parts) == 2 and parts[0] == "karaoke":
             return self.song(method, uid, parts[1], authorization)
         return 404, {"text": "nicht gefunden"}
+
+    def switches(self, method, admin, body):
+        """The switches of the status page for Jellyfin administrators; only these, never folders, keys or passwords."""
+        if not admin:
+            return 403, {"text": "nur für Administratoren"}
+        if method == "GET":
+            return 200, {"funktionen": self.settings[0]()}
+        try:
+            d = json.loads(body)
+        except ValueError:
+            d = None
+        if not isinstance(d, dict):
+            return 400, {"text": "unbekannte Einstellung"}
+        code, text, _ = self.settings[1]({"aktion": "funktion", "id": d.get("id"), "wert": d.get("wert"), "bestaetigt": d.get("bestaetigt") is True})
+        return code, {"text": text}
 
     def history(self, uid, what, q):
         def num(key, default, top):
