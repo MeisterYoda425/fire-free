@@ -914,6 +914,12 @@ SAMPLE_RE = re.compile(r"(^|[-._ ])sample([-._ ]\d+)?\.[a-z0-9]+$")  # release s
 RANK = {"remux": 0, "audio": 1, "video": 2}
 
 
+def order(job):
+    """Cheap jobs first, then shrinking (highest bitrate first: most space per hour), then the other re-encodes."""
+    rank, path, _m, info, plan = job
+    return (rank, 0, -info["kbps"], path) if plan.get("shrink") else (rank, 1, 0, path)
+
+
 def find_files():
     for lib in LIBRARIES:
         for d, dirs, files in os.walk(lib):
@@ -1025,12 +1031,12 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
 
     def publish():
         QUEUE[:] = [{"id": job_id(j[1]), "name": os.path.basename(j[1]), "art": KIND_DE[j[4]["kind"]]}
-                    for j in sorted(jobs, key=lambda j: (j[0], j[1]))[:60]]
+                    for j in sorted(jobs, key=order)[:60]]
         PRIORITY[:] = [i for i in PRIORITY if any(q["id"] == i for q in QUEUE)]
 
     def pick():
         """Next job: files chosen on the status page first, then cheap before heavy; no re-encode outside the night window."""
-        for j in sorted(jobs, key=lambda j: (PRIORITY.index(job_id(j[1])) if job_id(j[1]) in PRIORITY else 99, j[0], j[1])):
+        for j in sorted(jobs, key=lambda j: (PRIORITY.index(job_id(j[1])) if job_id(j[1]) in PRIORITY else 99, order(j))):
             if j[0] == 2 and (not window_open() or (GPU[0] and not gpu_encoder(exe))):
                 continue
             if j[0] > 0 and (heavy >= MAX_PER_RUN or time.time() - start > MAX_HEAVY_SECONDS):
@@ -1180,6 +1186,8 @@ def self_check():
         assert verify(src, p, small(*bad)[0]), bad
     assert "fehlt" in covered(src, small(X265, AAC, SUB, "Attachment: ttf")[0]) and "Schriften" in covered(src, small(X265, AAC, FLAC, SUB)[0])
     assert "Bild" in covered(src, small(X265.replace("1920x1080", "1280x720"), AAC, FLAC, SUB, "Attachment: ttf")[0])
+    jobs = [(2, "a", 0, {"kbps": 1}, {}), (2, "b", 0, {"kbps": 5}, {"shrink": True}), (2, "c", 0, {"kbps": 9}, {"shrink": True}), (0, "d", 0, {"kbps": 1}, {})]
+    assert [j[1] for j in sorted(jobs, key=order)] == ["d", "c", "b", "a"]
     # probe parsing details
     assert channels_of(", 48000 Hz, 7.1, s32") == 8 and channels_of(", 44100 Hz, mono, fltp") == 1
     assert parse_probe("  Duration: 01:42:03.50, start: 0")["duration"] == 6123.5
