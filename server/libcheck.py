@@ -1,5 +1,5 @@
 """
-Library check, read only: missing covers, songs without lyrics, possible duplicates, episodes in the wrong season.
+Library check, read only: missing covers, songs without lyrics, possible duplicates, episodes in the wrong season, broken videos.
 """
 import os
 import re
@@ -38,8 +38,10 @@ def has_lyrics(path, folders):
     return folders[d] is None or stem + ".lrc" in folders[d] or stem + ".txt" in folders[d]
 
 
-def build(api, music_roots):
-    cover, words, season, dups, folders = [], [], [], {}, {}
+def build(api, music_roots, broken=None):
+    """broken: ({path: what is wrong}, number of checked files) of the video check (mediafix.broken)."""
+    cover, words, season, dups, folders, bad = [], [], [], {}, {}, []
+    faults, checked = broken or ({}, 0)
     for i in pages(api, {"includeItemTypes": "Movie,Series,MusicAlbum,Audio,Episode", "fields": "Path,MediaSources", "enableImages": "true"}):
         kind, path = i.get("Type"), i.get("Path") or ""
         root = next((r for r in music_roots if path.startswith(r.rstrip("/\\") + "/") or path.startswith(r.rstrip("/\\") + os.sep)), "")
@@ -48,6 +50,8 @@ def build(api, music_roots):
         if not (i.get("ImageTags") or {}).get("Primary"):
             if kind in ("Movie", "Series", "MusicAlbum") or (kind == "Audio" and not i.get("AlbumPrimaryImageTag")):
                 cover.append(entry(i))
+        if path in faults:
+            bad.append(dict(entry(i), grund=faults[path]))
         key = None
         if kind == "Audio":
             if path and not i.get("HasLyrics") and not has_lyrics(path, folders):
@@ -74,7 +78,8 @@ def build(api, music_roots):
             dups.setdefault(key, []).append(dict(entry(i), bytes=sum(m.get("Size") or 0 for m in i.get("MediaSources") or [])))
     groups = [g for g in dups.values() if len(g) > 1]
     part = lambda xs: {"anzahl": len(xs), "liste": xs[:MAX]}
-    return {"ohne_cover": part(cover), "ohne_liedtext": part(words), "dubletten": part(groups), "falsche_staffel": part(season)}
+    return {"ohne_cover": part(cover), "ohne_liedtext": part(words), "dubletten": part(groups), "falsche_staffel": part(season),
+            "kaputte_videos": dict(part(bad), geprueft=checked)}
 
 
 def self_check():
@@ -89,7 +94,8 @@ def self_check():
                  song("Zwei", "zwei.flac", "PL", HasLyrics=True), song("Eins", "eins.flac"), song("Zwei", "zwei.flac"), song("Zwei!", "zwei (1).flac", AlbumPrimaryImageTag=None),
                  song("Eins", "eins.flac", "PL", HasLyrics=True), {"Id": "m", "Type": "Movie", "Name": "F", "ImageTags": {"Primary": "1"}},
                  ep("ok", 2, "/x/Season 02/X S02E01.mkv"), ep("no", 1, "/x/Season 02/X S02E01.mkv"), ep("sp", 0, "/x/Specials/X S00E01.mkv")]
-        r = build(lambda p: {"Items": items if "startIndex=0" in p else []}, [d + "/Musik", d + "/PL"])
+        r = build(lambda p: {"Items": items if "startIndex=0" in p else []}, [d + "/Musik", d + "/PL"], ({"/x/Season 02/X S02E01.mkv": "Lässt sich nicht öffnen", "/weg.mkv": "x"}, 7))
+        assert r["kaputte_videos"]["anzahl"] == 2 and r["kaputte_videos"]["geprueft"] == 7 and r["kaputte_videos"]["liste"][0]["grund"] == "Lässt sich nicht öffnen", r
         assert [e["name"] for e in r["ohne_liedtext"]["liste"]] == ["Zwei", "Zwei!"], r["ohne_liedtext"]
         assert [e["name"] for e in r["ohne_cover"]["liste"]] == ["Zwei!"], r["ohne_cover"]  # episodes are not checked for covers
         assert [[e["name"] for e in g] for g in r["dubletten"]["liste"]] == [["Zwei", "Zwei!"]], r["dubletten"]

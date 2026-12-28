@@ -54,6 +54,8 @@ HOLD = threading.Event()  # set: start no further file (the service wants to res
 WANT = {}  # step/restart name -> last asked (time): it waits for the running conversion, so NO new one starts meanwhile (no starving)
 WANT_TTL = 48 * 3600  # an entry nobody renews any more (thread gone) stops holding after this long
 BUSY = threading.Lock()  # held while one file is converted (also outside ffmpeg: probe, verify, swap); exclusive() takes it for moves
+QUIT = threading.Event()  # the service is ending: the killed file did not fail, and no other one starts
+READERS = set()  # processes that only read a file to its end (read_reach)
 CHILDREN = set()  # running ffmpeg processes (a service shutdown kills them, also a stopped one)
 QUEUE = []  # waiting files for the status page: [{"id", "name", "art"}] (no paths)
 PRIORITY = []  # ids picked with "Diese Datei zuerst", in click order
@@ -142,8 +144,10 @@ def decide(info, ext):
     kind: none = nothing to do; remux = container/subtitle only (lossless, fast); audio = adds a compatible audio track;
     video = at least one video stream is re-encoded. Stream plan: {'src': input idx, 'type', 'act', ...}."""
     st = info["streams"]
-    reasons, vids, auds, subs, atts = [], [], [], [], []
+    reasons, vids, auds, subs, atts, shown = [], [], [], [], [], set()
     for s in st:
+        if s["type"] == "subtitle" and s["default"]:
+            shown.add(s["idx"])
         if s["type"] == "video":
             if s["cover"]:
                 vids.append({"src": s["idx"], "type": "video", "act": "copy", "cover": True})
@@ -187,6 +191,8 @@ def decide(info, ext):
                 a["clear_default"] = True
             reasons.append(f"default audio {main['codec']} {ch}ch -> add {new['codec']} {new['br']}")
             kind = "audio"
+    for s in subs:
+        s["default"] = s["src"] in shown
     out += auds + subs + atts
     if any(v["act"] == "hevc" for v in vids):
         kind = "video"
@@ -269,7 +275,10 @@ def free_originals(exe, log, now=None):
                     st = os.stat(path)  # ctime = when it was moved here
                     if now - st.st_ctime < FREE_DAYS * 86400 or st.st_nlink > 1:
                         continue
-                    why = covered(probe(exe, path), probe(exe, final)) if os.path.isfile(final) else "kein Film dazu"
+                    new = probe(exe, final) if os.path.isfile(final) else None
+                    why = covered(probe(exe, path), new) if new else "kein Film dazu"
+                    if not why and (reach_of(exe, final, new["duration"], WATCHING[0]) or 0) < new["duration"] * 0.98:  # a header still names the full length when the end is gone
+                        why = "neuer Film nicht bis zum Ende lesbar"
                     if why:
                         _say_once(f"Umwandlung: Original bleibt ({why}): {os.path.relpath(path, DATA)}")
                         continue
@@ -352,6 +361,8 @@ def build_cmd(exe, src, dst, plan):
             cmd += [f"-c:{i}", "copy"]
             if t == "audio" and o.get("clear_default"):
                 cmd += [f"-disposition:{i}", "-default"]
+        if t in ("audio", "subtitle") and o.get("default") is False:  # else ffmpeg marks the first of several unmarked tracks: subtitles nobody asked for
+            cmd += [f"-disposition:{i}", "-default"]
     if plan.get("shrink"):
         cmd += ["-default_mode", "passthrough"]  # the muxer must not mark a track as default by itself
     return cmd + ["-metadata", MARKER, "-f", "matroska", dst]
@@ -444,6 +455,8 @@ def paused():
 
 
 def kill_children():
+    """The service ends."""
+    QUIT.set()
     for p in list(CHILDREN):
         try:
             p.kill()  # SIGKILL also ends a stopped process
@@ -600,6 +613,113 @@ def tail_reach(exe, path, dur, window=60):
     return max(0.0, dur - window) + tail if tail >= 1.0 else 0.0
 
 
+def read_reach(exe, path, stop=None, timeout=2 * 3600, poll=2):
+    """Reads the whole file (no decoding, lowest priority): seconds until its data ends. None = no verdict (stop() became true, killed,
+    timeout, read error)."""
+    cmd = [exe, "-hide_banner", "-v", "error", "-stats", "-nostdin", "-i", path, "-map", "0:v:0?", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-f", "null", "-"]
+    with tempfile.TemporaryFile("w+", errors="replace") as errf:
+        p = subprocess.Popen((["nice", "-n", "19"] if shutil.which("nice") else []) + cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errf)
+        READERS.add(p)
+        try:
+            end = time.time() + timeout
+            while True:
+                try:
+                    p.wait(poll)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.time() > end or (stop and stop()):
+                        return None
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            READERS.discard(p)
+        errf.seek(0)
+        text = errf.read()
+    if p.returncode < 0 or TRANSIENT_TEXT.search(text):
+        return None
+    t = re.findall(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    return int(t[-1][0]) * 3600 + int(t[-1][1]) * 60 + float(t[-1][2]) if t else 0.0
+
+
+def stop_reading():
+    for p in list(READERS):
+        try:
+            p.kill()
+        except OSError:
+            pass
+
+
+def reach_of(exe, path, dur, stop=None):
+    """Where the file really ends (s), None = no verdict. The look at its end is cheap; only when that finds no good end is the whole file read."""
+    reach = tail_reach(exe, path, dur) if dur and dur >= 120 else None
+    return reach if reach is not None and reach >= dur * 0.98 else read_reach(exe, path, stop)
+
+
+# ---------- broken videos (only reported, nothing is changed) ----------
+
+CHECK_PAUSE = 20  # s between two files
+CHECK_AGAIN = 7 * 86400  # a finding is looked at again after this long (it may have been the disk, not the file)
+
+
+def examine(exe, path, stop=None):
+    """'' = fine, a German sentence = broken, None = no verdict."""
+    info = probe(exe, path)
+    dur = info["duration"]
+    if not any(s["type"] == "video" and not s["cover"] for s in info["streams"]):
+        return "Lässt sich nicht öffnen"
+    reach = reach_of(exe, path, dur, stop)
+    if reach is None:
+        return None
+    if reach < 1 and (not dur or dur >= 2):
+        return "Lässt sich nicht abspielen"
+    if dur and reach < dur * 0.98 and dur - reach > 2:
+        return f"Bricht nach {hm(reach)} ab, sollte {hm(dur)} lang sein"
+    full = max([probe(exe, o)["duration"] or 0 for o in sibling_originals(path)], default=0)
+    return f"Nur {hm(dur)} lang, das Original hat {hm(full)}" if dur and dur >= 120 and full > dur * 1.02 else ""
+
+
+def check_videos(exe, state_path, load_json, save_json, log, busy, wait):
+    """One round over all videos, one after the other. busy() = something else goes first; wait(s) -> True = the service ends.
+    State: {path: [size, mtime, finding, checked at]}; what did not change is not read again."""
+    seen, n = load_json(state_path, {}), 0  # shortcut: entries of deleted files stay (about 150 bytes each), prune when the file gets big
+    for path in list(find_files()):
+        while busy():
+            if wait(60):
+                return save_json(state_path, seen)
+        try:
+            st, old = os.stat(path), seen.get(path)
+            if time.time() - st.st_mtime < MIN_AGE or (old and old[:2] == [st.st_size, st.st_mtime] and (not old[2] or time.time() - old[3] < CHECK_AGAIN)):
+                continue
+            why, now = examine(exe, path, busy), os.stat(path)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if why is not None and (now.st_size, now.st_mtime) == (st.st_size, st.st_mtime):
+            seen[path] = [st.st_size, st.st_mtime, why, int(time.time())]
+            n += 1
+            if why and not (old and old[2] == why):
+                log(f"✗ Kaputtes Video: {os.path.relpath(path, lib_of(path))}: {why}")
+            if why or n % 20 == 0:
+                save_json(state_path, seen)
+        if wait(CHECK_PAUSE):
+            break
+    save_json(state_path, seen)
+
+
+def broken(state_path, load_json):
+    """({path: finding} of files that are still as they were checked, number of checked files)."""
+    seen, out = load_json(state_path, {}), {}
+    for path, (size, mtime, why, _t) in seen.items():
+        if why:
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if [st.st_size, st.st_mtime] == [size, mtime]:
+                out[path] = why
+    return out, len(seen)
+
+
 def sibling_originals(path, backup=True):
     """Stored originals of this file: `<library>/.originale/<same folder>/<same name>.<any ext>[.N]` and (backup=True)
     the older `/data/Originale/...`. Read-only, creates nothing."""
@@ -669,6 +789,7 @@ class Transient(RuntimeError):
 
 TRANSIENT_ERRNO = {errno.ENOSPC, errno.EIO, errno.EDQUOT, errno.ENOMEM, errno.EBUSY, errno.ENOENT}
 TRANSIENT_TEXT = re.compile(r"no space left|input/output error|disk quota|cannot allocate memory|stale file|timed? ?out", re.I)
+RULES = 2  # counted up when a cause of failures in this script is fixed: remembered failures are then tried once more
 RETRY_AFTER, RETRY_MAX = 24 * 3600, 5  # a transient failure is retried after 24 h, 48 h, ... at most 5 times
 
 
@@ -764,7 +885,7 @@ def run_ffmpeg(cmd, timeout, duration, tick=None, gate=None, note=None, poll=5):
         if p.returncode != 0:
             errf.seek(0)
             lines = errf.read().strip().splitlines()
-            msg = "Zeitüberschreitung" if late else (lines[-1] if lines else "ffmpeg failed")
+            msg = "Zeitüberschreitung" if late else f"beendet (Signal {-p.returncode})" if p.returncode < 0 else (lines[-1] if lines else "ffmpeg failed")
             if late or (p.returncode or 0) < 0:  # timeout / killed by a signal: not the file's fault, tried again later
                 raise Transient(msg)
             raise RuntimeError(msg)
@@ -960,8 +1081,9 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
             clean_work()
         if time.time() - run.scanned > 3600:  # the originals tree is only listed once an hour
             run.scanned = time.time()
-            for o in orphans()[:20]:
-                _say_once(f"✗ Umwandlung: Original ohne Film: {o}")
+            alone = orphans()
+            if alone:  # one line: the page keeps only the last ten problems
+                _say_once(f"✗ Umwandlung: {len(alone)} Originale ohne Film (bleiben liegen), z. B. {alone[0]}")
     except Exception as e:
         log(f"✗ Umwandlung: Aufräumen: {str(e).splitlines()[0][:120] if str(e) else type(e).__name__}")
     if FREE[0] and time.time() - run.freed > 86400:
@@ -973,7 +1095,8 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
         st = load_json(state_path, {})
         mn = st.setdefault(SEEN_KEY, {})
         mn.setdefault("ok", {})
-        mn.setdefault("fail", {})
+        if mn.get("rules") != RULES:
+            mn["fail"], mn["rules"] = {}, RULES
         mn.setdefault("small", {})  # path -> mtime of files shrink() has decided about
         if not isinstance(mn.get("pend"), dict):
             mn["pend"] = {}  # {final: source} of a swap in progress
@@ -1016,6 +1139,7 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
         elif plan["kind"] in KINDS:
             jobs.append((RANK[plan["kind"]], path, m, info, plan))
     commit()
+    run.idle = not jobs
     converted = heavy = failed = 0
     start = time.time()
     P = None
@@ -1049,8 +1173,9 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
             with open(DRY[0], "w", encoding="utf-8") as f:
                 f.writelines(f"{KIND_DE[j[4]['kind']]}: {j[1]}\n" for j in sorted(jobs, key=lambda j: (j[0], j[1])))
         log(f"Umwandlung (Probelauf): {len(jobs)} Dateien würden umgewandelt, nichts geändert" + (f" (Liste: {os.path.basename(DRY[0])})" if jobs else ""))
+        run.idle = True
         return 0
-    while jobs and not paused() and not holding() and gen == GEN[0]:
+    while jobs and not QUIT.is_set() and not paused() and not holding() and gen == GEN[0]:
         publish()
         job = pick()
         if not job:
@@ -1061,7 +1186,12 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
             PRIORITY.remove(job_id(path))
         t0 = time.time()
         name = os.path.basename(path)
-        size0 = os.path.getsize(path)
+        try:
+            size0 = os.path.getsize(path)
+            if os.path.getmtime(path) != m:
+                continue  # another file by now: the plan is for the old one, the next look makes a new plan
+        except OSError:
+            continue  # deleted or moved while it waited (hours or days)
         dur = info["duration"]
         log(f"▶ Umwandlung: {name} ({KIND_DE[plan['kind']]}, {hm(dur) if dur else 'Länge unbekannt'})")
         if P:
@@ -1079,6 +1209,8 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
                 P.step(name)
             continue
         except Exception as e:
+            if QUIT.is_set():
+                return converted
             tr = is_transient(e) and not isinstance(e, SourceIncomplete)
             entry = fail_entry(mine["fail"].get(path), m, tr)
             if isinstance(e, SourceIncomplete):
@@ -1108,6 +1240,7 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
         if P:
             P.step(name)
     publish()
+    run.idle = not jobs
     if P:
         P.done(f"{converted} Dateien umgewandelt" + (f", {failed} fehlgeschlagen" if failed else "") if converted or failed else "wartet",
                quiet=not (converted or failed))
@@ -1117,6 +1250,7 @@ def run(log, state_path, load_json, save_json, ffmpeg, owner, api=None, progress
 
 
 run.last = None
+run.idle = False  # True: looked at everything, nothing is waiting
 run.scanned = 0.0
 run.freed = 0.0
 
@@ -1384,6 +1518,70 @@ def self_check():
                 subprocess.run([exe_, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"testsrc=d={secs}:s=64x64:r=10", "-f", "lavfi", "-i",
                                 f"sine=d={secs}", "-c:v", "mpeg4", "-c:a", "aac"] + (["-metadata", MARKER] if marker else []) + [out], check=True, timeout=120)
                 return out
+            # unmarked subtitles stay unmarked (ffmpeg marks the first of several), a forced one stays forced
+            srt, marked = os.path.join(d, "s.srt"), os.path.join(d, "subs.mkv")
+            with open(srt, "w") as f:
+                f.write("1\n00:00:00,000 --> 00:00:01,000\nx\n")
+            two = make("two.mkv", 3, False)
+            subprocess.run([exe_, "-v", "error", "-y", "-i", two, "-i", srt, "-i", srt, "-map", "0", "-map", "1", "-map", "2", "-c", "copy", "-c:s", "srt",
+                            "-disposition:2", "0", "-disposition:3", "forced", marked], check=True, timeout=120)
+            inf = probe(exe_, marked)
+            plan = decide(inf, ".avi")
+            subprocess.run(build_cmd(exe_, marked, two, dict(plan, out=[dict(o, act="copy") for o in plan["out"]])), check=True, capture_output=True, timeout=120)
+            assert [t[4:] for t in _tracks(probe(exe_, two)) if t[0] == "subtitle"] == [(False, False), (False, True)] == [t[4:] for t in _tracks(inf) if t[0] == "subtitle"]
+            # a cut-off film: its header still names the full length, reading it finds the end
+            whole, cut = make("whole.mkv", 150, False), os.path.join(d, "cut.mkv")
+            with open(whole, "rb") as f, open(cut, "wb") as g:
+                g.write(f.read(os.path.getsize(whole) // 2))
+            assert covered(probe(exe_, whole), probe(exe_, cut)) == "" and examine(exe_, whole) == ""
+            late = os.path.join(d, "late.mkv")  # a subtitle long after the picture makes the file longer, not broken
+            with open(srt, "w") as f:
+                f.write("1\n00:00:01,000 --> 00:00:02,000\nx\n\n2\n00:03:18,000 --> 00:03:20,000\ny\n")
+            subprocess.run([exe_, "-v", "error", "-y", "-i", whole, "-i", srt, "-map", "0", "-map", "1", "-c", "copy", "-c:s", "srt", late], check=True, timeout=120)
+            assert probe(exe_, late)["duration"] > 195 and examine(exe_, late) == "", (probe(exe_, late)["duration"], examine(exe_, late))
+            assert re.fullmatch(r"Bricht nach .* ab, sollte .* lang sein", examine(exe_, cut)) and 50 < read_reach(exe_, cut) < 100
+            real_popen = subprocess.Popen
+            subprocess.Popen = lambda cmd, **k: real_popen([sys.executable, "-c", "import time;time.sleep(60)"], **k)
+            try:
+                t0 = time.time()
+                assert read_reach(exe_, cut, stop=lambda: True, poll=.05) is None and time.time() - t0 < 20 and not READERS  # somebody watches: ended, no verdict
+            finally:
+                subprocess.Popen = real_popen
+            lib, old_libs, old_age, old_data = os.path.join(d, "Lib2"), list(LIBRARIES), MIN_AGE, DATA
+            LIBRARIES[:], globals()["MIN_AGE"], DATA = [lib], -1, d
+            try:
+                os.makedirs(os.path.join(lib, "A"))
+                bad_, junk = os.path.join(lib, "A", "a.mkv"), os.path.join(lib, "A", "b.mkv")
+                shutil.move(cut, bad_)
+                with open(junk, "wb") as f:
+                    f.write(b"x" * 5000)
+                disk_, said_, waits_ = [{}], [], []
+                go = lambda busy=lambda: None: check_videos(exe_, "s", lambda p, x: json.loads(json.dumps(disk_[0])), lambda p, o: disk_.__setitem__(0, o),  # noqa: E731
+                                                            said_.append, busy, lambda s: waits_.append(s) or s == 60)
+                go(lambda: "es wird ein Video geschaut")
+                assert waits_ == [60] and not disk_[0]  # busy: nothing is read
+                go()
+                assert len(said_) == 2 and set(broken("s", lambda p, x: disk_[0])[0]) == {bad_, junk} and broken("s", lambda p, x: disk_[0])[0][junk] == "Lässt sich nicht öffnen", said_
+                waits_.clear()
+                go()
+                assert not waits_ and len(said_) == 2  # unchanged: not read again
+                shutil.copy(whole, bad_)
+                assert set(broken("s", lambda p, x: disk_[0])[0]) == {junk}  # replaced: the old finding is gone at once
+                go()
+                assert disk_[0][bad_][2] == "" and len(said_) == 2 and os.path.getsize(junk) == 5000
+                # free_originals: a complete-looking but cut film does not cost the original
+                stored = os.path.join(lib, ".originale", "Lib2", "A", "a.mkv")
+                os.makedirs(os.path.dirname(stored))
+                shutil.copy(whole, stored)
+                with open(whole, "rb") as f, open(bad_, "wb") as g:
+                    g.write(f.read(os.path.getsize(whole) // 2))
+                later = time.time() + (FREE_DAYS + 1) * 86400
+                assert free_originals(exe_, lambda m: None, later)[0] == 0 and os.path.exists(stored)
+                shutil.copy(whole, bad_)
+                assert free_originals(exe_, lambda m: None, later)[0] == 1 and not os.path.exists(stored) and os.path.exists(bad_)
+            finally:
+                LIBRARIES[:] = old_libs
+                globals()["MIN_AGE"], DATA = old_age, old_data
             store = os.path.join(d, "store")
             src = make("film.mp4", 3, False)
             inf = probe(exe_, src)

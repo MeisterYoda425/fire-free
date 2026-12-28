@@ -16,6 +16,7 @@ Environment:
 """
 import http.server
 import base64
+import calendar
 import contextlib
 import errno
 import hashlib
@@ -84,6 +85,8 @@ MVREMUX_UNDO = os.path.join(HOME, "musicvideos-remux-undo")  # exists: put the o
 MVREMUX_JOURNAL = os.path.join(HOME, "musicvideos-remux.jsonl")  # one line per swap, written before it
 MVREMUX_USERDATA = os.path.join(HOME, "musicvideos-userdata.json")  # played/favourite/position of every user, saved before the first swap
 WATCHDOG_STATE = os.path.join(HOME, "watchdog.json")  # last good item count per library, duration cache, open alarms
+VIDEO_CHECK = os.path.join(HOME, "videos-geprueft.json")  # which videos were read to their end, and what was found
+BACKUP_STATE = os.path.join(HOME, "sicherung.json")  # weekly Jellyfin backup: last try, last success, last problem
 PAUSE_FILE = os.path.join(HOME, "convert-paused")  # exists: "Umwandlung pausieren" on the status page
 RUN_NOW = os.path.join(HOME, "jetzt-starten")  # "Jetzt kompletten Durchlauf starten": survives the restart between passes
 LYRICS_NOW = os.path.join(HOME, "jetzt-wortgenau")  # the same button for the word-lyrics run
@@ -429,7 +432,7 @@ def status_snapshot(now=None, full=True):
                 "waechter": [] if shut else [{"art": n["art"], "id": n["id"] if controls_on() else None, "text": n["text"]} for n in watchdog.NOTICES],
                 "steuerung": control_state(full), "einstellungen": settings_view(), "pruefungen": list(CHECKS),
                 "hinweise": [] if shut else [scrub(x) for x in saved_config().errors],
-                "geschichten": stories_view(), "stimme": voice_view(),
+                "geschichten": stories_view(), "stimme": voice_view(), "sicherung": backup_view(),
                 "mix": [dict(id=mediafix.job_id(x["pfad"]), name=x["name"], n=x["n"], grund=x["grund"], entscheidung=x["entscheidung"])
                         for x in mixfind.NOTICES] if full and controls_on() else []}
 
@@ -454,7 +457,7 @@ def saved_config():
 
 def settings_view():
     s, c = saved_config(), ffconfig.CUR
-    return [{"key": f[0], "gruppe": f[1], "name": f[2], "art": f[3], "risiko": f[6], "hilfe": f[7], "wert": s.get(f[0]), "fest": f[0] in s.fixed,
+    return [{"key": f[0], "gruppe": f[1], "name": f[2], "art": f[3], "risiko": f[6], "hilfe": f[7] + (backup_text() if f[0] == "sicherung" else ""), "wert": s.get(f[0]), "fest": f[0] in s.fixed,
              "spaeter": s.get(f[0]) != c.get(f[0])} for f in ffconfig.FEATURES]
 
 
@@ -664,7 +667,8 @@ THREADS = {}  # background threads of the features that are on
 def ensure_threads():
     """A feature that is off has no thread."""
     c = ffconfig.CUR
-    for name, on, target in (("waechter", c.on("waechter"), watchdog_loop), ("wortgenau", c.on("wortgenau"), lyrics_loop), ("media", c.active("umwandeln"), media_loop)):
+    for name, on, target in (("waechter", c.on("waechter"), watchdog_loop), ("wortgenau", c.on("wortgenau"), lyrics_loop),
+                             ("sicherung", c.on("sicherung"), backup_loop), ("videos", c.on("videos_pruefen"), videocheck_loop), ("media", c.active("umwandeln"), media_loop)):
         t = THREADS.get(name)
         if on and not (t and t.is_alive()):
             if name == "wortgenau":
@@ -1287,7 +1291,10 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
             code, text = set_password(body.get("neu") if isinstance(body, dict) else None)
             return reply(code, text)
         if path == "/aktion":
-            code, text = do_action(body)
+            try:
+                code, text = do_action(body)
+            except OSError as e:  # Jellyfin does not answer, disk full: say so instead of closing the connection
+                code, text = 502, f"Hat nicht geklappt ({type(e).__name__})."
             return reply(code, text)
         try:
             code, text, data = do_settings(body)
@@ -1736,7 +1743,7 @@ def api(path, method="GET", body=None):
     return ffconfig.map_answer(api_raw(path, method, body), ffconfig.CUR.pathmap())
 
 
-def api_raw(path, method="GET", body=None):
+def api_raw(path, method="GET", body=None, timeout=60):
     # Jellyfin 10.11+/12 dropped the legacy X-Emby-Token header; this is the current scheme.
     auth = f'MediaBrowser Client="Fire Free Trailers", Device="TrueNAS", DeviceId="fire-free-trailers", Version="1.0", Token="{KEY.strip()}"'
     headers = {"Authorization": auth, "Accept": "application/json"}
@@ -1744,7 +1751,7 @@ def api_raw(path, method="GET", body=None):
     if body is not None:
         data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
     req = urllib.request.Request(URL + path, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         body = r.read()
     return json.loads(body) if body else None
 
@@ -1930,7 +1937,8 @@ STORIES.spoken = VOICE.has
 TAKT = beats.Takt(takt_command, takt_env, takt_songs, takt_problem, takt_busy, log)
 APP = appapi.Api(lambda: URL, words_item_path,
                  {"platz": appapi.Report(lambda: platz.build(api), log),
-                  "check": appapi.Report(lambda: libcheck.build(api, ffconfig.CUR.roots["musik"] + ffconfig.CUR.roots["playlists"]), log)},
+                  "check": appapi.Report(lambda: libcheck.build(api, ffconfig.CUR.roots["musik"] + ffconfig.CUR.roots["playlists"],
+                                                                 mediafix.broken(VIDEO_CHECK, load_json)), log)},
                  KARAOKE, lambda key: ffconfig.CUR.on(key), takt=TAKT, voice=VOICE, stories=STORIES, settings=(settings_view, do_settings))
 
 
@@ -2970,6 +2978,103 @@ def media_loop():
             mediafix.WAKE.clear()
 
 
+def videocheck_busy():
+    """Why no video is read to its end right now, or None: everything else goes first, converting above all."""
+    c = ffconfig.CUR
+    return "ausgeschaltet" if not c.on("videos_pruefen") else takt_busy() or ("Videos warten auf die Umwandlung" if c.active("umwandeln") and not mediafix.run.idle else None)
+
+
+def videocheck_loop():
+    while ffconfig.CUR.on("videos_pruefen"):
+        try:
+            mediafix.check_videos((ffmpeg_args() or [None, "ffmpeg"])[1], VIDEO_CHECK, load_json, save_json, log, videocheck_busy, MEDIA_STOP.wait)
+        except Exception as e:
+            err("Kaputte Videos", "Prüfung abgebrochen", e)
+        if MEDIA_STOP.wait(6 * 3600):
+            return
+
+
+# ---------- Jellyfin sichern (Jellyfins eigene Sicherung, einmal pro Woche) ----------
+BACKUP_EVERY, BACKUP_RETRY = 7 * 86400, 86400
+BACKUP_WHAT = {"Metadata": False, "Trickplay": False, "Subtitles": False, "Database": True}  # accounts, play states, playlists: about 100 MB. Pictures and subtitles can be loaded again
+
+
+def backup_list(ask):
+    """Times of the backups Jellyfin has that hold the database (also those made by hand)."""
+    return [calendar.timegm(time.strptime(b["DateCreated"][:19], "%Y-%m-%dT%H:%M:%S")) for b in ask("/Backup") or [] if (b.get("Options") or {}).get("Database") is not False]
+
+
+def backup_quiet(ask):
+    """Nobody watches (a paused film counts) and no library scan runs (Jellyfin refuses then). No answer raises: nothing is started."""
+    return (not any((s.get("NowPlayingItem") or {}).get("MediaType") == "Video" for s in ask("/Sessions") or [])
+            and not any(t.get("Key") == "RefreshLibrary" and t.get("State") == "Running" for t in ask("/ScheduledTasks") or []))
+
+
+def backup_once(ask=None, clock=time.time):
+    """Looks what is there and makes a new backup when the last one is a week old. Never deletes one: Jellyfin has no call for it."""
+    ask, now = ask or api_raw, int(clock())
+    st = load_json(BACKUP_STATE, {})
+    try:
+        have = backup_list(ask)
+        if have and max(have) >= st.get("versuch", 0):
+            st["fehler"] = ""  # also one that was finished after our time was up
+        if now - max([st.get("ok", 0), *have]) >= BACKUP_EVERY and now - st.get("versuch", 0) >= BACKUP_RETRY and backup_quiet(ask):
+            st["versuch"] = now
+            save_json(BACKUP_STATE, st)  # before the start: a restart meanwhile does not begin a second one
+            log("▶ Sicherung: Jellyfin sichert Konten, Wiedergabestand und Playlists")
+            why, before = "", max(have, default=0)
+            try:
+                ask("/Backup/Create", "POST", BACKUP_WHAT, 3600)
+            except Exception as e:
+                why = backup_why(e)
+            have = backup_list(ask)
+            if max(have, default=0) > before:
+                st.update(ok=now, fehler="")
+                log(f"✓ Sicherung fertig ({len(have)} vorhanden)")
+            else:
+                raise RuntimeError(why or "Jellyfin meldet keinen Fehler, zeigt aber keine neue Sicherung")
+    except Exception as e:
+        what, why = ("fehler", str(e)) if type(e) is RuntimeError else ("kontakt", backup_why(e))  # kontakt: over as soon as Jellyfin answers again
+        if why != st.get(what):
+            err("Sicherung", "Jellyfin", why)
+        st[what] = why
+    else:
+        st.update(kontakt="", zuletzt=max(have, default=None), anzahl=len(have))
+    save_json(BACKUP_STATE, st)
+
+
+def backup_why(e):
+    code = getattr(e, "code", None)
+    return {401: "der API-Schlüssel ist ungültig", 403: "der API-Schlüssel darf keine Sicherung anlegen", 404: "dieses Jellyfin kennt keine Sicherung (erst ab 10.11)",
+            500: "Jellyfin meldet einen Fehler (weniger als 5 GB frei?)"}.get(code) or (f"Jellyfin antwortet mit Fehler {code}" if code else "Jellyfin antwortet nicht")
+
+
+def backup_loop():
+    if MEDIA_STOP.wait(300):
+        return
+    while ffconfig.CUR.on("sicherung"):
+        try:
+            backup_once()
+        except Exception as e:  # e.g. the own disk is full
+            err("Sicherung", "Stand nicht gespeichert", e)
+        if MEDIA_STOP.wait(3600):
+            return
+
+
+def backup_view():
+    st = load_json(BACKUP_STATE, {})
+    return {"an": ffconfig.CUR.on("sicherung"), "zuletzt": st.get("zuletzt"), "anzahl": st.get("anzahl", 0), "fehler": st.get("fehler") or st.get("kontakt") or ""}
+
+
+def backup_text():
+    """For the help line of the switch, so that every app shows it without knowing about backups."""
+    v = backup_view()
+    if not v["an"]:
+        return ""
+    last = time.strftime("Zuletzt gesichert: %d.%m.%Y %H:%M", time.localtime(v["zuletzt"])) + f" ({v['anzahl']} vorhanden)." if v["zuletzt"] else "Noch keine Sicherung."
+    return f" {last}" + (f" Letzter Versuch fehlgeschlagen: {v['fehler']}." if v["fehler"] else "")
+
+
 def on_term(*_, leave=os._exit):
     """SIGTERM (docker stop): end ffmpeg first (also a stopped one), then say so without waiting for LOG_LOCK, then leave."""
     try:
@@ -3353,6 +3458,54 @@ def playlog_settings_check():
             ffconfig.CUR, playlog.PATH[0] = cur, old
 
 
+def backup_check():
+    """The weekly backup against a made-up Jellyfin."""
+    import tempfile
+    g, td = globals(), tempfile.mkdtemp()
+    keep, g["BACKUP_STATE"] = BACKUP_STATE, os.path.join(td, "s.json")
+    now, made, posts, sessions, tasks, fail = [1.8e9], [], [], [], [], [None]
+
+    def ask(path, method="GET", body=None, timeout=60):
+        if path == "/Sessions" and sessions == ["down"]:
+            raise OSError("down")
+        if method == "POST":
+            posts.append((path, body["Database"], body["Metadata"], timeout))
+            if fail[0] != "quiet":
+                if fail[0] != 500:
+                    made.append({"DateCreated": time.strftime("%Y-%m-%dT%H:%M:%S.1234567Z", time.gmtime(now[0])), "Path": "/geheim/x.zip", "Options": {"Database": True}})
+                if fail[0]:
+                    raise urllib.error.HTTPError("u", 500, "x", {}, None) if fail[0] == 500 else TimeoutError()
+            return None
+        return {"/Backup": made, "/Sessions": sessions, "/ScheduledTasks": tasks}[path]
+    go = lambda days=0: (now.__setitem__(0, now[0] + days * 86400), backup_once(ask, lambda: now[0]), backup_view())[2]  # noqa: E731
+    try:
+        for busy in ([{"NowPlayingItem": {"MediaType": "Video"}, "PlayState": {"IsPaused": True}}], ["down"]):
+            sessions[:] = busy
+            v = go()
+            assert v["zuletzt"] is None and not posts and bool(v["fehler"]) == (busy == ["down"])  # somebody watches, or nobody knows
+        sessions[:] = [{"NowPlayingItem": {"MediaType": "Audio"}}]
+        tasks[:] = [{"Key": "RefreshLibrary", "State": "Running"}]
+        assert not go()["fehler"] and not posts
+        tasks.clear()
+        v = go()
+        assert posts == [("/Backup/Create", True, False, 3600)] and v["zuletzt"] == 1.8e9 and v["anzahl"] == 1 and not v["fehler"]
+        assert "Zuletzt gesichert: " in backup_text() or not v["an"]
+        assert "geheim" not in json.dumps(v)
+        go(6.9), go()
+        assert len(posts) == 1
+        fail[0] = 500
+        assert "5 GB" in go(.2)["fehler"] and len(posts) == 2 and go()["zuletzt"] == 1.8e9 and len(posts) == 2  # not again and again
+        fail[0] = "timeout"  # our time is up, but the backup is there
+        assert not go(1.1)["fehler"] and len(posts) == 3 and backup_view()["anzahl"] == 2
+        fail[0] = "quiet"
+        assert "keine neue" in go(8)["fehler"] and go(.5)["fehler"] and len(posts) == 4
+        made.append({"DateCreated": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now[0])), "Options": None})  # made by hand: counts
+        assert not go()["fehler"] and backup_view()["anzahl"] == 3 and go(6)["zuletzt"] and len(posts) == 4
+    finally:
+        g["BACKUP_STATE"] = keep
+        shutil.rmtree(td, ignore_errors=True)
+
+
 def api_http_check():
     """/api/ through the real request handler on a free port, with a fake Jellyfin and no status password."""
     global APP
@@ -3445,6 +3598,7 @@ def self_check():
         appapi.self_check()
         api_http_check()
         playlog_settings_check()
+        backup_check()
         _self_check()
     finally:
         ffconfig.CUR = keep
@@ -3602,7 +3756,7 @@ def _self_check():
     count("trailers")
     Progress("Test3", 10, logf=lambda m: None).step("Y")
     snapshot = status_snapshot()
-    assert set(snapshot) == {"zeit", "gestartet", "stufen", "zaehler", "ereignisse", "fehler", "waechter", "steuerung", "einstellungen", "pruefungen", "hinweise", "mix", "geschichten", "stimme"}, snapshot.keys()
+    assert set(snapshot) == {"zeit", "gestartet", "stufen", "zaehler", "ereignisse", "fehler", "waechter", "steuerung", "einstellungen", "pruefungen", "hinweise", "mix", "geschichten", "stimme", "sicherung"}, snapshot.keys()
     assert {"name", "status", "cur", "total", "prozent", "eta_s", "item", "seit", "aktualisiert"} <= set(snapshot["stufen"][0])
     assert {z["key"] for z in snapshot["zaehler"]} >= {"trailers", "themes", "videos", "gb"} and json.dumps(snapshot)
     assert "Test3 1/10" in heartbeat_text() and heartbeat_text().startswith("♥ läuft: ")
@@ -3719,6 +3873,11 @@ def _self_check():
         assert shut["steuerung"]["gesperrt"] and "Alien" not in json.dumps(shut) and not shut["steuerung"]["warteschlange"] and not shut["mix"]
         assert st["aktiv"] and st["titel"] == [["abc123", "Alien"]] and st["warteschlange"][0]["name"] == "A.avi"
         settings_checks(post)
+        g["api"], real_api = (lambda *a: (_ for _ in ()).throw(urllib.error.URLError("weg"))), api
+        try:
+            assert post({"aktion": "starten", "stufe": "bibliothek"})[0] == 502  # Jellyfin is away: an answer, not a closed connection
+        finally:
+            g["api"] = real_api
         assert basic_ok("Basic " + base64.b64encode(b"u:pa:ss").decode(), "pa:ss") and not basic_ok("Basic !!!", "x") and not basic_ok(None, "x") and not basic_ok("Bearer x", "x")
     finally:
         srv.shutdown()
@@ -3939,6 +4098,8 @@ if __name__ == "__main__":
             break
         RESTART.clear()  # still converting: it stays the last one (Neustart stays wanted), media_loop wakes us when it is over
     # restart this file for the next run, so an updated script takes effect without restarting the app
+    MEDIA_STOP.set()
+    mediafix.stop_reading()  # a process outlives execv
     KARAOKE.terminate()
     TAKT.terminate()
     VOICE.end()
