@@ -980,7 +980,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <div id="dirbox" hidden><div class="ctl" style="margin-top:28px"><button id="dirb" type="button">Ordner auswählen</button></div><div id="dirs"></div></div>
 <div id="habox" hidden><h2>Home Assistant</h2><div class="lab" id="hastat" style="margin-bottom:12px"></div>
 <div id="haedit" hidden><div class="ctl"><input id="haurl" type="url" autocomplete="off" placeholder="http://IP-Adresse:8123" aria-label="Adresse von Home Assistant" style="width:20em"><input id="hakey" type="password" autocomplete="off" aria-label="Zugangsschlüssel"><button id="hasave" type="button">Zugang speichern</button><button id="hadrop" type="button">Zugang löschen</button></div>
-<div class="ctl"><button id="hab" type="button">Geräte, Benutzer und Filmlicht wählen</button></div><div id="hal"></div></div></div>
+<div class="ctl"><button id="hab" type="button">Geräte und Benutzer auswählen</button></div><div id="hal"></div></div></div>
 <h2>Geschafft</h2><div id="counts" class="grid"></div>
 <h2>Letzte Ereignisse</h2><div id="events"></div>
 <h2>Fehler</h2><div id="errors"></div>
@@ -1099,6 +1099,7 @@ async function users(){
 }
 $('lub').onclick=users;
 function house(h,edit){
+  HA=h;if(THINGS)THINGS();
   $('habox').hidden=!h.an&&!edit;$('haedit').hidden=!edit;
   $('hastat').textContent=(!h.an?'Ausgeschaltet.':h.verbunden?'Verbunden.':h.fehler||(h.schluessel?'Wird verbunden.':'Noch kein Zugang.'))+(h.schluessel?' · Schlüssel ist hinterlegt':' · kein Schlüssel');
   $('hakey').placeholder=h.schluessel?'Neuer Zugangsschlüssel':'Zugangsschlüssel';$('hadrop').hidden=!h.schluessel;
@@ -1112,13 +1113,15 @@ function tickbox(label,on,done){
   const l=el('label','dir'),i=el('input');i.type='checkbox';i.checked=on;i.onchange=()=>done(i.checked?'an':'aus');l.append(i,el('span',null,label));return l;
 }
 const ART={lampe:'Lampe',schalter:'Schalter',heizung:'Heizung',rollladen:'Rollladen',szene:'Szene',sensor:'Sensor',schloss:'Schloss',alarm:'Alarmanlage'};
+let HA={},THINGS=null;  // THINGS: the open list, redraws only the devices, so nothing typed elsewhere gets lost
 async function things(){
   const r=await post('ha_liste');if(!r.ok)return;
-  const d=r.daten,box=$('hal'),list=el('div'),find=el('input');$('haurl').value=$('haurl').value||d.adresse;
+  let d=r.daten;const box=$('hal'),list=el('div'),find=el('input'),all=el('div');$('haurl').value=$('haurl').value||d.adresse;
   find.type='search';find.placeholder='Gerät suchen';find.setAttribute('aria-label','Gerät suchen');
+  const load=async()=>{const said=$('smsg').textContent,r=await post('ha_liste');if(!r.ok)return;$('smsg').textContent=said==='…'?'':said;d=r.daten;show()};
   const row=g=>{
     const e=el('div','ctl');
-    e.append(tickbox(g.name,g.an,async v=>{const x=await change(e,'ha_geraet',g.id,v,things);if(x.code!==428){if(x.ok)g.an=v==='an';const n=row(g);e.replaceWith(n);n.querySelector('input').focus()}}),
+    e.append(tickbox(g.name,g.an,async v=>{const x=await change(e,'ha_geraet',g.id,v,load);if(x.code!==428){if(x.ok)g.an=v==='an';const n=row(g);e.replaceWith(n);n.querySelector('input').focus()}}),
       el('span','lab',[ART[g.art],g.raum].filter(Boolean).join(' · ')));
     if(g.heikel)e.append(el('span','tag','heikel'));
     if(!g.an)return e;
@@ -1129,16 +1132,24 @@ async function things(){
     }
     return e;
   };
-  const show=()=>{const q=find.value.trim().toLowerCase();list.replaceChildren(...d.geraete.filter(g=>!q||(g.name+' '+g.raum+' '+(ART[g.art]||'')).toLowerCase().includes(q)).map(row));
-    if(!d.geraete.length)list.append(el('div','lab','Noch keine Geräte. Zuerst Adresse und Schlüssel speichern und oben „Home Assistant verbinden“ einschalten.'))};
+  const show=()=>{
+    const q=find.value.trim().toLowerCase();list.replaceChildren(...d.geraete.filter(g=>!q||(g.name+' '+g.raum+' '+(ART[g.art]||'')).toLowerCase().includes(q)).map(row));
+    if(!d.verbunden)list.prepend(el('div','lab',!HA.an?'Home Assistant ist ausgeschaltet. Schalte oben „Home Assistant verbinden“ ein.':HA.schluessel?'Noch nicht verbunden. Die Geräte erscheinen von selbst, sobald die Verbindung steht.':'Trage zuerst oben Adresse und Schlüssel ein.'));
+    else if(!d.geraete.length)list.append(el('div','lab','Verbunden, aber Home Assistant liefert keine Geräte. Darf der Benutzer, zu dem der Schlüssel gehört, sie dort sehen?'));
+    const bar=el('div','ctl');bar.style.marginTop='12px';const b=(text,v)=>{const x=el('button',null,text);x.type='button';x.onclick=async()=>{const r=await change(bar,'ha_alle',undefined,v,load);if(r.code!==428)load()};return x};
+    bar.append(b('Alle Geräte freigeben','an'),b('Alle abwählen','aus'));all.replaceChildren(bar);all.hidden=!d.verbunden&&!d.geraete.length;
+  };
   find.oninput=show;show();
+  THINGS=()=>{if(HA.verbunden&&!d.verbunden)load()};
   const f=el('div','ctl'),n=(label,v)=>{const l=el('label','lab',label+' '),i=el('input');i.type='number';i.min=0;i.max=100;i.value=v;i.style.width='5em';l.append(i);f.append(l);return i};
   let tv=d.film.geraet;
   f.append(pick('Gerät für das Filmlicht',[['','Gerät wählen'],...d.abspieler.map(a=>[a.id,a.name])],tv,v=>{tv=v}));
   const dim=n('Helligkeit beim Film in %',d.film.hell),up=n('bei Pause in %',d.film.pause),b=el('button',null,'Filmlicht speichern');b.type='button';
   b.onclick=()=>post('ha_film_werte',undefined,{geraet:tv,hell:+dim.value,pause:+up.value});f.append(b);
-  box.replaceChildren(el('h3',null,'Freigegebene Geräte'),el('div','lab','Nur Angehaktes erscheint in den Apps. Eine Szene kann alles schalten, was in ihr steckt, auch nicht Angehaktes.'),find,list,
-    el('h3',null,'Licht passt zum Film'),f,el('h3',null,'Wer darf schalten'),el('div','lab','Administratoren dürfen immer.'),
+  const h=t=>{const x=el('h3',null,t);x.style.marginTop='36px';return x};
+  box.replaceChildren(h('Was darf Fire Free schalten?'),el('div','lab','Angehakte Geräte erscheinen in den Apps und lassen sich dort schalten oder ansehen. Alles andere bleibt für Fire Free unsichtbar. Eine Szene schaltet alles, was in ihr steckt.'),all,find,list,
+    h('Licht passt zum Film'),el('div','lab','Eine eigene Funktion: Nur Lampen, bei denen oben zusätzlich „Licht zum Film“ angehakt ist, werden beim Film dunkler. Dazu das Gerät wählen, auf dem du schaust.'),f,
+    h('Wer darf schalten?'),el('div','lab','Administratoren dürfen immer.'),
     ...d.nutzer.filter(u=>!u.admin).map(u=>tickbox(u.name,u.an,v=>post('ha_nutzer',u.id,v))));
 }
 $('hab').onclick=things;

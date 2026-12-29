@@ -216,6 +216,23 @@ def run():
         assert {k for k, r in rows.items() if r["heikel"]} == {"cover.auto", "lock.haus", "alarm_control_panel.a"} and [c["id"] for c in d["kameras"]] == ["camera.tuer"]
         assert A("GET", "")[1] == {"an": True, "bereit": True, "fehler": "", "geraete": [], "szenen": []}
         assert do("light.sofa", "an") == do("light.erfunden", "an") == do(None, "an") == do("camera.tuer", "an") and do("light.sofa", "an")[0] == 404 and not fake.calls
+        # everything at once: asks first with numbers, saves once, never takes a delicate one along, keeps what was chosen
+        fake.states["switch.tor"] = home.states["switch.tor"] = state("switch.tor", "off", friendly_name="Hoftor")  # delicate only by its name
+        assert S("ha_geraet", "light.sofa", "an")[0] == S("ha_film", "light.sofa", "an")[0] == 200
+        code, text, _ = S("ha_alle", wert="an")
+        assert code == 428 and text.startswith("10 Geräte freigeben? 4 heikle bleiben aus.") and "Szenen" in text and len(home.devices) == 1, text
+        saves = []
+        home.save = lambda p, obj: (saves.append(p), save(p, obj))
+        assert S("ha_alle", wert="an", bestaetigt=True)[1] == "10 Geräte freigegeben. 4 heikle bleiben aus." and len(saves) == 1
+        assert not {"switch.tor", "cover.auto", "lock.haus", "alarm_control_panel.a", "sensor.intern", "camera.tuer"} & set(home.devices) and len(home.devices) == 11
+        assert home.devices["light.sofa"] == {"film": True} and all(not p for e, p in home.devices.items() if e != "light.sofa") and S("ha_alle", wert="an")[0] == 200
+        code, text, _ = S("ha_alle", wert="aus")
+        assert code == 428 and text == "11 Geräte abwählen? Auch weg ist dann die Auswahl: 1 Lampe fürs Filmlicht." and len(home.devices) == 11, text
+        assert S("ha_alle", wert="aus", bestaetigt=True)[0] == 200 and not home.devices and len(saves) == 2 and S("ha_alle", wert="x")[0] == 400
+        home.save, home.connected = save, False
+        assert S("ha_alle", wert="an", bestaetigt=True)[0] == 409 and S("ha_liste")[2]["verbunden"] is False
+        home.connected = True
+        del fake.states["switch.tor"], home.states["switch.tor"]
         for e in ("light.sofa", "light.flur", "light.aus", "switch.kaffee", "switch.fern", "climate.bad", "cover.rollo", "scene.nacht", "event.ding", "binary_sensor.fenster", "sensor.temp"):
             assert S("ha_geraet", e, "an")[0] == 200, e
         for e in ("cover.auto", "lock.haus", "alarm_control_panel.a"):

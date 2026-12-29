@@ -544,6 +544,41 @@ class Home:
     def keep(self):
         self.save(self.choice_file, {"geraete": self.devices, "nutzer": self.users, "film": self.film})
 
+    def offered(self):
+        """What the page lists: everything of a kind the apps can show, without what Home Assistant itself hides."""
+        return [e for e in self.states if e.split(".")[0] in KINDS and ENTITY.fullmatch(e) and (e not in self.hidden or e in self.devices)]
+
+    def tick_all(self, on, sure):
+        """All at once, but never a delicate one: those need their own confirmation each."""
+        with self.lock:
+            if on:
+                if not self.connected:
+                    return 409, "Home Assistant ist noch nicht verbunden."
+                rest = [e for e in self.offered() if e not in self.devices]
+                new = [e for e in rest if not risky(e, self.states[e].get("attributes") or {})]
+                left = len(rest) - len(new)
+                stay = f" {left} {'heikles bleibt' if left == 1 else 'heikle bleiben'} aus." if left else ""
+                if not new:
+                    return 200, "Es ist schon alles freigegeben." + stay
+                if not sure:
+                    return 428, (f"{amount(len(new), 'Gerät', 'Geräte')} freigeben?{stay} Szenen schalten alles, was in ihnen steckt. "
+                                 "Schalter für Tore oder Türen, die anders heißen, bitte danach abwählen.")
+                self.devices.update((e, {}) for e in new)
+                self.keep()
+                return 200, f"{amount(len(new), 'Gerät', 'Geräte')} freigegeben.{stay}"
+            if not self.devices:
+                return 200, "Es ist nichts freigegeben."
+            picks, n = list(self.devices.values()), len(self.devices)
+            if not sure:
+                lost = [amount(k, *w) for k, w in ((sum(bool(p.get("film")) for p in picks), ("Lampe fürs Filmlicht", "Lampen fürs Filmlicht")),
+                                                   (sum(p.get("melden") == "ja" for p in picks), ("Meldung", "Meldungen")),
+                                                   (sum(p.get("melden") == "klingel" for p in picks), ("Klingel", "Klingeln")),
+                                                   (sum(bool(p.get("kamera")) for p in picks), ("Kamera", "Kameras"))) if k]
+                return 428, f"{amount(n, 'Gerät', 'Geräte')} abwählen?" + (f" Auch weg ist dann die Auswahl: {', '.join(lost)}." if lost else "")
+            self.devices.clear()
+            self.keep()
+            return 200, f"{amount(n, 'Gerät', 'Geräte')} abgewählt."
+
     def listing(self):
         try:
             users = [{"id": u["Id"], "name": u.get("Name") or "", "admin": (u.get("Policy") or {}).get("IsAdministrator") is True, "an": u["Id"] in self.users} for u in self.ask("/Users") or []]
@@ -555,16 +590,14 @@ class Home:
         access = self.access()
         with self.lock:
             rows = []
-            for eid in [*self.states, *(e for e in self.devices if e not in self.states)]:  # a vanished one can still be taken off
+            for eid in [*self.offered(), *(e for e in self.devices if e not in self.states)]:  # a vanished one can still be taken off
                 pick = self.devices.get(eid)
-                if eid.split(".")[0] not in KINDS or not ENTITY.fullmatch(eid) or (eid in self.hidden and pick is None):
-                    continue
                 d = self.shown(eid)
                 rows.append({"id": eid, "name": d["name"], "raum": d["raum"], "art": KINDS[eid.split(".")[0]], "heikel": d["heikel"], "an": pick is not None, "meldbar": tellable(eid, self.states.get(eid) or {}),
                              "melden": (pick or {}).get("melden") or "nein", "kamera": (pick or {}).get("kamera") or "", "filmbar": filmable(eid, d["heikel"]), "film": bool((pick or {}).get("film"))})
             cams = [{"id": e, "name": self.shown(e)["name"]} for e in self.states if e.startswith("camera.") and ENTITY.fullmatch(e)]
         rows.sort(key=lambda d: (d["raum"] == "", d["raum"].lower(), d["name"].lower()))
-        return 200, "", {"adresse": access[0] if access else "", "geraete": rows, "kameras": cams, "nutzer": users, "abspieler": players, "film": self.film}
+        return 200, "", {"verbunden": self.connected, "adresse": access[0] if access else "", "geraete": rows, "kameras": cams, "nutzer": users, "abspieler": players, "film": self.film}
 
     def settings(self, act, key, body):
         """The ha_... actions of POST /einstellungen -> (code, text, data)."""
@@ -575,6 +608,8 @@ class Home:
             return (*self.drop_access(), None)
         if act == "ha_liste":
             return self.listing()
+        if act == "ha_alle":
+            return (*self.tick_all(v == "an", body.get("bestaetigt") is True), None) if v in ("an", "aus") else (400, "unbekannte Einstellung", None)
         if act == "ha_film_werte":
             if not isinstance(v, dict) or not isinstance(v.get("geraet"), str) or len(v["geraet"]) > 200 or number(v.get("hell"), 0, 100) is None or number(v.get("pause"), 0, 100) is None:
                 return 400, "Bitte Werte von 0 bis 100 eingeben.", None
@@ -721,6 +756,10 @@ class Home:
         self.running = None
         with contextlib.suppress(OSError):
             os.remove(self.film_file)
+
+
+def amount(n, one, many):
+    return f"{n} {one if n == 1 else many}"
 
 
 def risky(eid, a):
