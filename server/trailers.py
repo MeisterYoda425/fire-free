@@ -49,6 +49,7 @@ import mixfind  # next to this file (mix playlists found automatically)
 import watchdog  # next to this file (library counts, conversion lengths)
 import appapi  # next to this file (/api/... for the apps, signed in with the user's Jellyfin token)
 import beats  # next to this file (tempo, beats, key, audible part of every song)
+import homeassistant  # next to this file (lamps, doorbell and more for the apps; light follows the film)
 import karaoke  # next to this file (instrumental tracks on request)
 import libcheck  # next to this file (covers, lyrics, duplicates, seasons; read only)
 import platz  # next to this file (biggest films and series; read only)
@@ -211,6 +212,7 @@ def scrub(s):
     if KEY:
         s = s.replace(KEY, "***")
     s = re.sub(r"(?i)(api_?key|token)=\S+", r"\1=***", s)
+    s = re.sub(r"\beyJ[\w.\-]{20,}", "***", s)  # keys of Home Assistant
     s = re.sub(r"\bAIza[\w-]{20,}|\bAQ\.[\w-]{20,}", "***", s)  # keys of Google
     return re.sub(r"(?<![\w.])/(?!data/)(?:[\w.\- ]+/)+", ".../", s)
 
@@ -432,7 +434,7 @@ def status_snapshot(now=None, full=True):
                 "waechter": [] if shut else [{"art": n["art"], "id": n["id"] if controls_on() else None, "text": n["text"]} for n in watchdog.NOTICES],
                 "steuerung": control_state(full), "einstellungen": settings_view(), "pruefungen": list(CHECKS),
                 "hinweise": [] if shut else [scrub(x) for x in saved_config().errors],
-                "geschichten": stories_view(), "stimme": voice_view(), "sicherung": backup_view(),
+                "geschichten": stories_view(), "stimme": voice_view(), "sicherung": backup_view(), "zuhause": HOUSE.view(),
                 "mix": [dict(id=mediafix.job_id(x["pfad"]), name=x["name"], n=x["n"], grund=x["grund"], entscheidung=x["entscheidung"])
                         for x in mixfind.NOTICES] if full and controls_on() else []}
 
@@ -441,6 +443,9 @@ def status_snapshot(now=None, full=True):
 CHECKS = []  # first-run checks for the page: [{"ok", "text"}]
 _SAVED = [None, None]  # ((mtime_ns, size) of settings.ini, Config read from it)
 RISKY_AGAIN = "Wirklich einschalten? Das verändert Dateien oder braucht viel Platz und Rechenzeit."
+
+
+AT_ONCE = ("homeassistant", "ha_filmlicht")  # these two read settings.ini themselves: "off" must not wait for the next pass
 
 
 def saved_config():
@@ -458,7 +463,7 @@ def saved_config():
 def settings_view():
     s, c = saved_config(), ffconfig.CUR
     return [{"key": f[0], "gruppe": f[1], "name": f[2], "art": f[3], "risiko": f[6], "hilfe": f[7] + (backup_text() if f[0] == "sicherung" else ""), "wert": s.get(f[0]), "fest": f[0] in s.fixed,
-             "spaeter": s.get(f[0]) != c.get(f[0])} for f in ffconfig.FEATURES]
+             "spaeter": s.get(f[0]) != c.get(f[0]) and f[0] not in AT_ONCE} for f in ffconfig.FEATURES]
 
 
 def playlog_settings(act, key, body):
@@ -512,6 +517,8 @@ def do_settings(body):
         return 200, "Wird geladen und erscheint danach in deiner Musik." if new else "Wird schon geladen.", None
     if act in ("protokoll_liste", "protokoll", "protokoll_loeschen"):
         return playlog_settings(act, key, body)
+    if isinstance(act, str) and act.startswith("ha_"):
+        return HOUSE.settings(act, key, body)
     if act == "gemini_schluessel":
         return (*set_gemini_key(body.get("wert")), None)
     if act in ("geschichten_grenze", "stimme_grenze"):
@@ -543,6 +550,10 @@ def do_settings(body):
             if body.get("bestaetigt") is not True:
                 return 428, RISKY_AGAIN, None
         ffconfig.set_key("funktionen", key, v)
+        if key in AT_ONCE:
+            log(f"Einstellungen: {name} = {v}")
+            house_threads()
+            return 200, f"{name}: {v}.", None
         log(f"Einstellungen: {name} = {v} (ab dem nächsten Durchlauf)")
         WAKE_MAIN.set()
         return 200, f"{name}: {v}. Gilt ab dem nächsten Durchlauf.", None
@@ -664,9 +675,19 @@ def reload_config(first=False):
 THREADS = {}  # background threads of the features that are on
 
 
+def house_threads():
+    """Both stay once started and only look whether they are wanted; HOUSE.running: a film light the restart interrupted."""
+    if saved_config().on("homeassistant") or HOUSE.running:
+        for name, target in (("zuhause", HOUSE.run), ("filmlicht", HOUSE.film_loop)):
+            if not (name in THREADS and THREADS[name].is_alive()):
+                THREADS[name] = threading.Thread(target=target, name=name, daemon=True)
+                THREADS[name].start()
+
+
 def ensure_threads():
     """A feature that is off has no thread."""
     c = ffconfig.CUR
+    house_threads()
     for name, on, target in (("waechter", c.on("waechter"), watchdog_loop), ("wortgenau", c.on("wortgenau"), lyrics_loop),
                              ("sicherung", c.on("sicherung"), backup_loop), ("videos", c.on("videos_pruefen"), videocheck_loop), ("media", c.active("umwandeln"), media_loop)):
         t = THREADS.get(name)
@@ -957,6 +978,9 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 <label class="lab" for="djmax">Anfragen am Tag</label><input id="djmax" type="number" min="0" max="500" style="width:5em"><button id="djmaxsave" type="button">Grenze speichern</button></div></div>
 <div id="logusers" hidden><div class="ctl" style="margin-top:28px"><button id="lub" type="button">Hörprotokoll: Benutzer wählen</button></div><div id="lul"></div></div>
 <div id="dirbox" hidden><div class="ctl" style="margin-top:28px"><button id="dirb" type="button">Ordner auswählen</button></div><div id="dirs"></div></div>
+<div id="habox" hidden><h2>Home Assistant</h2><div class="lab" id="hastat" style="margin-bottom:12px"></div>
+<div id="haedit" hidden><div class="ctl"><input id="haurl" type="url" autocomplete="off" placeholder="http://IP-Adresse:8123" aria-label="Adresse von Home Assistant" style="width:20em"><input id="hakey" type="password" autocomplete="off" aria-label="Zugangsschlüssel"><button id="hasave" type="button">Zugang speichern</button><button id="hadrop" type="button">Zugang löschen</button></div>
+<div class="ctl"><button id="hab" type="button">Geräte, Benutzer und Filmlicht wählen</button></div><div id="hal"></div></div></div>
 <h2>Geschafft</h2><div id="counts" class="grid"></div>
 <h2>Letzte Ereignisse</h2><div id="events"></div>
 <h2>Fehler</h2><div id="errors"></div>
@@ -1003,7 +1027,7 @@ let SET='';
 function settings(d){
   const edit=!!(d.steuerung||{}).aktiv,neu=!!(d.steuerung||{}).einrichten,key=JSON.stringify([edit,neu,d.einstellungen,d.hinweise]);
   $('dirbox').hidden=$('logusers').hidden=!edit;
-  told(d.geschichten||{},edit);talks(d.stimme||{},edit);
+  told(d.geschichten||{},edit);talks(d.stimme||{},edit);house(d.zuhause||{},edit);
   if(SET===key)return;SET=key;
   const s=$('set');s.replaceChildren();
   for(const h of d.hinweise||[]){const r=el('div','ev bad');r.append(el('span',null,h));s.append(r)}
@@ -1074,6 +1098,52 @@ async function users(){
   }
 }
 $('lub').onclick=users;
+function house(h,edit){
+  $('habox').hidden=!h.an&&!edit;$('haedit').hidden=!edit;
+  $('hastat').textContent=(!h.an?'Ausgeschaltet.':h.verbunden?'Verbunden.':h.fehler||(h.schluessel?'Wird verbunden.':'Noch kein Zugang.'))+(h.schluessel?' · Schlüssel ist hinterlegt':' · kein Schlüssel');
+  $('hakey').placeholder=h.schluessel?'Neuer Zugangsschlüssel':'Zugangsschlüssel';$('hadrop').hidden=!h.schluessel;
+}
+function pick(label,options,value,done){
+  const s=el('select');s.setAttribute('aria-label',label);
+  for(const [v,t] of options){const o=el('option',null,t);o.value=v;s.append(o)}
+  s.value=value;s.onchange=()=>done(s.value);return s;
+}
+function tickbox(label,on,done){
+  const l=el('label','dir'),i=el('input');i.type='checkbox';i.checked=on;i.onchange=()=>done(i.checked?'an':'aus');l.append(i,el('span',null,label));return l;
+}
+const ART={lampe:'Lampe',schalter:'Schalter',heizung:'Heizung',rollladen:'Rollladen',szene:'Szene',sensor:'Sensor',schloss:'Schloss',alarm:'Alarmanlage'};
+async function things(){
+  const r=await post('ha_liste');if(!r.ok)return;
+  const d=r.daten,box=$('hal'),list=el('div'),find=el('input');$('haurl').value=$('haurl').value||d.adresse;
+  find.type='search';find.placeholder='Gerät suchen';find.setAttribute('aria-label','Gerät suchen');
+  const row=g=>{
+    const e=el('div','ctl');
+    e.append(tickbox(g.name,g.an,async v=>{const x=await change(e,'ha_geraet',g.id,v,things);if(x.code!==428){if(x.ok)g.an=v==='an';const n=row(g);e.replaceWith(n);n.querySelector('input').focus()}}),
+      el('span','lab',[ART[g.art],g.raum].filter(Boolean).join(' · ')));
+    if(g.heikel)e.append(el('span','tag','heikel'));
+    if(!g.an)return e;
+    if(g.filmbar)e.append(tickbox('Licht zum Film',g.film,v=>post('ha_film',g.id,v)));
+    if(g.meldbar){
+      e.append(pick('Meldung von '+g.name,[['nein','keine Meldung'],['ja','melden'],['klingel','ist die Klingel']],g.melden,async v=>{const x=await post('ha_melden',g.id,v);if(x.ok){g.melden=v;e.replaceWith(row(g))}}));
+      if(g.melden==='klingel'&&d.kameras.length)e.append(pick('Kamera zu '+g.name,[['','ohne Kamerabild'],...d.kameras.map(k=>[k.id,k.name])],g.kamera,async v=>{const x=await post('ha_kamera',g.id,v);if(x.ok)g.kamera=v}));
+    }
+    return e;
+  };
+  const show=()=>{const q=find.value.trim().toLowerCase();list.replaceChildren(...d.geraete.filter(g=>!q||(g.name+' '+g.raum+' '+(ART[g.art]||'')).toLowerCase().includes(q)).map(row));
+    if(!d.geraete.length)list.append(el('div','lab','Noch keine Geräte. Zuerst Adresse und Schlüssel speichern und oben „Home Assistant verbinden“ einschalten.'))};
+  find.oninput=show;show();
+  const f=el('div','ctl'),n=(label,v)=>{const l=el('label','lab',label+' '),i=el('input');i.type='number';i.min=0;i.max=100;i.value=v;i.style.width='5em';l.append(i);f.append(l);return i};
+  let tv=d.film.geraet;
+  f.append(pick('Gerät für das Filmlicht',[['','Gerät wählen'],...d.abspieler.map(a=>[a.id,a.name])],tv,v=>{tv=v}));
+  const dim=n('Helligkeit beim Film in %',d.film.hell),up=n('bei Pause in %',d.film.pause),b=el('button',null,'Filmlicht speichern');b.type='button';
+  b.onclick=()=>post('ha_film_werte',undefined,{geraet:tv,hell:+dim.value,pause:+up.value});f.append(b);
+  box.replaceChildren(el('h3',null,'Freigegebene Geräte'),el('div','lab','Nur Angehaktes erscheint in den Apps. Eine Szene kann alles schalten, was in ihr steckt, auch nicht Angehaktes.'),find,list,
+    el('h3',null,'Licht passt zum Film'),f,el('h3',null,'Wer darf schalten'),el('div','lab','Administratoren dürfen immer.'),
+    ...d.nutzer.filter(u=>!u.admin).map(u=>tickbox(u.name,u.an,v=>post('ha_nutzer',u.id,v))));
+}
+$('hab').onclick=things;
+$('hasave').onclick=async()=>{const r=await post('ha_zugang',undefined,{adresse:$('haurl').value.trim(),schluessel:$('hakey').value.trim()});if(r.ok)$('hakey').value='';tick()};
+$('hadrop').onclick=async()=>{await post('ha_loeschen');tick()};
 function told(g,edit){
   $('djbox').hidden=!g.an&&!edit;$('djedit').hidden=!edit;
   $('djstat').textContent=(g.an?num(g.fertig||0)+' fertig · '+num(g.ohne||0)+' ohne Fund · '+num(g.offen||0)+' offen · heute '+num(g.heute||0)+' von '+num(g.grenze||0)+' Anfragen'+(g.pause?' · '+g.pause:''):'Ausgeschaltet.')+(g.schluessel?' · Schlüssel ist hinterlegt':' · kein Schlüssel');
@@ -1935,11 +2005,12 @@ VOICE = voice.Voice(lambda: os.path.join(HOME, "stimme"), voice_problem, log, vo
                     lambda: STORIES.texts() if ffconfig.CUR.on("dj_geschichten") else [], lambda: (ffmpeg_args() or [None, "ffmpeg"])[1])
 STORIES.spoken = VOICE.has
 TAKT = beats.Takt(takt_command, takt_env, takt_songs, takt_problem, takt_busy, log)
+HOUSE = homeassistant.Home(HOME, log, api, lambda key: saved_config().on(key), load_json, save_json)
 APP = appapi.Api(lambda: URL, words_item_path,
                  {"platz": appapi.Report(lambda: platz.build(api), log),
                   "check": appapi.Report(lambda: libcheck.build(api, ffconfig.CUR.roots["musik"] + ffconfig.CUR.roots["playlists"],
                                                                  mediafix.broken(VIDEO_CHECK, load_json)), log)},
-                 KARAOKE, lambda key: ffconfig.CUR.on(key), takt=TAKT, voice=VOICE, stories=STORIES, settings=(settings_view, do_settings))
+                 KARAOKE, lambda key: ffconfig.CUR.on(key), takt=TAKT, voice=VOICE, stories=STORIES, settings=(settings_view, do_settings), home=HOUSE)
 
 
 def target_for(item):
@@ -3345,6 +3416,16 @@ def settings_checks(post):
         code, j = S({"aktion": "gemini_schluessel", "wert": probe})
         assert code == 200 and gemini_key() == probe and stories_view()["schluessel"] and probe not in json.dumps([j, status_snapshot()]) and probe not in scrub("Fehler " + probe)
         assert S({"aktion": "gemini_schluessel", "wert": ""})[0] == 200 and gemini_key() == "" and not os.path.exists(GEMINI_FILE)
+        g["HOUSE"], old_house = homeassistant.Home(home, log, api, lambda key: saved_config().on(key), load_json, save_json), HOUSE
+        try:
+            probe = "eyJhbGciOiJIUzI1NiJ9.nur-ein-test.0123456789"
+            access = {"aktion": "ha_zugang", "wert": {"adresse": "http://127.0.0.1:9", "schluessel": probe}}
+            assert S(access, auth=None)[0] == 401 and S({"aktion": "ha_liste"}, auth="falsch")[0] == 401 and not HOUSE.view()["schluessel"]
+            code, j = S(access)
+            assert code == 200 and HOUSE.view()["schluessel"] and not any(x in json.dumps([j, status_snapshot()]) for x in (probe, "127.0.0.1:9")) and probe not in scrub("Fehler " + probe)
+            assert probe not in "".join(map(str, [*EVENTS, *ERRORS])) and S({"aktion": "ha_loeschen"})[0] == 200 and not HOUSE.view()["schluessel"]
+        finally:
+            g["HOUSE"] = old_house
         assert S({"aktion": "geschichten_grenze", "wert": "501"})[0] == 400 and S({"aktion": "geschichten_grenze", "wert": "25"})[0] == 200 and STORIES.limit() == 25
         assert S({"aktion": "stimme_grenze", "wert": "0"})[0] == 400 and S({"aktion": "stimme_grenze", "wert": "5"})[0] == 200 and VOICE.limit() == 5 * 10 ** 9
         box = os.path.join(d, "cgroup")
@@ -3524,9 +3605,12 @@ def api_http_check():
 
         me = lambda req, timeout: io.BytesIO(json.dumps({"Id": "a" * 32, "Type": "Audio", "RunTimeTicks": 10 ** 9,
                                                          "Policy": {"IsAdministrator": "boss" in req.get_header("Authorization")}}).encode())
+
+        class Rooms:
+            def answer(self, method, what, q, body, uid, admin): return (200, ("image/png", b"bild")) if what == ["bild"] else (200, [method, what, q, uid, admin])
         saved = []
         APP = appapi.Api(lambda: "http://jf", lambda i: song, {}, Maker(), lambda k: True, me,
-                         settings=(lambda: ["schalter"], lambda b: (saved.append(b), (428, "sicher?", None))[1]))
+                         settings=(lambda: ["schalter"], lambda b: (saved.append(b), (428, "sicher?", None))[1]), home=Rooms())
         srv = StatusServer(("127.0.0.1", 0), StatusHandler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -3555,6 +3639,9 @@ def api_http_check():
             assert (code, json.loads(body)) == (428, {"text": "sicher?"}), (code, body)
             assert saved == [{"aktion": "funktion", "id": None, "wert": None, "bestaetigt": False}], saved  # nothing but switches gets through
             assert call("POST", "/aktion", Authorization=ok)[0] in (401, 403)  # a Jellyfin sign-in opens none of the status page's buttons
+            assert call("GET", "/api/zuhause")[0] == 401 and json.loads(call("GET", "/api/zuhause/meldungen?seit=5", Authorization=ok)[2]) == ["GET", ["meldungen"], {"seit": "5"}, "a" * 32, False]
+            code, head, body = call("GET", "/api/zuhause/bild?nr=1", Authorization=ok)
+            assert (code, body, head["Content-Type"], head["Cache-Control"]) == (200, b"bild", "image/png", "no-store"), (code, body)
             code, head, body = call("GET", one + ".m4a", Authorization=ok)
             assert (code, body, head["Content-Type"]) == (200, b"0123456789", "audio/mp4"), (code, body)
             code, head, body = call("GET", one + ".m4a", Authorization=ok, Range="bytes=2-5")
@@ -3591,6 +3678,7 @@ def self_check():
         playlog.self_check()
         platz.self_check()
         libcheck.self_check()
+        homeassistant.self_check()
         karaoke.self_check()
         beats.self_check()
         voice.self_check()
@@ -3756,7 +3844,7 @@ def _self_check():
     count("trailers")
     Progress("Test3", 10, logf=lambda m: None).step("Y")
     snapshot = status_snapshot()
-    assert set(snapshot) == {"zeit", "gestartet", "stufen", "zaehler", "ereignisse", "fehler", "waechter", "steuerung", "einstellungen", "pruefungen", "hinweise", "mix", "geschichten", "stimme", "sicherung"}, snapshot.keys()
+    assert set(snapshot) == {"zeit", "gestartet", "stufen", "zaehler", "ereignisse", "fehler", "waechter", "steuerung", "einstellungen", "pruefungen", "hinweise", "mix", "geschichten", "stimme", "sicherung", "zuhause"}, snapshot.keys()
     assert {"name", "status", "cur", "total", "prozent", "eta_s", "item", "seit", "aktualisiert"} <= set(snapshot["stufen"][0])
     assert {z["key"] for z in snapshot["zaehler"]} >= {"trailers", "themes", "videos", "gb"} and json.dumps(snapshot)
     assert "Test3 1/10" in heartbeat_text() and heartbeat_text().startswith("♥ läuft: ")

@@ -1,0 +1,770 @@
+"""Home Assistant for the apps: the only place that holds its address and key.
+
+One thread keeps a WebSocket open (states, rooms, changes), actions and camera pictures go over REST. The apps see only
+what the owner ticked on the status page and may only do what ACTIONS lists; there is no free service call. Everything
+that can end up in a log or an answer is a text of this file, never one of Home Assistant or of an exception: those can
+contain the key."""
+import base64
+import collections
+import contextlib
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import socket
+import ssl
+import struct
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ADDRESS = re.compile(r"https?://([A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?|\[[0-9A-Fa-f:]+\])(?::(\d{1,5}))?", re.A)
+TOKEN = re.compile(r"[\w.\-]{20,1000}", re.A)
+ENTITY = re.compile(r"[a-z0-9_]{1,64}\.[a-z0-9_]{1,200}", re.A)
+COLOR = re.compile(r"#[0-9a-fA-F]{6}", re.A)
+GONE = ("unavailable", "unknown", None)
+KINDS = {"light": "lampe", "switch": "schalter", "input_boolean": "schalter", "climate": "heizung", "cover": "rollladen", "scene": "szene",
+         "sensor": "sensor", "binary_sensor": "sensor", "event": "sensor", "lock": "schloss", "alarm_control_panel": "alarm"}
+GATES = ("garage", "door", "gate")  # device classes of covers that let somebody in: from the sofa they can only be closed
+RISKY_NAME = re.compile(r"t(?:ü|ue)r|garage|\btor\b|(?:hof|einfahrts?)tor|schlo(?:ss|ß)|alarm|\b(?:door|gate|lock)\b", re.I)
+COLOR_MODES = {"hs", "xy", "rgb", "rgbw", "rgbww"}
+WORDS = {"door": ("offen", "geschlossen"), "window": ("offen", "geschlossen"), "garage_door": ("offen", "geschlossen"), "opening": ("offen", "geschlossen"),
+         "lock": ("offen", "verriegelt"), "motion": ("Bewegung", "keine Bewegung"), "occupancy": ("jemand da", "niemand da"),
+         "presence": ("anwesend", "abwesend"), "smoke": ("Rauch erkannt", "kein Rauch"), "gas": ("Gas erkannt", "kein Gas"),
+         "carbon_monoxide": ("Kohlenmonoxid erkannt", "kein Kohlenmonoxid"), "moisture": ("Wasser erkannt", "trocken"),
+         "battery": ("Batterie schwach", "Batterie in Ordnung"), "running": ("läuft", "fertig")}
+STATES = {"on": "an", "off": "aus", "open": "offen", "closed": "geschlossen", "opening": "öffnet", "closing": "schließt", "heat": "heizt", "cool": "kühlt",
+          "heat_cool": "automatisch", "auto": "automatisch", "dry": "trocknet", "fan_only": "lüftet", "locked": "verriegelt", "unlocked": "offen",
+          "locking": "verriegelt gerade", "unlocking": "öffnet", "jammed": "klemmt", "disarmed": "unscharf", "armed_home": "scharf (zuhause)",
+          "armed_away": "scharf (abwesend)", "armed_night": "scharf (Nacht)", "armed_vacation": "scharf (Urlaub)", "arming": "wird scharf",
+          "pending": "wartet", "triggered": "ausgelöst"}
+PICTURES = ("image/jpeg", "image/png", "image/webp")
+MAX_PICTURE, MAX_FRAME = 4 << 20, 32 << 20
+FAR, REFUSED = "Home Assistant ist nicht erreichbar. Stimmt die Adresse? Namen mit .local gehen hier meist nicht, nimm die IP-Adresse.", "Home Assistant lehnt den Schlüssel ab. Bitte einen neuen eintragen."
+NO_CERT = "Das Zertifikat von Home Assistant wird nicht anerkannt. Im Heimnetz hilft meist die Adresse mit http://."
+
+
+class Down(Exception):
+    """Carries one of this file's own texts."""
+
+
+class Refused(Down):
+    pass
+
+
+class _Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):  # following one would hand the key to another host
+        return None
+
+
+OPENER = urllib.request.build_opener(_Stay, urllib.request.ProxyHandler({}))
+
+
+class Socket:
+    """The few parts of RFC 6455 a client needs. Reads keep their half-read bytes when they time out."""
+
+    def __init__(self, address, timeout=10):
+        u = urllib.parse.urlsplit(address)
+        self.buf, self.parts, self.sock = bytearray(), bytearray(), None
+        try:
+            self.sock = socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout)
+            if u.scheme == "https":
+                self.sock = ssl.create_default_context().wrap_socket(self.sock, server_hostname=u.hostname)
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.sock.sendall((f"GET /api/websocket HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+            while b"\r\n\r\n" not in self.buf:
+                self._more(16384)
+            head, _, rest = bytes(self.buf).partition(b"\r\n\r\n")
+            want = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+            if head.split(b" ", 2)[1:2] != [b"101"] or want not in head:
+                raise Down(FAR)
+            self.buf = bytearray(rest)
+        except ssl.SSLCertVerificationError:
+            self.close()
+            raise Down(NO_CERT) from None
+        except (OSError, ValueError):
+            self.close()
+            raise Down(FAR) from None
+        except Down:
+            self.close()
+            raise
+
+    def close(self):
+        if self.sock:
+            with contextlib.suppress(OSError):
+                self.sock.close()
+
+    def _more(self, limit):
+        if len(self.buf) > limit:
+            raise Down(FAR)
+        data = self.sock.recv(65536)
+        if not data:
+            raise Down("Home Assistant hat die Verbindung beendet.")
+        self.buf += data
+
+    def _write(self, op, data):
+        n, mask = len(data), os.urandom(4)
+        size = bytes([0x80 | n]) if n < 126 else b"\xfe" + struct.pack(">H", n) if n < 65536 else b"\xff" + struct.pack(">Q", n)
+        self.sock.sendall(bytes([0x80 | op]) + size + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(data)))
+
+    def send(self, obj):
+        self._write(1, json.dumps(obj).encode())
+
+    def ping(self):
+        self._write(9, b"")
+
+    def _frame(self):
+        need = 2
+        while True:
+            if len(self.buf) >= need:
+                n, at = self.buf[1] & 127, 2
+                wide = {126: 2, 127: 8}.get(n, 0)
+                need = at + wide
+                if len(self.buf) >= need:
+                    if wide:
+                        n, at = int.from_bytes(self.buf[2:2 + wide], "big"), 2 + wide
+                    if n > MAX_FRAME or self.buf[1] & 128:
+                        raise Down(FAR)
+                    need = at + n
+                    if len(self.buf) >= need:
+                        first, data = self.buf[0], bytes(self.buf[at:need])
+                        del self.buf[:need]
+                        return first, data
+            self._more(MAX_FRAME + 65536)
+
+    def read(self):
+        """The next JSON message, {} for a mere sign of life; TimeoutError when nothing came."""
+        first, data = self._frame()
+        op = first & 15
+        if op == 8:
+            raise Down("Home Assistant hat die Verbindung beendet.")
+        if op == 9:
+            self._write(10, data)
+        if op > 2:
+            return {}
+        self.parts += data
+        if len(self.parts) > MAX_FRAME:
+            raise Down(FAR)
+        if not first & 128:
+            return {}
+        text, self.parts = bytes(self.parts), bytearray()
+        try:
+            out = json.loads(text)
+        except ValueError:
+            raise Down("Home Assistant antwortet unverständlich.") from None
+        return out if isinstance(out, dict) else {}
+
+
+def number(v, low, high):
+    """`v` when it is a real number in the range (JSON knows true and NaN too), else None."""
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and low <= v <= high else None
+
+
+def words_of(eid, name):
+    return name + " " + re.sub(r"[._]", " ", eid)
+
+
+class Home:
+    SETTLE, END, STALE = 8, 15, 600  # seconds: a fade is over / the film is over / a remembered state is worth nothing any more
+
+    def __init__(self, folder, log, ask, on, load, save):
+        """ask(path) -> Jellyfin's JSON; on(key) -> is the switch on now; load/save: the service's JSON state files."""
+        self.log, self.ask, self.on, self.load, self.save = log, ask, on, load, save
+        self.key_file, self.choice_file, self.film_file = (os.path.join(folder, n) for n in ("homeassistant.key", "homeassistant.json", "homeassistant_film.json"))
+        self.lock, self.wake, self.slots = threading.RLock(), threading.Event(), threading.BoundedSemaphore(6)
+        self.states, self.rooms, self.hidden = {}, {}, set()
+        self.connected, self.fault, self.refused, self.look = False, "", None, False
+        # numbers are milliseconds, so they keep growing over a restart and an app can simply go on asking
+        self.news, self.last, self.rang, self.pictures = collections.deque(maxlen=100), int(time.time() * 1000), {}, collections.OrderedDict()
+        d = load(self.choice_file, {})
+        d = d if isinstance(d, dict) else {}
+        self.devices, self.users = dict(d.get("geraete") or {}), list(d.get("nutzer") or [])
+        self.film = dict({"geraet": "", "hell": 10, "pause": 40}, **(d.get("film") or {}))
+        self.running = load(self.film_file, None) or None  # the film light in progress; survives the daily restart
+
+    # ---- address and key
+    def access(self):
+        d = self.load(self.key_file, {})
+        return (d["adresse"], d["schluessel"]) if isinstance(d, dict) and d.get("adresse") and d.get("schluessel") else None
+
+    def set_access(self, v):
+        """Both together: a changed address alone would send the stored key to a new host."""
+        address, key = ((v.get("adresse"), v.get("schluessel")) if isinstance(v, dict) else (None, None))
+        m = ADDRESS.fullmatch(address.strip().rstrip("/")) if isinstance(address, str) else None
+        if not m or not 0 < int(m[2] or 1) < 65536:
+            return 400, "Bitte die Adresse so eingeben, wie du Home Assistant im Browser öffnest, am besten mit IP-Adresse: http://IP-Adresse:8123."
+        if not isinstance(key, str) or not TOKEN.fullmatch(key.strip()):
+            return 400, "Bitte auch den Zugangsschlüssel aus Home Assistant einfügen."
+        tmp = self.key_file + ".tmp"
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            json.dump({"adresse": m[0], "schluessel": key.strip()}, f)
+        os.replace(tmp, self.key_file)
+        self.log("Einstellungen: Zugang zu Home Assistant gespeichert")
+        self.refused, self.look = None, True
+        self.wake.set()
+        return 200, "Gespeichert. Der Dienst verbindet sich, sobald „Home Assistant“ eingeschaltet ist."
+
+    def drop_access(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(self.key_file)
+        self.log("Einstellungen: Zugang zu Home Assistant gelöscht")
+        self.look = True
+        self.wake.set()
+        return 200, "Zugang gelöscht. Lösche den Schlüssel auch in Home Assistant, dann ist er ganz ungültig."
+
+    def view(self):
+        """For /status.json: open to the home network, so neither address nor names."""
+        return {"an": self.on("homeassistant"), "schluessel": self.access() is not None, "verbunden": self.connected, "fehler": self.fault}
+
+    # ---- connection
+    def wanted(self):
+        return self.on("homeassistant") or bool(self.running)  # a dimmed room gets its light back before the line is cut
+
+    def run(self):
+        wait = 5
+        while True:
+            access = self.access()
+            if not self.wanted() or not access or access == self.refused:
+                if access != self.refused or not access:
+                    self.fault = ""
+                self.wake.wait(5)
+                self.wake.clear()
+                continue
+            started = time.time()
+            try:
+                self.session(access)
+                wait = 5
+                continue
+            except Refused as e:  # trying again would look like somebody guessing
+                self.refused, text = access, str(e)
+            except Down as e:
+                text = str(e)
+            except Exception as e:  # only the kind: the message could quote what was sent
+                text = f"Unerwarteter Fehler ({type(e).__name__})"
+            finally:
+                self.connected = False
+            if text != self.fault:
+                self.log(f"✗ Home Assistant: {text}")
+            self.fault = text
+            wait = 5 if time.time() - started > 120 else min(300, wait * 2)
+            self.wake.wait(wait)
+            self.wake.clear()
+
+    def session(self, access):
+        """One connection, until it breaks (Down) or is no longer wanted (returns)."""
+        ws = Socket(access[0])
+        try:
+            try:
+                word = lambda: next(m for m in iter(ws.read, None) if m).get("type")  # noqa: E731  (a ping may come in between)
+                if word() != "auth_required":
+                    raise Down(FAR)
+                ws.send({"type": "auth", "access_token": access[1]})
+                answer = word()
+                if answer == "auth_invalid":
+                    raise Refused(REFUSED)
+                if answer != "auth_ok":
+                    raise Down(FAR)
+            except OSError:
+                raise Down(FAR) from None
+            ids, asked = {}, 0
+
+            def send(kind, **more):
+                nonlocal asked
+                asked += 1
+                ids[asked] = kind
+                ws.send(dict({"id": asked, "type": kind}, **more))
+
+            def rooms():
+                for what in ("area", "device", "entity"):
+                    send(f"config/{what}_registry/list")
+            lists = {}
+            send("subscribe_events", event_type="state_changed")  # before get_states, so no change falls in between
+            send("get_states")
+            rooms()
+            self.look = False
+            ws.sock.settimeout(2)
+            heard, pinged = time.time(), False
+            while self.wanted():
+                if self.look:  # the page was opened or the access changed
+                    self.look = False
+                    if self.access() != access:
+                        return
+                    rooms()
+                try:
+                    m = ws.read()
+                    heard, pinged = time.time(), False
+                except TimeoutError:
+                    if time.time() - heard > 60:
+                        raise Down("Home Assistant antwortet nicht mehr.") from None
+                    if time.time() - heard > 30 and not pinged:
+                        ws.ping()
+                        pinged = True
+                    continue
+                if m.get("type") == "event":
+                    self.changed(((m.get("event") or {}).get("data")) or {})
+                elif m.get("type") == "result":
+                    kind = ids.pop(m.get("id"), None)
+                    if kind in ("subscribe_events", "get_states") and m.get("success") is not True:
+                        raise Down("Home Assistant gibt die Geräte nicht heraus.")
+                    if kind == "get_states":
+                        with self.lock:
+                            self.states = {s["entity_id"]: s for s in m["result"] if isinstance(s, dict) and isinstance(s.get("entity_id"), str)}
+                        self.connected, self.fault = True, ""
+                        self.log("Home Assistant: verbunden")
+                    elif kind and kind.startswith("config/") and m.get("success") is True:
+                        lists[kind.split("/")[1]] = m.get("result") or []
+                        if len(lists) == 3:
+                            with contextlib.suppress(KeyError, TypeError, AttributeError):  # rooms are nice to have
+                                self.registries(lists)
+                            lists = {}
+        except OSError:
+            raise Down("Die Verbindung zu Home Assistant ist abgerissen.") from None
+        finally:
+            ws.close()
+
+    def registries(self, r):
+        areas = {a["area_id"]: a.get("name") or "" for a in r["area_registry"]}
+        by_device = {d["id"]: d.get("area_id") for d in r["device_registry"]}
+        rooms = {e["entity_id"]: areas.get(e.get("area_id") or by_device.get(e.get("device_id")), "") for e in r["entity_registry"]}
+        with self.lock:
+            self.rooms = rooms
+            self.hidden = {e["entity_id"] for e in r["entity_registry"] if e.get("hidden_by") or e.get("disabled_by") or e.get("entity_category")}
+
+    def changed(self, d):
+        eid, old, new = d.get("entity_id"), d.get("old_state"), d.get("new_state")
+        if not isinstance(eid, str):
+            return
+        with self.lock:
+            if not isinstance(new, dict):
+                self.states.pop(eid, None)
+                return
+            self.states[eid] = new
+            pick = self.devices.get(eid)
+        if not pick or pick.get("melden") not in ("ja", "klingel") or not isinstance(old, dict) or old.get("state") == new.get("state") or new.get("state") in GONE:
+            return
+        # after a restart of Home Assistant everything "changes" from unavailable; an event that never happened yet is "unknown"
+        if old.get("state") in GONE and not (eid.startswith("event.") and old.get("state") == "unknown"):
+            return
+        ring, now = pick["melden"] == "klingel", time.time()
+        still = (new.get("attributes") or {}).get("device_class") in ("motion", "occupancy", "presence")
+        if eid.startswith("binary_sensor.") and new["state"] != "on" and (ring or still):
+            return
+        if ring and now - self.rang.get(eid, 0) < 5:  # contacts bounce
+            return
+        self.rang[eid] = now
+        self.tell(eid, ring, now, pick.get("kamera"))
+
+    def tell(self, eid, ring, now, camera):
+        with self.lock:
+            v = self.shown(eid)
+            self.last = nr = max(self.last + 1, int(now * 1000))
+            text = "Es klingelt" if ring else "ausgelöst" if eid.startswith("event.") else v["zustand"]
+            if camera:
+                self.pictures[nr] = {"da": threading.Event(), "bild": None}
+                while len(self.pictures) > 8:
+                    self.pictures.popitem(last=False)
+            self.news.append({"nr": nr, "zeit": int(now), "art": "klingel" if ring else "meldung", "id": eid, "name": v["name"], "raum": v["raum"],
+                              "text": text, "bild": bool(camera)})
+        if camera:  # own thread: a slow camera must not stop the reading
+            threading.Thread(target=self.snap, args=(self.pictures.get(nr), camera), daemon=True).start()
+
+    def snap(self, slot, camera):
+        try:
+            kind, data = self.rest("GET", "/api/camera_proxy/" + camera, raw=True)
+            if slot and kind in PICTURES and data:
+                slot["bild"] = (kind, data)
+        except Down as e:
+            self.log(f"✗ Home Assistant: kein Klingelbild: {e}")
+        finally:
+            if slot:
+                slot["da"].set()
+
+    def rest(self, method, path, body=None, raw=False):
+        access = self.access()
+        if not access:
+            raise Down("Es ist kein Zugang zu Home Assistant hinterlegt.")
+        head = {"Authorization": "Bearer " + access[1], "Content-Type": "application/json"}
+        if not self.slots.acquire(timeout=5):
+            raise Down("Home Assistant ist gerade beschäftigt.")
+        try:
+            req = urllib.request.Request(access[0] + path, data=None if body is None else json.dumps(body).encode(), method=method, headers=head)
+            with OPENER.open(req, timeout=10) as r:
+                data = r.read(MAX_PICTURE + 1)
+                if raw and len(data) > MAX_PICTURE:
+                    raise Down("Das Kamerabild ist zu groß.")
+                return (r.headers.get_content_type(), data) if raw else None
+        except urllib.error.HTTPError as e:
+            e.close()
+            raise Down(f"Home Assistant hat das abgelehnt ({int(e.code)}).") from None
+        except (OSError, ValueError, http.client.HTTPException):
+            raise Down("Home Assistant antwortet gerade nicht.") from None
+        finally:
+            self.slots.release()
+
+    # ---- what a device is and can do
+    def shown(self, eid):
+        """A device the way the apps get it: own fields only (attributes hold camera tokens and much more)."""
+        with self.lock:
+            s, pick, room = self.states.get(eid) or {}, self.devices.get(eid) or {}, self.rooms.get(eid, "")
+        a, state, domain = s.get("attributes") or {}, s.get("state"), eid.split(".")[0]
+        gone = state == "unavailable" or not s or (state == "unknown" and domain not in ("scene", "event"))
+        out = {"id": eid, "name": str(a.get("friendly_name") or eid), "raum": room, "art": "klingel" if pick.get("melden") == "klingel" else KINDS.get(domain, "sensor"),
+               "heikel": risky(eid, a), "erreichbar": not gone, "an": None, "zustand": "nicht erreichbar" if gone else STATES.get(state, str(state)), "aktionen": []}
+        if gone:
+            return out
+        acts, feat = out["aktionen"], a.get("supported_features")
+        feat = feat if isinstance(feat, int) else 0
+        if domain in ("light", "switch", "input_boolean"):
+            out["an"] = state == "on"
+            acts += ["an", "aus", "umschalten"]
+        if domain == "light":
+            modes = set(a.get("supported_color_modes") or [])
+            if modes - {"onoff", "unknown"}:
+                acts.append("helligkeit")
+                out["helligkeit"] = level(s)
+            if modes & COLOR_MODES:
+                acts.append("farbe")
+                rgb = a.get("rgb_color")
+                out["farbe"] = "#%02x%02x%02x" % tuple(int(x) for x in rgb) if isinstance(rgb, (list, tuple)) and len(rgb) == 3 and all(number(x, 0, 255) is not None for x in rgb) else None
+        elif domain == "climate":
+            out["an"] = state != "off"
+            out.update(soll=a.get("temperature"), ist=a.get("current_temperature"), soll_min=a.get("min_temp", 7), soll_max=a.get("max_temp", 35), schritt=a.get("target_temp_step") or 0.5)
+            if feat & 1:
+                acts.append("soll")
+        elif domain == "cover":
+            out["position"] = a.get("current_position")
+            gate = a.get("device_class") in GATES
+            acts += [n for bit, n in ((1, "auf"), (2, "zu"), (8, "stopp"), (4, "position")) if feat & bit and not (gate and n in ("auf", "position"))]
+        elif domain == "lock":
+            acts.append("abschliessen")
+        elif domain == "scene":
+            out["zustand"] = ""
+            acts.append("starten")
+        elif domain == "binary_sensor":
+            out["an"] = state == "on"
+            out["zustand"] = WORDS.get(a.get("device_class"), ("an", "aus"))[state != "on"]
+        elif domain == "sensor":
+            out.update(wert=state, einheit=a.get("unit_of_measurement") or "")
+            out["zustand"] = f"{state.replace('.', ',') if number_text(state) else state} {out['einheit']}".strip()
+        elif domain == "event":
+            out["zustand"] = "" if state == "unknown" else "zuletzt ausgelöst"
+        return out
+
+    def apps(self):
+        """GET /api/zuhause."""
+        on = self.on("homeassistant")
+        ready = on and self.connected
+        with self.lock:
+            all_ = sorted((self.shown(e) for e in self.devices if e in self.states), key=lambda d: (d["raum"] == "", d["raum"].lower(), d["name"].lower())) if ready else []
+        return {"an": on, "bereit": ready, "fehler": "" if ready or not on else self.fault or ("Home Assistant wird verbunden." if self.access() else "Es ist kein Zugang zu Home Assistant hinterlegt."),
+                "geraete": [d for d in all_ if d["art"] != "szene"], "szenen": [{"id": d["id"], "name": d["name"], "raum": d["raum"], "heikel": d["heikel"]} for d in all_ if d["art"] == "szene"]}
+
+    def allowed(self, uid, admin):
+        return admin or uid in self.users
+
+    def answer(self, method, what, q, body, uid, admin):
+        """/api/zuhause... for a signed-in Jellyfin user -> (code, JSON object or (type, bytes))."""
+        if not self.allowed(uid, admin):
+            return 403, {"text": "Dieser Benutzer darf das Zuhause nicht steuern."}
+        if method == "GET" and not what:
+            return 200, self.apps()
+        if not self.on("homeassistant"):
+            return 503, {"text": "Home Assistant ist in Fire Free ausgeschaltet."}
+        if method == "GET" and what == ["meldungen"]:
+            since = q.get("seit", "")
+            with self.lock:  # without a number: only where to start, not what happened before
+                return 200, {"stand": self.last, "meldungen": [n for n in self.news if n["nr"] > int(since)] if re.fullmatch(r"\d{1,16}", since, re.A) else []}
+        if method == "GET" and what == ["bild"]:
+            nr = q.get("nr", "")
+            slot = self.pictures.get(int(nr)) if re.fullmatch(r"\d{1,16}", nr, re.A) else None
+            if slot:
+                slot["da"].wait(12)
+            return (200, slot["bild"]) if slot and slot["bild"] else (404, {"text": "Kein Bild vorhanden."})
+        if method == "POST" and what == ["geraet"]:
+            try:
+                d = json.loads(body)
+            except ValueError:
+                d = None
+            if not isinstance(d, dict):
+                return 400, {"text": "Unbekannte Aktion."}
+            code, text = self.do(d.get("id"), d.get("aktion"), d.get("wert"), d.get("dauer"))
+            return code, {"text": text}
+        return 404, {"text": "nicht gefunden"}
+
+    def do(self, eid, act, v=None, fade=None):
+        if not self.connected:
+            return 503, self.fault or "Home Assistant ist noch nicht verbunden."
+        with self.lock:
+            known = isinstance(eid, str) and eid in self.devices and eid in self.states
+            d = self.shown(eid) if known else None
+        if not d:  # the same answer for "not ticked" and "does not exist"
+            return 404, "Dieses Gerät ist nicht freigegeben."
+        if not d["erreichbar"]:
+            return 409, f"{d['name']} ist gerade nicht erreichbar."
+        if not isinstance(act, str) or act not in d["aktionen"]:
+            return 400, "Das geht mit diesem Gerät nicht."
+        domain, data = eid.split(".")[0], {"entity_id": eid}
+        if act == "helligkeit":
+            if number(v, 1, 100) is None:
+                return 400, "Die Helligkeit geht von 1 bis 100."
+            service, data["brightness_pct"] = "turn_on", round(v)
+        elif act == "farbe":
+            if not isinstance(v, str) or not COLOR.fullmatch(v):
+                return 400, "Die Farbe muss wie #ff8800 aussehen."
+            service, data["rgb_color"] = "turn_on", [int(v[i:i + 2], 16) for i in (1, 3, 5)]
+        elif act == "soll":
+            if number(v, d["soll_min"], d["soll_max"]) is None:
+                return 400, f"Die Temperatur geht von {d['soll_min']} bis {d['soll_max']} Grad."
+            service, data["temperature"] = "set_temperature", v
+        elif act == "position":
+            if number(v, 0, 100) is None:
+                return 400, "Die Position geht von 0 (zu) bis 100 (offen)."
+            service, data["position"] = "set_cover_position", round(v)
+        else:
+            service = {"an": "turn_on", "aus": "turn_off", "umschalten": "toggle", "auf": "open_cover", "zu": "close_cover", "stopp": "stop_cover",
+                       "abschliessen": "lock", "starten": "turn_on"}[act]
+        if fade is not None:
+            if domain != "light" or number(fade, 0, 10) is None:
+                return 400, "Die Dauer geht nur bei Lampen, von 0 bis 10 Sekunden."
+            data["transition"] = fade
+        try:
+            self.rest("POST", f"/api/services/{domain}/{service}", data)
+        except Down as e:
+            return 503, str(e)
+        return 200, "Erledigt."
+
+    # ---- choices of the owner (status page, administrator)
+    def keep(self):
+        self.save(self.choice_file, {"geraete": self.devices, "nutzer": self.users, "film": self.film})
+
+    def listing(self):
+        try:
+            users = [{"id": u["Id"], "name": u.get("Name") or "", "admin": (u.get("Policy") or {}).get("IsAdministrator") is True, "an": u["Id"] in self.users} for u in self.ask("/Users") or []]
+            players = [{"id": d["Id"], "name": " · ".join(x for x in (d.get("CustomName") or d.get("Name"), d.get("AppName")) if x)}
+                       for d in sorted((self.ask("/Devices") or {}).get("Items") or [], key=lambda d: d.get("DateLastActivity") or "", reverse=True) if d.get("Id")][:60]
+        except Exception:
+            return 502, "Jellyfin antwortet gerade nicht.", None
+        self.look = True
+        access = self.access()
+        with self.lock:
+            rows = []
+            for eid in [*self.states, *(e for e in self.devices if e not in self.states)]:  # a vanished one can still be taken off
+                pick = self.devices.get(eid)
+                if eid.split(".")[0] not in KINDS or not ENTITY.fullmatch(eid) or (eid in self.hidden and pick is None):
+                    continue
+                d = self.shown(eid)
+                rows.append({"id": eid, "name": d["name"], "raum": d["raum"], "art": KINDS[eid.split(".")[0]], "heikel": d["heikel"], "an": pick is not None, "meldbar": tellable(eid, self.states.get(eid) or {}),
+                             "melden": (pick or {}).get("melden") or "nein", "kamera": (pick or {}).get("kamera") or "", "filmbar": filmable(eid, d["heikel"]), "film": bool((pick or {}).get("film"))})
+            cams = [{"id": e, "name": self.shown(e)["name"]} for e in self.states if e.startswith("camera.") and ENTITY.fullmatch(e)]
+        rows.sort(key=lambda d: (d["raum"] == "", d["raum"].lower(), d["name"].lower()))
+        return 200, "", {"adresse": access[0] if access else "", "geraete": rows, "kameras": cams, "nutzer": users, "abspieler": players, "film": self.film}
+
+    def settings(self, act, key, body):
+        """The ha_... actions of POST /einstellungen -> (code, text, data)."""
+        v = body.get("wert")
+        if act == "ha_zugang":
+            return (*self.set_access(v), None)
+        if act == "ha_loeschen":
+            return (*self.drop_access(), None)
+        if act == "ha_liste":
+            return self.listing()
+        if act == "ha_film_werte":
+            if not isinstance(v, dict) or not isinstance(v.get("geraet"), str) or len(v["geraet"]) > 200 or number(v.get("hell"), 0, 100) is None or number(v.get("pause"), 0, 100) is None:
+                return 400, "Bitte Werte von 0 bis 100 eingeben.", None
+            with self.lock:
+                self.film = {"geraet": v["geraet"], "hell": round(v["hell"]), "pause": max(round(v["pause"]), round(v["hell"]))}
+                self.keep()
+            return 200, "Gespeichert.", None
+        if act == "ha_nutzer":
+            if v not in ("an", "aus") or not isinstance(key, str) or not re.fullmatch(r"[0-9a-f-]{32,36}", key, re.A):
+                return 400, "unbekannter Benutzer", None
+            with self.lock:
+                self.users = [u for u in self.users if u != key] + [key] * (v == "an")
+                self.keep()
+            return 200, "Darf jetzt schalten." if v == "an" else "Darf nicht mehr schalten.", None
+        with self.lock:
+            s, pick = self.states.get(key) if isinstance(key, str) else None, self.devices.get(key) if isinstance(key, str) else None
+            if act == "ha_geraet" and v == "aus" and pick is not None:  # also for one that is gone from Home Assistant
+                del self.devices[key]
+                self.keep()
+                return 200, "Nicht mehr freigegeben.", None
+            if not s or key.split(".")[0] not in KINDS or not ENTITY.fullmatch(key):
+                return 404, "Dieses Gerät gibt es in Home Assistant nicht.", None
+            if act == "ha_geraet" and v == "an":
+                if risky(key, s.get("attributes") or {}) and body.get("bestaetigt") is not True:
+                    return 428, f"{self.shown(key)['name']} ist heikel (Tür, Tor, Schloss oder Alarm). Bitte ein zweites Mal bestätigen.", None
+                self.devices.setdefault(key, {})
+                text = "Freigegeben."
+            elif pick is None:
+                return 409, "Bitte zuerst das Gerät anhaken.", None
+            elif act == "ha_melden" and v in ("nein", "ja", "klingel") and (v == "nein" or tellable(key, s)):
+                pick["melden"], text = v, "Gespeichert."
+            elif act == "ha_kamera" and isinstance(v, str) and (v == "" or (v.startswith("camera.") and v in self.states and ENTITY.fullmatch(v))):
+                pick["kamera"], text = v, "Gespeichert."
+            elif act == "ha_film" and v in ("an", "aus") and (v == "aus" or filmable(key, risky(key, s.get("attributes") or {}))):
+                pick["film"], text = v == "an", "Gespeichert."
+            else:
+                return 400, "unbekannte Einstellung", None
+            self.keep()
+            return 200, text, None
+
+    # ---- light follows the film
+    def film_loop(self):
+        while True:
+            try:
+                self.film_tick(time.time())
+            except Exception as e:
+                self.log(f"✗ Licht zum Film: Unerwarteter Fehler ({type(e).__name__})")
+                time.sleep(60)
+            time.sleep(3)
+
+    def aim(self, lamp, phase):
+        want = {"film": self.film["hell"], "pause": self.film["pause"], "ende": 100}[phase]
+        return min(lamp["vorher"], want) if lamp["dimmbar"] else 100 if want and phase != "film" else 0
+
+    def film_tick(self, now):
+        """Start: chosen lamps that are on go down. Pause: gently up. End: back to before. A lamp somebody else changed
+        meanwhile is theirs from then on. No answer from Jellyfin or Home Assistant is neither an end nor a change."""
+        run, on = self.running, self.on("ha_filmlicht") and self.on("homeassistant") and bool(self.film["geraet"])
+        lamps = [e for e, p in list(self.devices.items()) if p.get("film")]
+        if not run and not (on and lamps):
+            return
+        old = run and now - run["zuletzt"] > self.STALE
+        if old and not on:
+            return self.film_done()
+        if not self.connected:
+            return
+        seen = None
+        if on:
+            try:
+                sessions = self.ask("/Sessions") or []
+            except Exception:
+                return
+            s = next((s for s in sessions if s.get("DeviceId") == self.film["geraet"] and (s.get("NowPlayingItem") or {}).get("Type") in ("Movie", "Episode")), None)
+            seen = s and ("pause" if (s.get("PlayState") or {}).get("IsPaused") else "film")
+        if old and not (seen and run["film"] == s["NowPlayingItem"].get("Id")):  # nobody wants yesterday's light tonight
+            self.film_done()
+            run = None
+            if not seen:
+                return
+        if seen:
+            if not run:
+                if seen == "pause":
+                    return
+                run = {"phase": "", "zuletzt": now, "gesichert": now, "lampen": {}}
+                for e in lamps:
+                    lamp = self.states.get(e) or {}
+                    if lamp.get("state") == "on":
+                        run["lampen"][e] = {"vorher": level(lamp), "dimmbar": can_dim(e, lamp), "ziel": level(lamp), "da": True}
+                self.running = run
+            run.update(zuletzt=now, film=s["NowPlayingItem"].get("Id"))
+            if now - run["gesichert"] > 60:
+                run["gesichert"] = now
+                self.save(self.film_file, run)
+            phase = seen
+        elif not run:
+            return
+        elif run["phase"] != "ende" and on and now - run["zuletzt"] < self.END:
+            phase = run["phase"]  # the gap between two episodes
+        else:
+            phase = "ende"
+        if phase != run["phase"]:
+            for e, l in list(run["lampen"].items()):
+                cur = level(self.states.get(e))
+                if l["da"] and cur is not None and not near(cur, l["ziel"]):
+                    del run["lampen"][e]
+                    continue
+                l.update(von=l["ziel"] if cur is None else cur, ziel=self.aim(l, phase), da=False, mal=0, um=0)
+            run.update(phase=phase, seit=now)
+            self.save(self.film_file, run)  # before the first command: the way back must survive a crash
+        for e, l in list(run["lampen"].items()):
+            self.film_lamp(run, e, l, now)
+        if phase == "ende" and (all(l["da"] for l in run["lampen"].values()) or now - run["seit"] > 60):
+            self.film_done()
+
+    def film_lamp(self, run, e, l, now):
+        cur = level(self.states.get(e))
+        if cur is None:
+            return
+        if near(cur, l["ziel"]):
+            l["da"] = True
+            return
+        low, high = sorted((l["von"], l["ziel"]))
+        if l["da"] or not low - 3 <= cur <= high + 3 or (cur == 0 and l["ziel"] and l["von"]):
+            del run["lampen"][e]  # changed by somebody else
+            return self.save(self.film_file, run)
+        if l["mal"] and now - l["um"] < self.SETTLE:
+            return
+        if l["mal"] and not near(cur, l["von"]):  # it moved and stopped: a lamp that cannot go lower
+            l["ziel"], l["da"] = cur, True
+            return
+        if l["mal"] >= 3:
+            del run["lampen"][e]
+            return
+        l["mal"], l["um"] = l["mal"] + 1, now
+        domain, data = e.split(".")[0], {"entity_id": e}
+        if l["dimmbar"]:
+            data["transition"] = 2 if run["phase"] == "pause" else 3
+            if l["ziel"]:
+                data["brightness_pct"] = l["ziel"]
+        with contextlib.suppress(Down):  # tried again after SETTLE
+            self.rest("POST", f"/api/services/{domain}/" + ("turn_on" if l["ziel"] else "turn_off"), data)
+
+    def film_done(self):
+        self.running = None
+        with contextlib.suppress(OSError):
+            os.remove(self.film_file)
+
+
+def risky(eid, a):
+    domain = eid.split(".")[0]
+    if domain in ("lock", "alarm_control_panel"):
+        return True
+    if domain == "cover" and a.get("device_class") in GATES:
+        return True
+    return domain in ("cover", "switch", "input_boolean", "scene") and bool(RISKY_NAME.search(words_of(eid, str(a.get("friendly_name") or ""))))
+
+
+def tellable(eid, s):
+    """Things that happen; a thermometer would report all day."""
+    return eid.startswith(("binary_sensor.", "event.")) or (eid.startswith("sensor.") and not (s.get("attributes") or {}).get("unit_of_measurement"))
+
+
+def filmable(eid, delicate):
+    return eid.startswith("light.") or (eid.startswith(("switch.", "input_boolean.")) and not delicate)
+
+
+def can_dim(eid, s):
+    return eid.startswith("light.") and bool(set((s.get("attributes") or {}).get("supported_color_modes") or []) - {"onoff", "unknown"})
+
+
+def level(s):
+    """0 off, 1..100 on, None not known at the moment."""
+    if not s or s.get("state") not in ("on", "off"):
+        return None
+    b = (s.get("attributes") or {}).get("brightness")
+    return 0 if s["state"] == "off" else 100 if number(b, 0, 255) is None else max(1, round(b / 2.55))
+
+
+def near(a, b):
+    return (a == 0) == (b == 0) and abs(a - b) <= 3
+
+
+def number_text(s):
+    return bool(re.fullmatch(r"-?\d+\.\d+", str(s), re.A))
+
+
+def self_check():
+    import homeassistant_test  # next to this file (only for tests)
+    homeassistant_test.run()
+
+
+if __name__ == "__main__":
+    self_check()

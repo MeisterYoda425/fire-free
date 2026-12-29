@@ -53,11 +53,12 @@ class Report:
 
 
 class Api:
-    def __init__(self, url, song_path, reports, maker, on, opener=urllib.request.urlopen, takt=None, voice=None, stories=None, settings=None):
+    def __init__(self, url, song_path, reports, maker, on, opener=urllib.request.urlopen, takt=None, voice=None, stories=None, settings=None, home=None):
         """url() -> Jellyfin; song_path(id) -> file of an audio item; reports {"platz": Report, "check": Report}; on(switch)."""
         self.url, self.song_path, self.reports, self.maker, self.on, self.opener = url, song_path, reports, maker, on, opener
         self.users, self.lock, self.slots = {}, threading.Lock(), threading.BoundedSemaphore(4)
         self.takt, self.songs, self.voice, self.stories, self.settings = takt, {}, voice, stories, settings  # settings: (list, save)
+        self.home = home  # homeassistant.Home, answers /api/zuhause
 
     def ask(self, path, authorization, timeout=10):
         """GET at Jellyfin with the caller's own sign-in -> (200, answer), (refusal code, None) or (503, None) when unreachable."""
@@ -95,7 +96,7 @@ class Api:
         return who
 
     def answer(self, method, target, authorization, body=b""):
-        """-> (code, JSON object) or (200, path of an audio file)."""
+        """-> (code, JSON object), (200, path of an audio file) or (200, (type, bytes))."""
         path, _, query = target.partition("?")
         who = self.user(authorization)
         if not who:
@@ -111,6 +112,8 @@ class Api:
             if not admin:
                 return 403, {"text": "nur für Administratoren"}
             return 200, self.reports[parts[0]].get(q.get("neu") == "1")
+        if parts[:1] == ["zuhause"] and self.home:
+            return self.home.answer(method, parts[1:], q, body, uid, admin)
         if parts == ["einstellungen"] and self.settings:
             return self.switches(method, admin, body)
         if method == "GET" and parts in (["takt"], ["lauf"]):
@@ -287,9 +290,9 @@ class Api:
             code, out = 500, {"text": f"Fehler ({type(e).__name__})"}
         if isinstance(out, str):
             return send_file(h, out)
-        data = json.dumps(out, ensure_ascii=False).encode("utf-8")
+        kind, data = out if isinstance(out, tuple) else ("application/json; charset=utf-8", json.dumps(out, ensure_ascii=False).encode("utf-8"))
         h.send_response(code)
-        for k, v in dict(AUTH, **{"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(data)),
+        for k, v in dict(AUTH, **{"Content-Type": kind, "Content-Length": str(len(data)),
                                   "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}).items():
             h.send_header(k, v)
         h.end_headers()
