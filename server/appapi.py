@@ -53,11 +53,12 @@ class Report:
 
 
 class Api:
-    def __init__(self, url, song_path, reports, maker, on, opener=urllib.request.urlopen, takt=None, voice=None, stories=None, settings=None, home=None):
+    def __init__(self, url, song_path, reports, maker, on, opener=urllib.request.urlopen, takt=None, voice=None, stories=None, settings=None, home=None, quotes=None):
         """url() -> Jellyfin; song_path(id) -> file of an audio item; reports {"platz": Report, "check": Report}; on(switch)."""
         self.url, self.song_path, self.reports, self.maker, self.on, self.opener = url, song_path, reports, maker, on, opener
         self.users, self.lock, self.slots = {}, threading.Lock(), threading.BoundedSemaphore(4)
         self.takt, self.songs, self.voice, self.stories, self.settings = takt, {}, voice, stories, settings  # settings: (list, save)
+        self.quotes = quotes  # quotes.Quotes, answers /api/zitat
         self.home = home  # homeassistant.Home, answers /api/zuhause
 
     def ask(self, path, authorization, timeout=10):
@@ -112,6 +113,8 @@ class Api:
             if not admin:
                 return 403, {"text": "nur für Administratoren"}
             return 200, self.reports[parts[0]].get(q.get("neu") == "1")
+        if method == "GET" and parts == ["zitat"]:
+            return self.quote(uid, q, authorization)
         if parts[:1] == ["zuhause"] and self.home:
             return self.home.answer(method, parts[1:], q, body, uid, admin, (re.search(r'\bDeviceId="([^"]{1,200})"', authorization) or ("", ""))[1])
         if parts == ["einstellungen"] and self.settings:
@@ -168,21 +171,32 @@ class Api:
             return 404, {"text": "nicht gefunden"}
         return 200, dict(out, aktiv=uid in playlog.chosen())
 
-    def visible(self, uid, authorization):
-        """Ids of every song this user may see, cached 10 min; None when Jellyfin cannot be asked.
+    def quote(self, uid, q, authorization):
+        if not self.quotes or not self.on("zitate"):
+            return 503, {"text": "Die Zitatsuche ist ausgeschaltet."}
+        text, limit = q.get("q", "").strip(), q.get("limit", "20")
+        if not (2 if any(c > "\u3000" for c in text) else 3) <= len(text) <= 200:
+            return 400, {"text": "Bitte 3 bis 200 Zeichen eingeben."}
+        seen = self.visible(uid, authorization, "Movie,Episode")
+        if seen is None:
+            return 503, {"text": "Jellyfin antwortet nicht"}
+        return self.quotes.answer(text, max(1, min(50, int(limit))) if limit.isascii() and limit.isdigit() else 20, seen)
+
+    def visible(self, uid, authorization, kinds="Audio"):
+        """Ids of every song (or film and episode) this user may see, cached 10 min; None when Jellyfin cannot be asked.
         The whole list, not Ids=...: a query for given ids may skip the user's library restrictions."""
         with self.lock:
-            hit = self.songs.get(uid)
+            hit = self.songs.get((uid, kinds))
         if hit and hit[0] > time.time():
             return hit[1]
-        code, out = self.ask(f"/Items?userId={uid}&IncludeItemTypes=Audio&Recursive=true&EnableImages=false&EnableUserData=false", authorization, 60)
+        code, out = self.ask(f"/Items?userId={uid}&IncludeItemTypes={kinds}&CollapseBoxSetItems=false&Recursive=true&EnableImages=false&EnableUserData=false", authorization, 60)
         if code != 200 or not isinstance(out, dict):
             return None
         ids = {i.get("Id") for i in out.get("Items") or []}
         with self.lock:
             if len(self.songs) >= 32:
                 self.songs.clear()
-            self.songs[uid] = (time.time() + 600, ids)
+            self.songs[uid, kinds] = (time.time() + 600, ids)
         return ids
 
     def tempo(self, uid, what, q, authorization):
@@ -418,7 +432,7 @@ def self_check():
                 def lauf(self, seen, bpm, span, limit): return [bpm, span, limit, sorted(seen)]
                 def progress(self): return {"gemessen": 1, "gesamt": 2}
             api.takt = FakeTakt()
-            api.songs["a" * 32] = (time.time() + 60, {"c" * 32})
+            api.songs["a" * 32, "Audio"] = (time.time() + 60, {"c" * 32})
             assert api.answer("GET", f"/api/takt?ids={'c' * 32},{'d' * 32}", a)[1]["lieder"] == {"c" * 32: {"status": "fertig"}, "d" * 32: {"status": "nicht gefunden"}}
             class FakeStories:
                 def ask_for(self, uid, ids, free, now, asked): return {"lieder": {i: {"art": "jahr", "text": uid} for i in ids}, "offen": [free, now, asked]}
@@ -435,8 +449,25 @@ def self_check():
                 assert api.answer("GET", "/api/" + bad, a)[0] == 400, bad
             assert api.answer("GET", "/api/lauf?bpm=160", a) == (200, {"lieder": [160.0, 6.0, 100, ["c" * 32]], "gemessen": 1, "gesamt": 2})
             assert api.answer("GET", "/api/lauf?bpm=160", None)[0] == 401
+
+            class FakeQuotes:
+                def answer(self, q, limit, ids): return 200, [q, limit, sorted(ids)]
+            on = [False]
+            film = Api(lambda: "http://jf", str, {}, FakeKaraoke(), lambda k: on[0], opener, quotes=FakeQuotes())
+            ask = lambda q, who='MediaBrowser Token="a"': film.answer("GET", "/api/zitat?" + q, who)  # noqa: E731
+            assert ask("q=roter+Schirm")[0] == 503 and ask("q=roter+Schirm", "")[0] == 401
+            on[0] = True
+            film.songs["a" * 32, "Movie,Episode"], film.songs["a" * 32, "Audio"] = (time.time() + 60, {"f" * 32}), (time.time() + 60, {"c" * 32})
+            assert ask("q=roter+Schirm&limit=999") == (200, ["roter Schirm", 50, ["f" * 32]]) and ask("q=%E9%9D%92%E5%82%98&limit=x")[1][:2] == ["青傘", 20]  # films, not songs
+            assert ask("q=ab")[0] == ask("")[0] == ask("q=" + "a" * 201)[0] == 400
+            down.append(1)
+            assert ask("q=roter+Schirm")[0] == 200  # who may see what is remembered for ten minutes
+            film.songs.clear()
+            assert ask("q=roter+Schirm") == (503, {"text": "Jellyfin antwortet nicht"})  # then nothing rather than too much
+            assert "Movie,Episode" in seen[-1] and "CollapseBoxSetItems=false" in seen[-1]  # or films in collections would be missing
+            down.clear()
             api.songs.clear()
-            assert api.answer("GET", "/api/lauf?bpm=160", boss)[0] == 200 and api.songs["b" * 32][1] == set()
+            assert api.answer("GET", "/api/lauf?bpm=160", boss)[0] == 200 and api.songs["b" * 32, "Audio"][1] == set()
             down.append(1)
             assert api.answer("GET", "/api/karaoke/" + "c" * 32, a)[0] == 503  # signed in (cached), Jellyfin gone
             api.users.clear()

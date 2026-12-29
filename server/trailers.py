@@ -54,6 +54,7 @@ import karaoke  # next to this file (instrumental tracks on request)
 import libcheck  # next to this file (covers, lyrics, duplicates, seasons; read only)
 import platz  # next to this file (biggest films and series; read only)
 import playlog  # next to this file (what ran when, per user)
+import quotes  # next to this file (the scene for a quote, from the subtitles)
 import stories  # next to this file (something to tell about every song)
 import voice  # next to this file (the DJ's sentences as sound)
 
@@ -462,7 +463,7 @@ def saved_config():
 
 def settings_view():
     s, c = saved_config(), ffconfig.CUR
-    return [{"key": f[0], "gruppe": f[1], "name": f[2], "art": f[3], "risiko": f[6], "hilfe": f[7] + (backup_text() if f[0] == "sicherung" else ""), "wert": s.get(f[0]), "fest": f[0] in s.fixed,
+    return [{"key": f[0], "gruppe": f[1], "name": f[2], "art": f[3], "risiko": f[6], "hilfe": f[7] + (backup_text() if f[0] == "sicherung" else QUOTES.view() if f[0] == "zitate" else takt_text() if f[0] == "takt" else ""), "wert": s.get(f[0]), "fest": f[0] in s.fixed,
              "spaeter": s.get(f[0]) != c.get(f[0]) and f[0] not in AT_ONCE} for f in ffconfig.FEATURES]
 
 
@@ -689,7 +690,7 @@ def ensure_threads():
     c = ffconfig.CUR
     house_threads()
     for name, on, target in (("waechter", c.on("waechter"), watchdog_loop), ("wortgenau", c.on("wortgenau"), lyrics_loop),
-                             ("sicherung", c.on("sicherung"), backup_loop), ("videos", c.on("videos_pruefen"), videocheck_loop), ("media", c.active("umwandeln"), media_loop)):
+                             ("sicherung", c.on("sicherung"), backup_loop), ("videos", c.on("videos_pruefen"), videocheck_loop), ("zitate", c.on("zitate"), quotes_loop), ("media", c.active("umwandeln"), media_loop)):
         t = THREADS.get(name)
         if on and not (t and t.is_alive()):
             if name == "wortgenau":
@@ -1889,7 +1890,7 @@ KARAOKE = karaoke.Karaoke(lambda: os.path.join(LYRIC_HOME, "karaoke"), karaoke_c
 
 
 def takt_command(src):
-    return [sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "beats.py"), "--in", src]
+    return mediafix.lowest() + [sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "beats.py"), "--in", src]
 
 
 def takt_env():
@@ -1911,23 +1912,36 @@ def takt_problem():
     if not ffconfig.CUR.on("takt"):
         return "Messen ist ausgeschaltet"
     if not os.path.isdir(os.path.join(LYRIC_HOME, "site", "numpy")):
-        return "numpy fehlt (Schalter „Modelle für wortgenaue Liedtexte herunterladen“)"
+        return "es fehlen Pakete, dafür „Wortgenaue Liedtexte“ und „Modelle für wortgenaue Liedtexte herunterladen“ einschalten"  # only lyrics_loop() loads them
     return None
 
 
 def takt_busy():
-    """Why nothing is measured right now, or None: everything else goes first."""
+    """Why nothing is measured right now, or None. Conversions are no reason: they can run for months, and this takes one core."""
     if not auto_on():
         return "Durchläufe automatisch ist aus"
     if someone_watches():
         return "es wird ein Video geschaut"
-    if mediafix.BUSY.locked() or mediafix.CHILDREN:
-        return "eine Umwandlung läuft"
+    return lyrics_busy()
+
+
+def lyrics_busy():
+    """The word alignment or karaoke computes (8 threads): no second heavy job next to a conversion."""
     if LYRICS_PROC[0] is not None and LYRICS_PROC[0].poll() is None:
         return "wortgenaue Texte werden berechnet"
-    if karaoke_wants():
-        return "Karaoke wird berechnet"
-    return None
+    return "Karaoke wird berechnet" if karaoke_wants() else None
+
+
+def takt_text():
+    """For the help text of the switch: how far, and why it stands still."""
+    if not ffconfig.CUR.on("takt") or not TAKT.file:
+        return ""  # not asked: progress() would create the database
+    try:
+        p = TAKT.progress()
+    except Exception:  # e.g. the own disk is full: the page must still open
+        p = {"gemessen": 0, "gesamt": 0}
+    why = None if p["gesamt"] and p["gemessen"] == p["gesamt"] else takt_problem() or TAKT.waiting  # as of its last look, Jellyfin is not asked
+    return (f" Gemessen: {p['gemessen']} von {p['gesamt']} Liedern." if p["gesamt"] else "") + (f" Wartet gerade: {why}." if why else "")
 
 
 def voice_problem():
@@ -1944,7 +1958,7 @@ def voice_problem():
 
 
 def voice_busy():
-    return stories_busy() or ("Karaoke wird berechnet" if karaoke_wants() else None)
+    return stories_busy() or lyrics_busy()
 
 
 def voice_view():
@@ -2024,11 +2038,12 @@ VOICE = voice.Voice(lambda: os.path.join(HOME, "stimme"), voice_problem, log, vo
 STORIES.spoken = VOICE.has
 TAKT = beats.Takt(takt_command, takt_env, takt_songs, takt_problem, takt_busy, log)
 HOUSE = homeassistant.Home(HOME, log, api, lambda key: saved_config().on(key), load_json, save_json)
+QUOTES = quotes.Quotes(os.path.join(HOME, "zitate.db"), log)
 APP = appapi.Api(lambda: URL, words_item_path,
                  {"platz": appapi.Report(lambda: platz.build(api), log),
                   "check": appapi.Report(lambda: libcheck.build(api, ffconfig.CUR.roots["musik"] + ffconfig.CUR.roots["playlists"],
                                                                  mediafix.broken(VIDEO_CHECK, load_json)), log)},
-                 KARAOKE, lambda key: ffconfig.CUR.on(key), takt=TAKT, voice=VOICE, stories=STORIES, settings=(settings_view, do_settings), home=HOUSE)
+                 KARAOKE, lambda key: ffconfig.CUR.on(key), takt=TAKT, voice=VOICE, stories=STORIES, settings=(settings_view, do_settings), home=HOUSE, quotes=QUOTES)
 
 
 def target_for(item):
@@ -3067,10 +3082,16 @@ def media_loop():
             mediafix.WAKE.clear()
 
 
+CHECK_HOURS = (3, 6)  # beside a conversion only then; reading alone, hardly any processor
+
+
 def videocheck_busy():
-    """Why no video is read to its end right now, or None: everything else goes first, converting above all."""
+    """Why no video is read to its end right now, or None. Conversions go first, except at night: with "immer" they may never end."""
     c = ffconfig.CUR
-    return "ausgeschaltet" if not c.on("videos_pruefen") else takt_busy() or ("Videos warten auf die Umwandlung" if c.active("umwandeln") and not mediafix.run.idle else None)
+    if not c.on("videos_pruefen"):
+        return "ausgeschaltet"
+    converts = mediafix.BUSY.locked() or mediafix.CHILDREN or (c.active("umwandeln") and not mediafix.run.idle)
+    return takt_busy() or ("Videos warten auf die Umwandlung" if converts and not mediafix.in_window(CHECK_HOURS, mediafix.local_hour()) else None)
 
 
 def videocheck_loop():
@@ -3080,6 +3101,19 @@ def videocheck_loop():
         except Exception as e:
             err("Kaputte Videos", "Prüfung abgebrochen", e)
         if MEDIA_STOP.wait(6 * 3600):
+            return
+
+
+def quotes_loop():
+    """Only waits while a video plays: reading a file to its end is work for the disks, hardly any for the processor."""
+    while ffconfig.CUR.on("zitate"):
+        try:
+            items = api("/Items?Recursive=true&IncludeItemTypes=Movie,Episode&CollapseBoxSetItems=false&Fields=Path&EnableImages=false&EnableUserData=false")["Items"]
+            QUOTES.run([(i["Id"], i["Path"]) for i in items if i.get("Path")], (ffmpeg_args() or [None, "ffmpeg"])[1],
+                       lambda: not ffconfig.CUR.on("zitate") or someone_watches(), lambda s: MEDIA_STOP.wait(s) or not ffconfig.CUR.on("zitate"))
+        except Exception as e:
+            log(f"✗ Zitate: Einlesen abgebrochen ({type(e).__name__})")  # never the text: it could name a title
+        if MEDIA_STOP.wait(3600):
             return
 
 
@@ -3493,7 +3527,7 @@ def playlog_settings_check():
     """The administrator's choice through do_settings(), and the one-heavy-job rule between alignment and karaoke."""
     import tempfile
     g = globals()
-    keep = {k: g[k] for k in ("api", "karaoke_wants", "lyrics_ready", "lyrics_env", "mem_available", "someone_watches", "LYRIC_HOME", "LYRICS_NOW", "karaoke_setup_problem")}
+    keep = {k: g[k] for k in ("api", "karaoke_wants", "lyrics_ready", "lyrics_env", "mem_available", "someone_watches", "auto_on", "LYRIC_HOME", "LYRICS_NOW", "karaoke_setup_problem")}
     old, cur = playlog.PATH[0], ffconfig.CUR
     u = "a" * 32
     with tempfile.TemporaryDirectory() as d:
@@ -3550,6 +3584,44 @@ def playlog_settings_check():
             assert ended == [1] and asked[-1] == 30 and not LYRICS_STOP.is_set(), (ended, asked)
             LYRICS_PROC[0] = type("P", (), {"poll": lambda self: None})()
             assert karaoke_problem() == "wortgenaue Texte werden gerade beendet"
+            # beside a conversion that never ends: tempo yes, video check only at night; one heavy job at a time
+            hour, idle, which, f = mediafix.local_hour, mediafix.run.idle, shutil.which, TAKT.file
+            try:
+                g.update(karaoke_wants=lambda: False, auto_on=lambda: True)
+                ffconfig.CUR = type("C", (), {"on": lambda self, k: True, "active": lambda self, k: False})()
+                assert "wortgenaue" in takt_busy() and "wortgenaue" in voice_busy()
+                LYRICS_PROC[0], mediafix.local_hour, mediafix.run.idle = None, lambda now=None: 12, True
+                assert takt_busy() is voice_busy() is videocheck_busy() is None
+                mediafix.CHILDREN.add(1)
+                assert takt_busy() is None and "Umwandlung" in videocheck_busy()
+                mediafix.CHILDREN.discard(1)
+                with mediafix.BUSY:
+                    assert takt_busy() is None and "Umwandlung" in videocheck_busy()
+                    mediafix.local_hour = lambda now=None: 3
+                    assert videocheck_busy() is None
+                    g["someone_watches"] = lambda: True
+                    assert "geschaut" in takt_busy() and "geschaut" in videocheck_busy()
+                shutil.which = lambda name: name
+                assert takt_command("x")[:6] == ["nice", "-n", "19", "ionice", "-c", "3"] and takt_command("x")[-1] == "x"
+                TAKT.file = os.path.join(d, "takt.db")
+                assert takt_text().startswith(" Wartet gerade: es fehlen Pakete") and "takt.db" in os.listdir(d)
+                os.makedirs(os.path.join(d, "site", "numpy"))
+                assert not TAKT.step() and takt_text() == " Wartet gerade: es wird ein Video geschaut."
+                TAKT.sql("INSERT INTO lieder (path, id) VALUES ('p', 'i')")
+                assert takt_text() == " Gemessen: 0 von 1 Liedern. Wartet gerade: es wird ein Video geschaut."
+                TAKT.sql("UPDATE lieder SET data = '{}'")
+                assert takt_text() == " Gemessen: 1 von 1 Liedern."
+                ffconfig.CUR = type("C", (), {"on": lambda self, k: False})()
+                assert takt_text() == ""
+                arc = os.path.join(d, "arc")
+                open(arc, "w").write("c_min 4 100\nsize 4 500\n")
+                assert arc_spare(arc) == 300 and arc_spare(d + "/nope") == 0
+            finally:
+                mediafix.CHILDREN.discard(1)
+                if TAKT.db:
+                    TAKT.db.close()
+                TAKT.db, TAKT.file, TAKT.waiting = None, f, None
+                mediafix.local_hour, mediafix.run.idle, shutil.which = hour, idle, which
         finally:
             LYRICS_PROC[0], KARAOKE.min_free = None, karaoke.MIN_FREE
             KARAOKE.retry.clear()
@@ -3697,6 +3769,7 @@ def self_check():
         platz.self_check()
         libcheck.self_check()
         homeassistant.self_check()
+        quotes.self_check()
         karaoke.self_check()
         beats.self_check()
         voice.self_check()

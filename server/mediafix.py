@@ -613,12 +613,17 @@ def tail_reach(exe, path, dur, window=60):
     return max(0.0, dur - window) + tail if tail >= 1.0 else 0.0
 
 
+def lowest():
+    """Put before a command: lowest priority for processor and disk."""
+    return (["nice", "-n", "19"] if shutil.which("nice") else []) + (["ionice", "-c", "3"] if shutil.which("ionice") else [])
+
+
 def read_reach(exe, path, stop=None, timeout=2 * 3600, poll=2):
     """Reads the whole file (no decoding, lowest priority): seconds until its data ends. None = no verdict (stop() became true, killed,
     timeout, read error)."""
     cmd = [exe, "-hide_banner", "-v", "error", "-stats", "-nostdin", "-i", path, "-map", "0:v:0?", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-f", "null", "-"]
     with tempfile.TemporaryFile("w+", errors="replace") as errf:
-        p = subprocess.Popen((["nice", "-n", "19"] if shutil.which("nice") else []) + cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errf)
+        p = subprocess.Popen(lowest() + cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errf)
         READERS.add(p)
         try:
             end = time.time() + timeout
