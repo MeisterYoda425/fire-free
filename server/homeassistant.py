@@ -6,6 +6,7 @@ that can end up in a log or an answer is a text of this file, never one of Home 
 contain the key."""
 import base64
 import collections
+import concurrent.futures
 import contextlib
 import hashlib
 import http.client
@@ -30,8 +31,9 @@ GONE = ("unavailable", "unknown", None)
 KINDS = {"light": "lampe", "switch": "schalter", "input_boolean": "schalter", "climate": "heizung", "cover": "rollladen", "scene": "szene",
          "sensor": "sensor", "binary_sensor": "sensor", "event": "sensor", "lock": "schloss", "alarm_control_panel": "alarm"}
 GATES = ("garage", "door", "gate")  # device classes of covers that let somebody in: from the sofa they can only be closed
-RISKY_NAME = re.compile(r"t(?:ü|ue)r|garage|\btor\b|(?:hof|einfahrts?)tor|schlo(?:ss|ß)|alarm|\b(?:door|gate|lock)\b", re.I)
+RISKY_NAME = re.compile(r"t(?:ü|ue)r|garage|\btor\b|(?:hof|einfahrts?|roll|schiebe|schwing|garten|sektional)tor|schlo(?:ss|ß)|alarm|\b(?:door|gate|lock)\b", re.I)
 COLOR_MODES = {"hs", "xy", "rgb", "rgbw", "rgbww"}
+COLOR_KEYS = dict({m: m + "_color" for m in COLOR_MODES}, color_temp="color_temp_kelvin")  # color_mode -> what gives the same colour back
 WORDS = {"door": ("offen", "geschlossen"), "window": ("offen", "geschlossen"), "garage_door": ("offen", "geschlossen"), "opening": ("offen", "geschlossen"),
          "lock": ("offen", "verriegelt"), "motion": ("Bewegung", "keine Bewegung"), "occupancy": ("jemand da", "niemand da"),
          "presence": ("anwesend", "abwesend"), "smoke": ("Rauch erkannt", "kein Rauch"), "gas": ("Gas erkannt", "kein Gas"),
@@ -186,6 +188,10 @@ class Home:
         self.devices, self.users = dict(d.get("geraete") or {}), list(d.get("nutzer") or [])
         self.film = dict({"geraet": "", "hell": 10, "pause": 40}, **(d.get("film") or {}))
         self.running = load(self.film_file, None) or None  # the film light in progress; survives the daily restart
+        self.music, self.tune_file = dict({"geraet": ""}, **(d.get("musik") or {})), os.path.join(folder, "homeassistant_musik.json")
+        self.tune = load(self.tune_file, None) or None  # the music light in progress
+        self.colors, self.colored, self.heard, self.film_waits = (self.tune or {}).get("farben") or [], 0, 0, False
+        self.hand = threading.Lock()  # one command of the two lights at a time: whoever switches waits for it and then has the last word
 
     # ---- address and key
     def access(self):
@@ -225,7 +231,7 @@ class Home:
 
     # ---- connection
     def wanted(self):
-        return self.on("homeassistant") or bool(self.running)  # a dimmed room gets its light back before the line is cut
+        return self.on("homeassistant") or bool(self.running or self.tune)  # a dimmed room gets its light back before the line is cut
 
     def run(self):
         wait = 5
@@ -431,8 +437,7 @@ class Home:
                 out["helligkeit"] = level(s)
             if modes & COLOR_MODES:
                 acts.append("farbe")
-                rgb = a.get("rgb_color")
-                out["farbe"] = "#%02x%02x%02x" % tuple(int(x) for x in rgb) if isinstance(rgb, (list, tuple)) and len(rgb) == 3 and all(number(x, 0, 255) is not None for x in rgb) else None
+                out["farbe"] = "#%02x%02x%02x" % tuple(int(x) for x in rgb(s)) if rgb(s) else None
         elif domain == "climate":
             out["an"] = state != "off"
             out.update(soll=a.get("temperature"), ist=a.get("current_temperature"), soll_min=a.get("min_temp", 7), soll_max=a.get("max_temp", 35), schritt=a.get("target_temp_step") or 0.5)
@@ -457,24 +462,24 @@ class Home:
             out["zustand"] = "" if state == "unknown" else "zuletzt ausgelöst"
         return out
 
-    def apps(self):
+    def apps(self, device=""):
         """GET /api/zuhause."""
         on = self.on("homeassistant")
         ready = on and self.connected
         with self.lock:
             all_ = sorted((self.shown(e) for e in self.devices if e in self.states), key=lambda d: (d["raum"] == "", d["raum"].lower(), d["name"].lower())) if ready else []
-        return {"an": on, "bereit": ready, "fehler": "" if ready or not on else self.fault or ("Home Assistant wird verbunden." if self.access() else "Es ist kein Zugang zu Home Assistant hinterlegt."),
+        return {"an": on, "bereit": ready, "gutenacht": len(self.night()) if on else 0, "musiklicht": self.follows(device), "fehler": "" if ready or not on else self.fault or ("Home Assistant wird verbunden." if self.access() else "Es ist kein Zugang zu Home Assistant hinterlegt."),
                 "geraete": [d for d in all_ if d["art"] != "szene"], "szenen": [{"id": d["id"], "name": d["name"], "raum": d["raum"], "heikel": d["heikel"]} for d in all_ if d["art"] == "szene"]}
 
     def allowed(self, uid, admin):
         return admin or uid in self.users
 
-    def answer(self, method, what, q, body, uid, admin):
+    def answer(self, method, what, q, body, uid, admin, device=""):
         """/api/zuhause... for a signed-in Jellyfin user -> (code, JSON object or (type, bytes))."""
         if not self.allowed(uid, admin):
             return 403, {"text": "Dieser Benutzer darf das Zuhause nicht steuern."}
         if method == "GET" and not what:
-            return 200, self.apps()
+            return 200, self.apps(device)
         if not self.on("homeassistant"):
             return 503, {"text": "Home Assistant ist in Fire Free ausgeschaltet."}
         if method == "GET" and what == ["meldungen"]:
@@ -496,6 +501,10 @@ class Home:
                 return 400, {"text": "Unbekannte Aktion."}
             code, text = self.do(d.get("id"), d.get("aktion"), d.get("wert"), d.get("dauer"))
             return code, {"text": text}
+        if method == "POST" and what == ["gutenacht"]:
+            return self.good_night()
+        if method == "POST" and what == ["musiklicht"]:
+            return self.colours(body, device)
         return 404, {"text": "nicht gefunden"}
 
     def do(self, eid, act, v=None, fade=None):
@@ -534,15 +543,79 @@ class Home:
             if domain != "light" or number(fade, 0, 10) is None:
                 return 400, "Die Dauer geht nur bei Lampen, von 0 bis 10 Sekunden."
             data["transition"] = fade
+        self.let_go(eid, act == "farbe")
         try:
             self.rest("POST", f"/api/services/{domain}/{service}", data)
         except Down as e:
             return 503, str(e)
         return 200, "Erledigt."
 
+    def let_go(self, eid, colour):
+        """Switched by hand in an app: that light no longer belongs to the film (or, for its colour, to the music)."""
+        with self.hand:
+            run, path = (self.tune, self.tune_file) if colour else (self.running, self.film_file)
+            lamp = run["lampen"].pop(eid, None) if run else None
+            if lamp:
+                with contextlib.suppress(OSError):
+                    self.save(path, run)
+            return lamp
+
+    def harmless(self, e):
+        """Asked again before every command nobody pressed a button for: a switch may be renamed to "Garagentor" after it was chosen."""
+        return filmable(e, risky(e, (self.states.get(e) or {}).get("attributes") or {}))
+
+    def night(self):
+        return [e for e, p in list(self.devices.items()) if p.get("nacht") and self.harmless(e)]
+
+    def good_night(self):
+        """Only ever turn_off, and only what is on. Film and music light must not bring these lamps back afterwards."""
+        picks = self.night()
+        if not picks:
+            return 409, {"text": "Für „Gute Nacht“ ist noch nichts ausgewählt."}
+        if not self.connected:
+            return 503, {"text": self.fault or "Home Assistant ist noch nicht verbunden."}
+        with self.hand:  # all of them, also those not chosen here: the end of the film must not light up the bedroom
+            if self.running:
+                self.running["lampen"].clear()
+                with contextlib.suppress(OSError):
+                    self.save(self.film_file, self.running)
+
+        def off(e):
+            tuned, state = self.let_go(e, True), (self.states.get(e) or {}).get("state")
+            if state != "on":
+                return 0 if state == "off" else -1
+            if tuned:  # otherwise it would come on in the colour of the last song tomorrow
+                with contextlib.suppress(Down):
+                    self.rest("POST", "/api/services/light/turn_on", dict(tuned["vorher"], entity_id=e))
+            try:
+                self.rest("POST", f"/api/services/{e.split('.')[0]}/turn_off", {"entity_id": e})
+                return 1
+            except Down:
+                return -1
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            out = list(pool.map(off, picks))
+        done, lost = out.count(1), out.count(-1)
+        text = f"{amount(done, 'Gerät', 'Geräte')} ausgeschaltet." if done else "" if lost else "Es war schon alles aus."
+        return 200, {"text": (text + (f" {amount(lost, 'Gerät hat', 'Geräte haben')} nicht reagiert." if lost else "")).strip(), "aus": done, "fehlt": lost}
+
+    def follows(self, device):
+        return bool(device) and device == self.music["geraet"] and self.on("homeassistant") and self.on("ha_musiklicht") and any(p.get("musik") for p in list(self.devices.values()))
+
+    def colours(self, body, device):
+        try:
+            v = json.loads(body)["farben"]
+        except (ValueError, TypeError, KeyError):
+            v = None
+        if not isinstance(v, list) or len(v) > 3 or not all(isinstance(c, str) and COLOR.fullmatch(c) for c in v):
+            return 400, {"text": "Es gehen höchstens drei Farben, jede wie #ff8800."}
+        if not self.follows(device):
+            return 409, {"text": "Das Musiklicht ist für dieses Gerät nicht eingeschaltet."}
+        self.colors, self.colored = [bright([int(c[i:i + 2], 16) for i in (1, 3, 5)]) for c in v], time.time()
+        return 200, {"text": "Erledigt."}
+
     # ---- choices of the owner (status page, administrator)
     def keep(self):
-        self.save(self.choice_file, {"geraete": self.devices, "nutzer": self.users, "film": self.film})
+        self.save(self.choice_file, {"geraete": self.devices, "nutzer": self.users, "film": self.film, "musik": self.music})
 
     def offered(self):
         """What the page lists: everything of a kind the apps can show, without what Home Assistant itself hides."""
@@ -571,6 +644,8 @@ class Home:
             picks, n = list(self.devices.values()), len(self.devices)
             if not sure:
                 lost = [amount(k, *w) for k, w in ((sum(bool(p.get("film")) for p in picks), ("Lampe fürs Filmlicht", "Lampen fürs Filmlicht")),
+                                                   (sum(bool(p.get("musik")) for p in picks), ("Lampe fürs Musiklicht", "Lampen fürs Musiklicht")),
+                                                   (sum(bool(p.get("nacht")) for p in picks), ("Gerät für Gute Nacht", "Geräte für Gute Nacht")),
                                                    (sum(p.get("melden") == "ja" for p in picks), ("Meldung", "Meldungen")),
                                                    (sum(p.get("melden") == "klingel" for p in picks), ("Klingel", "Klingeln")),
                                                    (sum(bool(p.get("kamera")) for p in picks), ("Kamera", "Kameras"))) if k]
@@ -594,10 +669,11 @@ class Home:
                 pick = self.devices.get(eid)
                 d = self.shown(eid)
                 rows.append({"id": eid, "name": d["name"], "raum": d["raum"], "art": KINDS[eid.split(".")[0]], "heikel": d["heikel"], "an": pick is not None, "meldbar": tellable(eid, self.states.get(eid) or {}),
-                             "melden": (pick or {}).get("melden") or "nein", "kamera": (pick or {}).get("kamera") or "", "filmbar": filmable(eid, d["heikel"]), "film": bool((pick or {}).get("film"))})
+                             "melden": (pick or {}).get("melden") or "nein", "kamera": (pick or {}).get("kamera") or "", "filmbar": filmable(eid, d["heikel"]), "film": bool((pick or {}).get("film")),
+                             "nacht": bool((pick or {}).get("nacht")), "musikbar": colourful(eid, self.states.get(eid)), "musik": bool((pick or {}).get("musik"))})
             cams = [{"id": e, "name": self.shown(e)["name"]} for e in self.states if e.startswith("camera.") and ENTITY.fullmatch(e)]
         rows.sort(key=lambda d: (d["raum"] == "", d["raum"].lower(), d["name"].lower()))
-        return 200, "", {"verbunden": self.connected, "adresse": access[0] if access else "", "geraete": rows, "kameras": cams, "nutzer": users, "abspieler": players, "film": self.film}
+        return 200, "", {"verbunden": self.connected, "adresse": access[0] if access else "", "geraete": rows, "kameras": cams, "nutzer": users, "abspieler": players, "film": self.film, "musik": self.music}
 
     def settings(self, act, key, body):
         """The ha_... actions of POST /einstellungen -> (code, text, data)."""
@@ -615,6 +691,13 @@ class Home:
                 return 400, "Bitte Werte von 0 bis 100 eingeben.", None
             with self.lock:
                 self.film = {"geraet": v["geraet"], "hell": round(v["hell"]), "pause": max(round(v["pause"]), round(v["hell"]))}
+                self.keep()
+            return 200, "Gespeichert.", None
+        if act == "ha_musik_geraet":
+            if not isinstance(v, str) or len(v) > 200:
+                return 400, "unbekanntes Gerät", None
+            with self.lock:
+                self.music = {"geraet": v}
                 self.keep()
             return 200, "Gespeichert.", None
         if act == "ha_nutzer":
@@ -643,8 +726,9 @@ class Home:
                 pick["melden"], text = v, "Gespeichert."
             elif act == "ha_kamera" and isinstance(v, str) and (v == "" or (v.startswith("camera.") and v in self.states and ENTITY.fullmatch(v))):
                 pick["kamera"], text = v, "Gespeichert."
-            elif act == "ha_film" and v in ("an", "aus") and (v == "aus" or filmable(key, risky(key, s.get("attributes") or {}))):
-                pick["film"], text = v == "an", "Gespeichert."
+            elif act in ("ha_film", "ha_nacht", "ha_musik") and v in ("an", "aus") and (
+                    v == "aus" or (colourful(key, s) if act == "ha_musik" else filmable(key, risky(key, s.get("attributes") or {})))):
+                pick[act[3:]], text = v == "an", "Gespeichert."
             else:
                 return 400, "unbekannte Einstellung", None
             self.keep()
@@ -655,8 +739,9 @@ class Home:
         while True:
             try:
                 self.film_tick(time.time())
+                self.music_tick(time.time())
             except Exception as e:
-                self.log(f"✗ Licht zum Film: Unerwarteter Fehler ({type(e).__name__})")
+                self.log(f"✗ Licht zu Film und Musik: Unerwarteter Fehler ({type(e).__name__})")
                 time.sleep(60)
             time.sleep(3)
 
@@ -667,8 +752,9 @@ class Home:
     def film_tick(self, now):
         """Start: chosen lamps that are on go down. Pause: gently up. End: back to before. A lamp somebody else changed
         meanwhile is theirs from then on. No answer from Jellyfin or Home Assistant is neither an end nor a change."""
+        self.film_waits = False
         run, on = self.running, self.on("ha_filmlicht") and self.on("homeassistant") and bool(self.film["geraet"])
-        lamps = [e for e, p in list(self.devices.items()) if p.get("film")]
+        lamps = [e for e, p in list(self.devices.items()) if p.get("film") and self.harmless(e)]
         if not run and not (on and lamps):
             return
         old = run and now - run["zuletzt"] > self.STALE
@@ -693,6 +779,9 @@ class Home:
             if not run:
                 if seen == "pause":
                     return
+                self.film_waits = bool(self.tune) and any(e in self.tune["lampen"] for e in lamps)
+                if self.film_waits:  # music_tick gives the colours back first; two fades at once cancel each other
+                    return
                 run = {"phase": "", "zuletzt": now, "gesichert": now, "lampen": {}}
                 for e in lamps:
                     lamp = self.states.get(e) or {}
@@ -714,7 +803,7 @@ class Home:
             for e, l in list(run["lampen"].items()):
                 cur = level(self.states.get(e))
                 if l["da"] and cur is not None and not near(cur, l["ziel"]):
-                    del run["lampen"][e]
+                    run["lampen"].pop(e, None)
                     continue
                 l.update(von=l["ziel"] if cur is None else cur, ziel=self.aim(l, phase), da=False, mal=0, um=0)
             run.update(phase=phase, seit=now)
@@ -725,6 +814,9 @@ class Home:
             self.film_done()
 
     def film_lamp(self, run, e, l, now):
+        if not self.harmless(e):
+            run["lampen"].pop(e, None)
+            return
         cur = level(self.states.get(e))
         if cur is None:
             return
@@ -733,7 +825,7 @@ class Home:
             return
         low, high = sorted((l["von"], l["ziel"]))
         if l["da"] or not low - 3 <= cur <= high + 3 or (cur == 0 and l["ziel"] and l["von"]):
-            del run["lampen"][e]  # changed by somebody else
+            run["lampen"].pop(e, None)  # changed by somebody else
             return self.save(self.film_file, run)
         if l["mal"] and now - l["um"] < self.SETTLE:
             return
@@ -741,7 +833,7 @@ class Home:
             l["ziel"], l["da"] = cur, True
             return
         if l["mal"] >= 3:
-            del run["lampen"][e]
+            run["lampen"].pop(e, None)
             return
         l["mal"], l["um"] = l["mal"] + 1, now
         domain, data = e.split(".")[0], {"entity_id": e}
@@ -749,8 +841,85 @@ class Home:
             data["transition"] = 2 if run["phase"] == "pause" else 3
             if l["ziel"]:
                 data["brightness_pct"] = l["ziel"]
-        with contextlib.suppress(Down):  # tried again after SETTLE
-            self.rest("POST", f"/api/services/{domain}/" + ("turn_on" if l["ziel"] else "turn_off"), data)
+        with self.hand, contextlib.suppress(Down):  # tried again after SETTLE
+            if run["lampen"].get(e) is l:
+                self.rest("POST", f"/api/services/{domain}/" + ("turn_on" if l["ziel"] else "turn_off"), data)
+
+    # ---- light follows the music
+    def music_tick(self, now):
+        """Only colours, only lamps that are on. A colour somebody else sets is theirs; a lamp switched off stays off and
+        gets its old colour when it comes back on. The film light goes first."""
+        run, on, colors = self.tune, self.on("ha_musiklicht") and self.on("homeassistant") and bool(self.music["geraet"]), self.colors
+        lamps = [e for e, p in list(self.devices.items()) if p.get("musik") and e.startswith("light.")]
+        if not run and not (on and lamps and colors):
+            return
+        if not self.connected:
+            if run and not on and now - run["zuletzt"] > self.STALE:
+                self.music_done()
+            return
+        film, playing = bool(self.running) or self.film_waits, False
+        if on and not film:
+            try:
+                sessions = self.ask("/Sessions") or []
+            except Exception:
+                return
+            s = next((s for s in sessions if s.get("DeviceId") == self.music["geraet"] and (s.get("NowPlayingItem") or {}).get("Type") == "Audio"), None)
+            if s:
+                self.heard, playing = now, not (s.get("PlayState") or {}).get("IsPaused")
+            elif now - max(self.heard, self.colored) > 30 and colors is self.colors:  # not the colours of this evening for tomorrow's music
+                self.colors = []
+        if playing and colors:
+            if not run:
+                run = self.tune = {"farben": [], "um": 0, "lampen": {}}
+                for e in lamps:
+                    lamp = self.states.get(e) or {}
+                    if lamp.get("state") == "on" and colour(lamp):
+                        run["lampen"][e] = {"vorher": colour(lamp), "ist": rgb(lamp), "da": True, "um": now}
+            run.update(zuletzt=now, ende=None)
+        elif not run or (colors and on and not film and now - run["zuletzt"] < self.END):  # between two songs
+            return
+        elif not run.get("ende"):
+            run["ende"] = now
+        before = len(run["lampen"])
+        for e, l in list(run["lampen"].items()):
+            s = self.states.get(e) or {}
+            if s.get("state") == "off":
+                l["aus"] = True
+            elif s.get("state") == "on" and rgb(s):
+                if l["ist"] and not l.get("aus") and max(abs(a - b) for a, b in zip(rgb(s), l["ist"])) > 12:
+                    run["lampen"].pop(e, None)  # changed by somebody else
+                elif not l["ist"] and l["da"] and now - l["um"] >= self.SETTLE:  # lamps report their colour a little different
+                    l["ist"] = rgb(s)
+        fresh = not run["ende"] and colors != run["farben"] and now - run["um"] >= 5
+        if fresh:
+            run.update(farben=colors, um=now)
+            for i, l in enumerate(list(run["lampen"].values())):
+                l.update(soll=colors[i % len(colors)], ist=None, da=False, mal=0)
+        if fresh or len(run["lampen"]) != before:
+            self.save(self.tune_file, run)  # before the first command, like the film light
+        for e, l in list(run["lampen"].items()):
+            back = bool(run["ende"] or l.get("aus"))
+            if (self.states.get(e) or {}).get("state") != "on" or (l["da"] and not back):
+                continue
+            with self.hand:
+                if run["lampen"].get(e) is not l:
+                    continue
+                try:
+                    self.rest("POST", "/api/services/light/turn_on", dict(l["vorher"] if back else {"rgb_color": l["soll"]}, entity_id=e, transition=2))
+                except Down:
+                    l["mal"] = l.get("mal", 0) + 1
+                    l["da"] = l["mal"] >= 3  # until the next song; at the end it is tried for a minute
+                    continue
+                l.update(da=True, um=now)
+                if back:
+                    del run["lampen"][e]
+        if run["ende"] and (now - run["ende"] > 60 or all((self.states.get(e) or {}).get("state") == "off" for e in list(run["lampen"]))):
+            self.music_done()
+
+    def music_done(self):
+        self.tune = None
+        with contextlib.suppress(OSError):
+            os.remove(self.tune_file)
 
     def film_done(self):
         self.running = None
@@ -790,6 +959,30 @@ def level(s):
         return None
     b = (s.get("attributes") or {}).get("brightness")
     return 0 if s["state"] == "off" else 100 if number(b, 0, 255) is None else max(1, round(b / 2.55))
+
+
+def colourful(eid, s):
+    return eid.startswith("light.") and bool(set(((s or {}).get("attributes") or {}).get("supported_color_modes") or []) & COLOR_MODES)
+
+
+def rgb(s):
+    v = (s.get("attributes") or {}).get("rgb_color")
+    return list(v) if isinstance(v, (list, tuple)) and len(v) == 3 and all(number(x, 0, 255) is not None for x in v) else None
+
+
+def colour(s):
+    """The service data that brings the present colour back; None: unknown or an effect is running, better hands off."""
+    a = s.get("attributes") or {}
+    if str(a.get("effect")).lower() not in ("none", "off", "solid"):
+        return None
+    k = COLOR_KEYS.get(a.get("color_mode"))
+    return {k: a[k]} if k and a.get(k) else None
+
+
+def bright(c):
+    """Full strength: some lamps would take a dark colour as less light."""
+    top = max(c)
+    return [round(x * 255 / top) for x in c] if top else [255, 255, 255]
 
 
 def near(a, b):

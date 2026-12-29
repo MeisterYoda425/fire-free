@@ -75,6 +75,8 @@ FEATURES = [
      "Die Apps zeigen und schalten dann die Geräte, die du weiter unten freigibst. Es ist nichts vorausgewählt."),
     ("ha_filmlicht", "Home Assistant", "Licht passt zum Film", "s", "aus", "aus", False,
      "Gewählte Lampen werden beim Film dunkler, bei Pause sanft heller und danach wieder wie vorher. Was du selbst schaltest, bleibt so."),
+    ("ha_musiklicht", "Home Assistant", "Licht folgt der Musik", "s", "aus", "aus", False,
+     "Gewählte Farblampen nehmen beim Musikhören die Farben des Covers an und danach wieder ihre alte Farbe. Das Filmlicht geht vor."),
     ("sicherung", "Dienst", "Jellyfin jede Woche sichern", "s", "aus", "aus", False,
      "Konten, gesehene Titel, Favoriten und Playlists, mit Jellyfins eigener Sicherung und nur, wenn niemand schaut. Alte Sicherungen löscht der Dienst nicht."),
     ("automatik", "Dienst", "Durchläufe automatisch", "s", "an", "an", False,

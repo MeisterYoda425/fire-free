@@ -25,7 +25,8 @@ class Fake:
     def __init__(self):
         self.key, self.states, self.calls, self.lines, self.logins, self.mode, self.pings = KEY, {}, [], [], 0, "", 0
         self.lock = threading.Lock()
-        for s in (state("light.sofa", "on", friendly_name="Sofa", brightness=204, supported_color_modes=["hs", "color_temp"], rgb_color=[255, 136, 0]),
+        for s in (state("light.sofa", "on", friendly_name="Sofa", brightness=204, supported_color_modes=["hs", "color_temp"], color_mode="hs", hs_color=[32, 100], rgb_color=[255, 136, 0]),
+                  state("light.regal", "on", friendly_name="Regal", brightness=128, supported_color_modes=["rgb", "color_temp"], color_mode="color_temp", color_temp_kelvin=2700, rgb_color=[255, 167, 87]),
                   state("light.flur", "on", friendly_name="Flur Haustür", supported_color_modes=["onoff"]),
                   state("light.aus", "off", friendly_name="Ecke", supported_color_modes=["brightness"]),
                   state("switch.kaffee", "off", friendly_name="Kaffee"), state("switch.fern", "unavailable", friendly_name="Fern"),
@@ -134,6 +135,12 @@ class Fake:
         old, a = self.states[eid], {}
         if "brightness_pct" in body:
             a["brightness"] = round(body["brightness_pct"] * 2.55)
+        if "rgb_color" in body:  # reports a little off, like real lamps
+            a.update(color_mode="hs", hs_color=body["rgb_color"][:2], rgb_color=[min(255, x + 5) for x in body["rgb_color"]])
+        if "hs_color" in body:
+            a.update(color_mode="hs", hs_color=body["hs_color"], rgb_color=[255, 136, 0])
+        if "color_temp_kelvin" in body:
+            a.update(color_mode="color_temp", color_temp_kelvin=body["color_temp_kelvin"], rgb_color=[255, 167, 87])
         self.set(eid, {"turn_on": "on", "turn_off": "off", "toggle": "off" if old["state"] == "on" else "on"}.get(service, old["state"]), **a)
 
     def set(self, eid, value, **a):
@@ -214,20 +221,20 @@ def run():
         rows = {r["id"]: r for r in d["geraete"]}
         assert code == 200 and not any(r["an"] for r in rows.values()) and rows["light.sofa"]["raum"] == "Wohnzimmer" and "sensor.intern" not in rows and "person.x" not in rows
         assert {k for k, r in rows.items() if r["heikel"]} == {"cover.auto", "lock.haus", "alarm_control_panel.a"} and [c["id"] for c in d["kameras"]] == ["camera.tuer"]
-        assert A("GET", "")[1] == {"an": True, "bereit": True, "fehler": "", "geraete": [], "szenen": []}
+        assert A("GET", "")[1] == {"an": True, "bereit": True, "gutenacht": 0, "musiklicht": False, "fehler": "", "geraete": [], "szenen": []}
         assert do("light.sofa", "an") == do("light.erfunden", "an") == do(None, "an") == do("camera.tuer", "an") and do("light.sofa", "an")[0] == 404 and not fake.calls
         # everything at once: asks first with numbers, saves once, never takes a delicate one along, keeps what was chosen
         fake.states["switch.tor"] = home.states["switch.tor"] = state("switch.tor", "off", friendly_name="Hoftor")  # delicate only by its name
         assert S("ha_geraet", "light.sofa", "an")[0] == S("ha_film", "light.sofa", "an")[0] == 200
         code, text, _ = S("ha_alle", wert="an")
-        assert code == 428 and text.startswith("10 Geräte freigeben? 4 heikle bleiben aus.") and "Szenen" in text and len(home.devices) == 1, text
+        assert code == 428 and text.startswith("11 Geräte freigeben? 4 heikle bleiben aus.") and "Szenen" in text and len(home.devices) == 1, text
         saves = []
         home.save = lambda p, obj: (saves.append(p), save(p, obj))
-        assert S("ha_alle", wert="an", bestaetigt=True)[1] == "10 Geräte freigegeben. 4 heikle bleiben aus." and len(saves) == 1
-        assert not {"switch.tor", "cover.auto", "lock.haus", "alarm_control_panel.a", "sensor.intern", "camera.tuer"} & set(home.devices) and len(home.devices) == 11
+        assert S("ha_alle", wert="an", bestaetigt=True)[1] == "11 Geräte freigegeben. 4 heikle bleiben aus." and len(saves) == 1
+        assert not {"switch.tor", "cover.auto", "lock.haus", "alarm_control_panel.a", "sensor.intern", "camera.tuer"} & set(home.devices) and len(home.devices) == 12
         assert home.devices["light.sofa"] == {"film": True} and all(not p for e, p in home.devices.items() if e != "light.sofa") and S("ha_alle", wert="an")[0] == 200
         code, text, _ = S("ha_alle", wert="aus")
-        assert code == 428 and text == "11 Geräte abwählen? Auch weg ist dann die Auswahl: 1 Lampe fürs Filmlicht." and len(home.devices) == 11, text
+        assert code == 428 and text == "12 Geräte abwählen? Auch weg ist dann die Auswahl: 1 Lampe fürs Filmlicht." and len(home.devices) == 12, text
         assert S("ha_alle", wert="aus", bestaetigt=True)[0] == 200 and not home.devices and len(saves) == 2 and S("ha_alle", wert="x")[0] == 400
         home.save, home.connected = save, False
         assert S("ha_alle", wert="an", bestaetigt=True)[0] == 409 and S("ha_liste")[2]["verbunden"] is False
@@ -295,6 +302,9 @@ def run():
         fake.mode = ""
 
         film(home, fake, on, sessions, S, load)
+        music(home, fake, on, sessions, S, load)
+        night(home, fake, on, sessions, S, A)
+        gate(home, fake, on, sessions, S, A)
 
         # the line breaks and comes back; switched off means off
         for line in fake.lines:
@@ -304,7 +314,7 @@ def run():
         until(lambda: home.connected)
         on.clear()
         until(lambda: not home.connected)
-        assert A("GET", "")[1] == {"an": False, "bereit": False, "fehler": "", "geraete": [], "szenen": []} and do("light.sofa", "an")[0] == A("GET", "meldungen")[0] == 503
+        assert A("GET", "")[1] == {"an": False, "bereit": False, "gutenacht": 0, "musiklicht": False, "fehler": "", "geraete": [], "szenen": []} and do("light.sofa", "an")[0] == A("GET", "meldungen")[0] == 503
         assert S("ha_loeschen")[0] == 200 and not os.path.exists(home.key_file)
         save(home.key_file, {"adresse": "http://127.0.0.1:9", "schluessel": KEY})  # nobody there
         try:
@@ -412,3 +422,179 @@ def film(home, fake, on, sessions, S, load):
     tick(), tick()
     sessions[:] = []
     assert tick(3 * 3600) == 0 and lamp() == 10 and not home.running, "alter Stand: nachts geht kein Licht an"
+
+
+def music(home, fake, on, sessions, S, load):
+    """Colours in, old colours back; who switches wins; the film goes first."""
+    now, rgb = [time.time()], lambda e: H.rgb(home.states[e])
+    both = ("light.sofa", "light.regal")
+
+    def send(*c, device="tv"):
+        code = home.answer("POST", ["musiklicht"], {}, json.dumps({"farben": list(c)}).encode(), "a" * 32, True, device)[0]
+        home.colored = now[0]
+        return code
+
+    def tick(seconds=3):
+        now[0] += seconds
+        n = len(fake.calls)
+        home.film_tick(now[0])
+        home.music_tick(now[0])
+        until(lambda: all(home.states[e] == fake.states[e] for e in home.states))
+        return fake.calls[n:]
+
+    def user(e, value, **a):
+        fake.set(e, value, **a)
+        until(lambda: home.states[e] == fake.states[e])
+
+    def play(kind="Audio", paused=False, device="tv"):
+        sessions[:] = [{"DeviceId": device, "NowPlayingItem": {"Type": kind, "Id": "m"}, "PlayState": {"IsPaused": paused}}]
+    for e in ("light.regal", "light.aus"):
+        S("ha_geraet", e, "an")
+    assert S("ha_musik", "light.aus", "an")[0] == S("ha_musik", "climate.bad", "an")[0] == S("ha_musik_geraet", None, 5)[0] == 400
+    assert S("ha_musik", "light.sofa", "an")[0] == S("ha_musik", "light.regal", "an")[0] == S("ha_musik_geraet", None, "tv")[0] == 200
+    play()
+    assert send("#ff0000") == 409 and not tick(), "Schalter aus"
+    on.add("ha_musiklicht")
+    assert send("#ff0000", device="handy") == send("#ff0000", device="") == 409 and home.apps("tv")["musiklicht"] and not home.apps("handy")["musiklicht"]
+    for bad in (["rot"], ["#ff0000"] * 4, [5], [["#ff0000"]]):
+        assert send(*bad) == 400
+    for bad in (b"[", b"[]", b"{}", b'{"farben": "#ff0000"}'):
+        assert home.answer("POST", ["musiklicht"], {}, bad, "a" * 32, True, "tv")[0] == 400
+    assert home.answer("POST", ["musiklicht"], {}, b"{}", "b" * 32, False, "tv")[0] == home.answer("POST", ["gutenacht"], {}, b"{}", "b" * 32, False, "tv")[0] == 403
+    user("light.sofa", "on", brightness=204, color_mode="hs", hs_color=[32, 100], rgb_color=[255, 136, 0])
+    before = {e: dict(fake.states[e]["attributes"]) for e in both}
+    assert send("#800000", "#0000ff") == 200
+    calls = tick()
+    assert calls == [("light/turn_on", {"entity_id": e, "rgb_color": c, "transition": 2}) for e, c in zip(sorted(both, reverse=True), ([255, 0, 0], [0, 0, 255]))], calls
+    assert load(home.tune_file, {})["lampen"]["light.regal"]["vorher"] == {"color_temp_kelvin": 2700} and "brightness" not in repr(calls)
+    send("#00ff00")
+    assert not tick(1) and not tick(1) and len(tick(4)) == 2 and rgb("light.sofa") == [5, 255, 5], "höchstens alle 5 Sekunden"
+    assert not tick(9) and not tick()
+    home.tune = load(home.tune_file, None)  # the daily restart in the middle of a song: at most the same colour again
+    assert all(c[1]["rgb_color"] == [0, 255, 0] for c in tick(9)) and not tick(9)
+    play(paused=True)
+    assert not tick() and len(tick(20)) == 2 and not home.tune and not os.path.exists(home.tune_file)
+    assert all(fake.states[e]["attributes"][k] == before[e][k] for e in both for k in ("color_mode", "rgb_color", "brightness"))
+    play()  # goes on after the pause with the last colours
+    assert len(tick()) == 2
+    tick(9)
+    user("light.regal", "on", rgb_color=[250, 250, 0])  # theirs now
+    user("light.sofa", "off")
+    send("#ff00ff")
+    assert not tick(9) and "light.regal" not in home.tune["lampen"]
+    user("light.sofa", "on")  # comes back in its own colour
+    assert [c[1].get("hs_color") for c in tick()] == [[32, 100]]
+    send()
+    tick()
+    assert not home.tune and rgb("light.regal") == [250, 250, 0]
+    send("#ff0000")
+    assert len(tick()) == 2
+    sessions[:] = ["weg"]
+    assert not tick(60) and home.tune, "Jellyfin weg ist kein Ende"
+    play("Movie")  # first the colours back, then the dimming
+    calls = tick()
+    assert len(calls) == 2 and not any("brightness_pct" in c[1] or "rgb_color" in c[1] and c[1]["rgb_color"] == [255, 0, 0] for c in calls) and not home.running, calls
+    calls = tick()
+    assert home.running and any(c[1].get("brightness_pct") == 10 for c in calls)
+    play()
+    send("#ff0000")
+    assert not [c for c in tick() if "rgb_color" in c[1]], "Filmlicht läuft noch"
+    sessions[:] = []
+    tick(20), tick(), tick(9)
+    assert not home.running and not home.tune
+    tick(40)
+    play()
+    assert not tick() and home.colors == [], "alte Farben gelten nicht für die nächste Musik"
+
+
+def night(home, fake, on, sessions, S, A):
+    """Only turn_off, only what was chosen and is on; neither film nor music brings it back."""
+    go = lambda: A("POST", "gutenacht")
+    assert go()[0] == 409
+    assert S("ha_nacht", "climate.bad", "an")[0] == S("ha_nacht", "cover.auto", "an")[0] == S("ha_nacht", "lock.haus", "an")[0] == 400
+    for e in ("light.sofa", "light.regal", "light.aus", "switch.fern"):
+        assert S("ha_nacht", e, "an")[0] == 200
+    for e in ("light.sofa", "light.regal", "light.flur"):
+        fake.set(e, "on")
+    until(lambda: all(home.states[e]["state"] == "on" for e in ("light.sofa", "light.regal", "light.flur")))
+    colour, now = fake.states["light.regal"]["attributes"]["rgb_color"], time.time()
+    sessions[:] = [{"DeviceId": "tv", "NowPlayingItem": {"Type": "Audio"}}]
+    assert home.answer("POST", ["musiklicht"], {}, b'{"farben": ["#0000ff"]}', "a" * 32, True, "tv")[0] == 200
+    home.music_tick(now)
+    until(lambda: H.rgb(home.states["light.regal"]) == [5, 5, 255])
+    n = len(fake.calls)
+    assert go() == (200, {"text": "2 Geräte ausgeschaltet. 1 Gerät hat nicht reagiert.", "aus": 2, "fehlt": 1}) and home.apps()["gutenacht"] == 4
+    assert {(c[0], c[1]["entity_id"]) for c in fake.calls[n:] if c[0].endswith("turn_off")} == {("light/turn_off", "light.sofa"), ("light/turn_off", "light.regal")}
+    assert fake.states["light.flur"]["state"] == "on" and fake.states["light.regal"]["attributes"]["rgb_color"] == colour and not home.tune["lampen"]
+    until(lambda: home.states["light.sofa"]["state"] == home.states["light.regal"]["state"] == "off")
+    assert go()[1]["aus"] == 0
+    sessions[:] = []
+    home.music_tick(now + 60)
+    fake.set("light.sofa", "on", brightness=204)
+    until(lambda: H.level(home.states["light.sofa"]) == 80)
+    S("ha_film_werte", None, {"geraet": "tv", "hell": 0, "pause": 40})
+    sessions[:] = [{"DeviceId": "tv", "NowPlayingItem": {"Type": "Movie", "Id": "9"}}]
+    home.film_tick(now)
+    until(lambda: H.level(home.states["light.sofa"]) == H.level(home.states["light.flur"]) == 0)
+    assert go()[1]["aus"] == 0  # already dark for the film, and now it stays so
+    sessions[:] = []
+    home.film_tick(now + 20)
+    home.film_tick(now + 23)
+    assert fake.states["light.sofa"]["state"] == "off" and fake.states["light.flur"]["state"] == "off", "das Filmende macht nach Gute Nacht nichts mehr an"
+    assert S("ha_nacht", "light.sofa", "aus")[0] == 200
+    S("ha_film_werte", None, {"geraet": "tv", "hell": 10, "pause": 40})
+    fake.set("light.sofa", "on", brightness=204)
+    until(lambda: H.level(home.states["light.sofa"]) == 80)
+    sessions[:] = [{"DeviceId": "tv", "NowPlayingItem": {"Type": "Movie", "Id": "9"}}]
+    home.film_tick(now + 30)
+    until(lambda: H.level(home.states["light.sofa"]) == 10)
+    go()
+    sessions[:] = []
+    home.film_tick(now + 50)
+    home.film_tick(now + 53)
+    assert H.level(fake.states["light.sofa"]) == 10 and not home.running, "nur fürs Filmlicht gewählt: bleibt gedimmt"
+    assert S("ha_nacht", "light.sofa", "an")[0] == 200
+    fake.mode = "echo"
+    fake.set("light.regal", "on")
+    until(lambda: home.states["light.regal"]["state"] == "on")
+    assert go()[1] == {"text": "3 Geräte haben nicht reagiert.", "aus": 0, "fehlt": 3}
+    fake.mode = ""
+
+
+def gate(home, fake, on, sessions, S, A):
+    """A released switch "Garagentor" moves only when somebody presses its own button: no collective action touches it."""
+    gate, now = "switch.relais", time.time()
+    fake.states[gate] = home.states[gate] = state(gate, "on", friendly_name="Relais")
+    assert S("ha_geraet", gate, "an")[0] == S("ha_film", gate, "an")[0] == S("ha_nacht", gate, "an")[0] == 200
+    sessions[:] = [{"DeviceId": "tv", "NowPlayingItem": {"Type": "Movie", "Id": "g"}}]
+    home.film_tick(now)  # still harmless by its name: goes off with the film
+    until(lambda: home.states[gate]["state"] == "off")
+    fake.set(gate, "off", friendly_name="Garagentor")  # renamed in the middle of the film, everything already chosen
+    until(lambda: H.risky(gate, home.states[gate]["attributes"]))
+    n = len(fake.calls)
+    sessions[:] = []
+    home.film_tick(now + 20)
+    home.film_tick(now + 100)
+    fake.set(gate, "on")
+    until(lambda: home.states[gate]["state"] == "on")
+    sessions[:] = [{"DeviceId": "tv", "NowPlayingItem": {"Type": "Movie", "Id": "h"}}]
+    home.film_tick(now + 200)
+    sessions[:] = [{"DeviceId": "tv", "NowPlayingItem": {"Type": "Audio"}}]
+    home.devices[gate]["musik"] = True  # not possible on the page, but a file can say anything
+    assert home.answer("POST", ["musiklicht"], {}, b'{"farben": ["#0000ff"]}', "a" * 32, True, "tv")[0] == 200
+    home.film_tick(now + 300)
+    home.film_tick(now + 400)
+    home.music_tick(now + 400)
+    A("POST", "gutenacht")
+    sessions[:] = []
+    home.music_tick(now + 500)
+    home.music_tick(now + 600)
+    assert not home.running and not home.tune
+    assert gate not in [c[1]["entity_id"] for c in fake.calls[n:]] and fake.states[gate]["state"] == "on" and gate not in home.night()
+    assert S("ha_film", gate, "an")[0] == S("ha_nacht", gate, "an")[0] == S("ha_musik", gate, "an")[0] == 400
+    assert A("POST", "geraet", body={"id": gate, "aktion": "aus"})[0] == 200 and fake.calls[-1] == ("switch/turn_off", {"entity_id": gate})  # its own button still works
+    assert next(d for d in home.apps()["geraete"] if d["id"] == gate)["heikel"]
+    for name in ("Rolltor", "Hoftor", "Haustür", "Tor", "Alarm", "Schloss"):
+        assert H.risky("switch.x", {"friendly_name": name}), name
+    for name in ("Motor", "Ventilator", "Monitor", "Natur"):
+        assert not H.risky("switch.x", {"friendly_name": name}), name

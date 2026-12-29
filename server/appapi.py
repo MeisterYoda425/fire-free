@@ -113,7 +113,7 @@ class Api:
                 return 403, {"text": "nur für Administratoren"}
             return 200, self.reports[parts[0]].get(q.get("neu") == "1")
         if parts[:1] == ["zuhause"] and self.home:
-            return self.home.answer(method, parts[1:], q, body, uid, admin)
+            return self.home.answer(method, parts[1:], q, body, uid, admin, (re.search(r'\bDeviceId="([^"]{1,200})"', authorization) or ("", ""))[1])
         if parts == ["einstellungen"] and self.settings:
             return self.switches(method, admin, body)
         if method == "GET" and parts in (["takt"], ["lauf"]):

@@ -445,7 +445,7 @@ _SAVED = [None, None]  # ((mtime_ns, size) of settings.ini, Config read from it)
 RISKY_AGAIN = "Wirklich einschalten? Das verändert Dateien oder braucht viel Platz und Rechenzeit."
 
 
-AT_ONCE = ("homeassistant", "ha_filmlicht")  # these two read settings.ini themselves: "off" must not wait for the next pass
+AT_ONCE = ("homeassistant", "ha_filmlicht", "ha_musiklicht")  # these read settings.ini themselves: "off" must not wait for the next pass
 
 
 def saved_config():
@@ -676,8 +676,8 @@ THREADS = {}  # background threads of the features that are on
 
 
 def house_threads():
-    """Both stay once started and only look whether they are wanted; HOUSE.running: a film light the restart interrupted."""
-    if saved_config().on("homeassistant") or HOUSE.running:
+    """Both stay once started and only look whether they are wanted; also wanted: a light the restart interrupted."""
+    if HOUSE.wanted():
         for name, target in (("zuhause", HOUSE.run), ("filmlicht", HOUSE.film_loop)):
             if not (name in THREADS and THREADS[name].is_alive()):
                 THREADS[name] = threading.Thread(target=target, name=name, daemon=True)
@@ -1125,11 +1125,15 @@ async function things(){
       el('span','lab',[ART[g.art],g.raum].filter(Boolean).join(' · ')));
     if(g.heikel)e.append(el('span','tag','heikel'));
     if(!g.an)return e;
-    if(g.filmbar)e.append(tickbox('Licht zum Film',g.film,v=>post('ha_film',g.id,v)));
+    const o=el('div','ctl');o.style.cssText='flex-basis:100%;margin:0 0 0 28px;color:var(--mute)';  // own line, or a wrapped option looks like a device
+    if(g.filmbar)o.append(tickbox('Licht zum Film',g.film,v=>post('ha_film',g.id,v)));
+    if(g.musikbar)o.append(tickbox('Licht zur Musik',g.musik,v=>post('ha_musik',g.id,v)));
+    if(g.filmbar)o.append(tickbox('bei „Gute Nacht“ aus',g.nacht,v=>post('ha_nacht',g.id,v)));
     if(g.meldbar){
-      e.append(pick('Meldung von '+g.name,[['nein','keine Meldung'],['ja','melden'],['klingel','ist die Klingel']],g.melden,async v=>{const x=await post('ha_melden',g.id,v);if(x.ok){g.melden=v;e.replaceWith(row(g))}}));
-      if(g.melden==='klingel'&&d.kameras.length)e.append(pick('Kamera zu '+g.name,[['','ohne Kamerabild'],...d.kameras.map(k=>[k.id,k.name])],g.kamera,async v=>{const x=await post('ha_kamera',g.id,v);if(x.ok)g.kamera=v}));
+      o.append(pick('Meldung von '+g.name,[['nein','keine Meldung'],['ja','melden'],['klingel','ist die Klingel']],g.melden,async v=>{const x=await post('ha_melden',g.id,v);if(x.ok){g.melden=v;e.replaceWith(row(g))}}));
+      if(g.melden==='klingel'&&d.kameras.length)o.append(pick('Kamera zu '+g.name,[['','ohne Kamerabild'],...d.kameras.map(k=>[k.id,k.name])],g.kamera,async v=>{const x=await post('ha_kamera',g.id,v);if(x.ok)g.kamera=v}));
     }
+    if(o.firstChild)e.append(o);
     return e;
   };
   const show=()=>{
@@ -1146,9 +1150,12 @@ async function things(){
   f.append(pick('Gerät für das Filmlicht',[['','Gerät wählen'],...d.abspieler.map(a=>[a.id,a.name])],tv,v=>{tv=v}));
   const dim=n('Helligkeit beim Film in %',d.film.hell),up=n('bei Pause in %',d.film.pause),b=el('button',null,'Filmlicht speichern');b.type='button';
   b.onclick=()=>post('ha_film_werte',undefined,{geraet:tv,hell:+dim.value,pause:+up.value});f.append(b);
+  const m=el('div','ctl');m.append(pick('Gerät für das Musiklicht',[['','Gerät wählen'],...d.abspieler.map(a=>[a.id,a.name])],d.musik.geraet,v=>post('ha_musik_geraet',undefined,v)));
   const h=t=>{const x=el('h3',null,t);x.style.marginTop='36px';return x};
   box.replaceChildren(h('Was darf Fire Free schalten?'),el('div','lab','Angehakte Geräte erscheinen in den Apps und lassen sich dort schalten oder ansehen. Alles andere bleibt für Fire Free unsichtbar. Eine Szene schaltet alles, was in ihr steckt.'),all,find,list,
     h('Licht passt zum Film'),el('div','lab','Eine eigene Funktion: Nur Lampen, bei denen oben zusätzlich „Licht zum Film“ angehakt ist, werden beim Film dunkler. Dazu das Gerät wählen, auf dem du schaust.'),f,
+    h('Licht folgt der Musik'),el('div','lab','Farblampen mit „Licht zur Musik“ nehmen die Farben des Covers an, solange auf diesem Gerät Musik läuft. Lampen, die aus sind, bleiben aus.'),m,
+    h('Gute Nacht'),el('div','lab','Geräte mit „bei Gute Nacht aus“ gehen aus, wenn der Einschlaftimer abläuft oder du in der App auf „Gute Nacht“ drückst. Es geht nie etwas an oder auf.'),
     h('Wer darf schalten?'),el('div','lab','Administratoren dürfen immer.'),
     ...d.nutzer.filter(u=>!u.admin).map(u=>tickbox(u.name,u.an,v=>post('ha_nutzer',u.id,v))));
 }
@@ -3618,7 +3625,7 @@ def api_http_check():
                                                          "Policy": {"IsAdministrator": "boss" in req.get_header("Authorization")}}).encode())
 
         class Rooms:
-            def answer(self, method, what, q, body, uid, admin): return (200, ("image/png", b"bild")) if what == ["bild"] else (200, [method, what, q, uid, admin])
+            def answer(self, method, what, q, body, uid, admin, device): return (200, ("image/png", b"bild")) if what == ["bild"] else (200, [method, what, q, uid, admin])
         saved = []
         APP = appapi.Api(lambda: "http://jf", lambda i: song, {}, Maker(), lambda k: True, me,
                          settings=(lambda: ["schalter"], lambda b: (saved.append(b), (428, "sicher?", None))[1]), home=Rooms())
