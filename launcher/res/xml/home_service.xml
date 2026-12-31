@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Key filtering lets Fire Free take the Home button before Fire OS hands it to the (protected) Amazon launcher. -->
+<!-- Key filtering lets Fire Free take the Home button before Fire OS hands it to the (protected) Amazon launcher.
+     Window content: only Alexa's own windows are read, for the voice key (VoiceKey).
+     Screenshot: only of Fire Free itself, kept in memory to cover Alexa's page. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagRequestFilterKeyEvents"
+    android:accessibilityFlags="flagRequestFilterKeyEvents|flagRetrieveInteractiveWindows|flagReportViewIds|flagIncludeNotImportantViews"
     android:canRequestFilterKeyEvents="true"
-    android:canRetrieveWindowContent="false"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
     android:notificationTimeout="0" />

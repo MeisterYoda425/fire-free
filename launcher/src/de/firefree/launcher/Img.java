@@ -48,14 +48,19 @@ final class Img {
         c.drawBitmap(src, r, new android.graphics.RectF((w - dw) / 2, top, (w + dw) / 2, top + dh),
                 new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
         // how bright is the picture where the text sits (left half, lower 60 %)? bright art gets a darker scrim
+        int[] each = new int[192];
         long all = 0, end = 0; // end: where the line with year and genres ends, often far brighter than the edge
         for (int yy = 0; yy < 12; yy++) for (int xx = 0; xx < 16; xx++) {
             int p = out.getPixel(Math.min(w - 1, (int) (w * .56f * (xx + .5f) / 16f)), Math.min(h - 1, (int) (h * (.4f + .55f * (yy + .5f) / 12f))));
             int l = (((p >> 16) & 255) * 299 + ((p >> 8) & 255) * 587 + (p & 255) * 114) / 1000;
             all += l;
+            each[yy * 16 + xx] = l;
             if (xx >= 8) end += l;
         }
-        float lum = Math.max(all / (192 * 255f), end / (96 * 255f));
+        java.util.Arrays.sort(each);
+        long top24 = 0; // the brightest eighth: a face or a lamp under the text in an otherwise dark picture
+        for (int i = 168; i < 192; i++) top24 += each[i];
+        float lum = Math.max(.7f * top24 / (24 * 255f), Math.max(all / (192 * 255f), end / (96 * 255f)));
         float t = Math.max(0f, Math.min(1f, (lum - .18f) / .30f)); // 0 = dark picture, 1 = strongest
         android.graphics.Paint g = new android.graphics.Paint();
         g.setDither(true);
@@ -72,7 +77,30 @@ final class Img {
         float th = h * .16f;
         g.setShader(new android.graphics.LinearGradient(0, 0, 0, th, TOP_SHADE, null, android.graphics.Shader.TileMode.CLAMP));
         c.drawRect(0, 0, w, th, g);
+        calm(out, c, .085f, .30f); // behind data rate, weather and clock
+        calm(out, c, .697f, .44f); // behind the dots of the wheel
         return out;
+    }
+
+    /** Darkens softly over the full width around the height `y` (and on to the nearer edge), as far as small white things at the right need it; gone at `end`. Dark art keeps its look. */
+    private static void calm(Bitmap out, android.graphics.Canvas c, float y, float end) {
+        int w = out.getWidth(), h = out.getHeight();
+        float light = 0;
+        for (int xx = 0; xx < 8; xx++) { // the brightest of eight columns
+            float sum = 0;
+            for (int yy = 0; yy < 6; yy++) {
+                int p = out.getPixel((int) (w * (.74f + .26f * (xx + .5f) / 8f)), (int) (h * (y - .03f + .01f * (yy + .5f))));
+                sum += ((p >> 16) & 255) * .299f + ((p >> 8) & 255) * .587f + (p & 255) * .114f;
+            }
+            light = Math.max(light, sum / (6 * 255f));
+        }
+        float a = Geom.veil(light, .35f);
+        if (a == 0f) return;
+        android.graphics.Paint g = new android.graphics.Paint();
+        g.setDither(true);
+        g.setShader(new android.graphics.LinearGradient(0, h * y, 0, h * end, new int[] {black(a), black(a * .92f), black(a * .5f), black(a * .12f), 0x00000000},
+                new float[] {0f, .2f, .55f, .85f, 1f}, android.graphics.Shader.TileMode.CLAMP));
+        c.drawRect(0, end > y ? 0 : h * end, w, end > y ? h * end : h, g);
     }
 
     private static float lerp(float a, float b, float t) { return a + (b - a) * t; }
@@ -160,6 +188,7 @@ final class Img {
             Bitmap b = load(app, p.url, true);
             if (b == null) return;
             Bitmap out = heroScrim(b, 1280, 720);
+            out.prepareToDraw();
             if (!hidden) MEM.put(k, out);
             MEM.remove(p.url); // the plain picture is on disk
             MAIN.post(() -> done.on(out));
@@ -234,6 +263,9 @@ final class Img {
     }
 
     /** full: 32 bit; with 16 bit a dark full-screen picture shows steps. */
+    /** To the GPU now, not with the first frame that shows it, in the middle of a glide. `full` ones are only baked into others. */
+    private static Bitmap early(Bitmap b, boolean full) { if (b != null && !full) b.prepareToDraw(); return b; }
+
     static Bitmap load(Context c, String url, boolean full) {
         File dir = new File(c.getCacheDir(), "img");
         File f = new File(dir, sha1(url)); // a 32-bit hashCode could map two images to one file
@@ -241,22 +273,31 @@ final class Img {
         o.inPreferredConfig = full ? Bitmap.Config.ARGB_8888 : Bitmap.Config.RGB_565;
         if (f.exists()) {
             Bitmap b = BitmapFactory.decodeFile(f.getPath(), o);
-            if (b != null) return b;
+            if (b != null) return early(b, full);
         }
-        try {
+        byte[] data = null;
+        for (int go = 0; data == null && go < 2; go++) try { // a network error or a busy server: once more
+            if (go > 0) Thread.sleep(700);
             HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
             con.setConnectTimeout(4000);
             con.setReadTimeout(8000);
-            if (con.getResponseCode() != 200) return null;
-            byte[] data;
+            int code = con.getResponseCode();
+            if (code != 200) { con.disconnect(); if (code < 500) return null; continue; }
             try (InputStream in = con.getInputStream()) { data = Jf.readAll(in); }
+        } catch (Exception ignored) {}
+        if (data == null) return null;
+        try { // a failure to store it must not lose the picture
             dir.mkdirs();
-            try (FileOutputStream out = new FileOutputStream(f)) { out.write(data); }
+            File tmp = File.createTempFile("img", null, dir); // Java wants 3 letters or more; // a second thread (or a start after a power cut) must never read half a picture
+            try {
+                try (FileOutputStream out = new FileOutputStream(tmp)) { out.write(data); }
+                tmp.renameTo(f);
+            } finally { tmp.delete(); }
             trim(dir);
-            return BitmapFactory.decodeByteArray(data, 0, data.length, o);
-        } catch (Exception e) {
-            return null;
+        } catch (Exception e) { // disk full, or files came and went while sorting: the next one tidies up
+            android.util.Log.w("FireFree", "picture not stored: " + e.getClass().getSimpleName());
         }
+        return early(BitmapFactory.decodeByteArray(data, 0, data.length, o), full);
     }
 
     static String sha1(String s) {
@@ -270,7 +311,7 @@ final class Img {
         }
     }
 
-    static void trim(File dir) {
+    static synchronized void trim(File dir) {
         File[] files = dir.listFiles();
         if (files == null || files.length <= MAX_DISK_FILES) return;
         Arrays.sort(files, Comparator.comparingLong(File::lastModified));

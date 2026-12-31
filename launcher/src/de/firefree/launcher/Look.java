@@ -32,7 +32,7 @@ final class Look {
     private Look() {}
 
     // ---- colours
-    static final int BG = 0xFF000000, CARD = 0xFF1C1C1E, LINE = 0xFF2A2A2C, INK = 0xFFFFFFFF, INK2 = 0xFFB0B0B0, INK3 = 0xFF7C7C86, META = 0xFFD0D0D6;
+    static final int BG = 0xFF000000, CARD = 0xFF1C1C1E, LINE = 0xFF2A2A2C, INK = 0xFFFFFFFF, INK2 = 0xFFB0B0B0, INK3 = 0xFF9A9AA4, META = 0xFFD0D0D6;
     static final int BODY = 0xE6FFFFFF, INK_TAB = 0xCCFFFFFF, RED = 0xFFFF5B50, TRACK = 0x40FFFFFF;
     static final int BAR_FILL = 0xB82A2A2E, SHEET_FILL = 0xF2242427, ROW_ON = 0x1AFFFFFF;
     // ---- sizes, all in u()
@@ -40,10 +40,10 @@ final class Look {
     static final int POSTER_W = 108, POSTER_H = 162, WIDE_W = 176, WIDE_H = 99, SQUARE = 150, R_CARD = 10, R_PANEL = 14, RING = 2;
     static final int ROW_TOP = 14, ROW_BOTTOM = 24; // air around the cards of a row: zoom and ring are never cut
     static final int HERO_TEXT_W = 432, HERO_BOTTOM = 31, LOGO_W = 360, LOGO_H = 110, LOGO_MIN = 56, PAGE_TOP = 84, PAGE_BODY = 136, PANEL_W = 240, DIALOG_W = 320, SET_W = 560;
-    static final int T_PAGE = 30, T_HERO = 34, T_ROW = 20, T_BODY = 14, T_META = 13, T_CAPTION = 12;
+    static final int T_PAGE = 30, T_HERO = 34, T_ROW = 20, T_BODY = 14, T_META = 13, T_CAPTION = 13;
     static final float ZOOM = Geom.ZOOM;
     static final int ANCHOR = 130; // a focused row's title rests this far below the top
-    static final int FOCUS_MS = 160, SCROLL_MS = 220, PAGE_MS = 200;
+    static final int FOCUS_MS = 160, PAGE_MS = 200;
     static final DecelerateInterpolator EASE = new DecelerateInterpolator(1.6f);
     // ---- weights
     static final Typeface REGULAR = Typeface.create("sans-serif", Typeface.NORMAL), MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL),
@@ -154,6 +154,16 @@ final class Look {
 
     // ------------------------------------------------------------------ meta line
 
+    /** The meta line without its last parts if it would be wider than `width`: an ellipsis draws the box of the age rating as "OBJ". */
+    static CharSequence meta(List<String> parts, int width) {
+        android.text.TextPaint p = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
+        p.setTextSize(u(T_META));
+        p.setTypeface(REGULAR);
+        int n = parts.size();
+        while (n > 1 && android.text.Layout.getDesiredWidth(meta(parts.subList(0, n)), p) > width) n--;
+        return meta(parts.subList(0, n));
+    }
+
     /** Parts joined with " · "; the age rating (it starts with \u0001) sits in an outlined box. */
     static CharSequence meta(List<String> parts) {
         SpannableStringBuilder b = new SpannableStringBuilder();
@@ -168,7 +178,7 @@ final class Look {
     }
 
     private static final class BoxSpan extends ReplacementSpan {
-        private final float size = u(T_CAPTION), padX = u(4), padY = u(1), line = Math.max(1, u(1)), radius = u(3);
+        private final float size = u(12), padX = u(4), padY = u(1), line = Math.max(1, u(1)), radius = u(3);
 
         private Paint font(Paint p) {
             Paint q = new Paint(p);
@@ -222,7 +232,7 @@ final class Look {
 
     /** Line icons in the player's drawing (IconView): 24-unit box, 1.5 u stroke. `filled` = the state is on. */
     static final class Icon extends Drawable {
-        static final int PLAY = 0, TRAILER = 1, HEART = 2, CHECK = 3, INFO = 4, SEARCH = 5, CHEVRON = 6, PLUS = 7, HEADPHONES = 8, CALENDAR = 9, SUN = 10, CHAT = 11, RADIO = 12, MIC = 13;
+        static final int PLAY = 0, TRAILER = 1, HEART = 2, CHECK = 3, INFO = 4, SEARCH = 5, CHEVRON = 6, PLUS = 7, HEADPHONES = 8, CALENDAR = 9, SUN = 10, CHAT = 11, RADIO = 12, MIC = 13, HOUSE = 14;
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
         private final int kind, px;
@@ -257,6 +267,12 @@ final class Look {
                     path.addCircle(12, 12, 9, Path.Direction.CW);
                     path.moveTo(12, 16.5f); path.lineTo(12, 11.5f);
                     path.moveTo(12, 8); path.lineTo(12, 8.01f);
+                    break;
+                case HOUSE:
+                    // a house with the tree of the Home Assistant logo
+                    path.moveTo(12, 3); path.lineTo(20.5f, 11); path.lineTo(20.5f, 20.5f); path.lineTo(3.5f, 20.5f); path.lineTo(3.5f, 11); path.close();
+                    path.moveTo(12, 20.5f); path.lineTo(12, 10); path.moveTo(12, 18.6f); path.lineTo(8.2f, 14.8f); path.moveTo(12, 16.4f); path.lineTo(15.8f, 12.6f);
+                    path.addCircle(12, 9.6f, 0.8f, Path.Direction.CW); path.addCircle(8, 14.4f, 0.8f, Path.Direction.CW); path.addCircle(16, 12.4f, 0.8f, Path.Direction.CW);
                     break;
                 case SEARCH:
                     path.addCircle(11, 11, 7, Path.Direction.CW);

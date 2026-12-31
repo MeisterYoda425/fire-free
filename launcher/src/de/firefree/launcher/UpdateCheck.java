@@ -358,6 +358,9 @@ final class UpdateCheck {
         assert choose(null, l, 3, "1.0.2", "") == null && choose(null, null, 2, "1.0.2", "") == null;
         assert choose(g103, l, 2, "1.0.2", "") == g103 && choose(g103, l, 2, "1.0.2", "local:3") == g103;
         assert choose(g102, l, 2, "1.0.2", "") == l;
+        Cand g109 = github(gh.replace("1.0.3", "1.0.9")), g1010 = github(gh.replace("1.0.3", "1.0.10")), g1011 = github(gh.replace("1.0.3", "1.0.11"));
+        assert g1010.code == 10010 && choose(g109, null, 10010, "1.0.10", "") == null && choose(g1010, null, 10010, "1.0.10", "") == null : "never back to an older one";
+        assert choose(g1011, null, 10010, "1.0.10", "") == g1011;
 
         // guarded download against a local server: ok, too big, wrong size, redirect to another host, 404
         com.sun.net.httpserver.HttpServer s = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);

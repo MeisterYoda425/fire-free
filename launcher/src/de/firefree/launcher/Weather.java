@@ -26,10 +26,10 @@ final class Weather {
         return new String[] {r.optString("name"), String.valueOf(r.optDouble("latitude")), String.valueOf(r.optDouble("longitude"))};
     }
 
-    /** {"12°", wmo code, "1" day / "0" night, temperature, "15°" today's max, "4°" today's min} for the given place (one request). */
+    /** {"12°", wmo code, "1" day / "0" night, temperature, "15°" today's max, "4°" today's min, hours, days (both as Forecast reads them)} for the given place (one request). */
     static String[] now(String lat, String lon) throws Exception {
         JSONObject o = new JSONObject(get("https://api.open-meteo.com/v1/forecast?current=temperature_2m,weather_code,is_day"
-                + "&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1&latitude=" + lat + "&longitude=" + lon));
+                + "&hourly=weather_code,precipitation,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=4&latitude=" + lat + "&longitude=" + lon));
         JSONObject c = o.getJSONObject("current"), d = o.optJSONObject("daily");
         double t = c.getDouble("temperature_2m");
         String max = "", min = "";
@@ -37,7 +37,26 @@ final class Weather {
             max = Math.round(d.getJSONArray("temperature_2m_max").optDouble(0, t)) + "°";
             min = Math.round(d.getJSONArray("temperature_2m_min").optDouble(0, t)) + "°";
         }
-        return new String[] {Math.round(t) + "°", String.valueOf(c.getInt("weather_code")), String.valueOf(c.optInt("is_day", 1)), String.valueOf(t), max, min};
+        return new String[] {Math.round(t) + "°", String.valueOf(c.getInt("weather_code")), String.valueOf(c.optInt("is_day", 1)), String.valueOf(t), max, min,
+                table(o.optJSONObject("hourly"), "", "weather_code", "precipitation", "precipitation_probability"),
+                table(d, "°", "weather_code", "temperature_2m_max", "temperature_2m_min")};
+    }
+
+    /** Open-Meteo's columns as "time|a|b|c" rows; unit: the last two are rounded and get it. A row with a gap is left out. */
+    private static String table(JSONObject o, String unit, String... cols) {
+        JSONArray time = o == null ? null : o.optJSONArray("time");
+        StringBuilder out = new StringBuilder();
+        rows:
+        for (int i = 0; time != null && i < time.length(); i++) {
+            StringBuilder row = new StringBuilder(time.optString(i));
+            for (int k = 0; k < cols.length; k++) {
+                double v = o.optJSONArray(cols[k]) == null ? Double.NaN : o.optJSONArray(cols[k]).optDouble(i);
+                if (Double.isNaN(v)) continue rows;
+                row.append('|').append(k > 0 && unit.isEmpty() ? String.valueOf(v) : String.valueOf(Math.round(v))).append(k > 0 ? unit : "");
+            }
+            out.append(row).append(' ');
+        }
+        return out.toString();
     }
 
     /** Server status page (optional, address from the build): {"Umwandlung 16 %", fraction 0..1 or -1, "638 Musikvideos · 225 Trailer"}. */
@@ -77,7 +96,7 @@ final class Weather {
             case "themes": return "Titelmusiken";
             case "videos": return "Musikvideos";
             case "videos4k": return "4K-Videos";
-            case "tracks": return "Songs repariert";
+            case "tracks": return "Lieder repariert";
             case "gb": return "gespart";
             default: return c.optString("label");
         }

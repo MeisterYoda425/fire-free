@@ -38,6 +38,13 @@ final class Tile extends LinearLayout {
         return this;
     }
 
+    /** An episode: series, season and episode, its title. One line each, a poster is too narrow for more. */
+    Tile caption(String top, String sub, String title) {
+        caption(top, sub);
+        line(title, Look.T_CAPTION, Look.INK3, Look.REGULAR, 2);
+        return this;
+    }
+
     private void line(String s, int size, int color, Typeface face, int gap) {
         if (s == null || s.isEmpty()) return;
         TextView t = Look.line(getContext(), s, size, color, face);

@@ -247,9 +247,12 @@ public class FilmAbendActivity extends Activity {
         root.addView(stageCards, new FrameLayout.LayoutParams(-1, -1));
     }
 
+    final Runnable goSoon = this::go;
+
     void go() {
         prefs.edit().putInt("faTime", time).putInt("faMood", mood).apply();
-        if (pool == null) { ui.postDelayed(this::go, 300); return; } // the list is still loading
+        ui.removeCallbacks(goSoon); // OK pressed twice: one pick, not two in a row
+        if (pool == null) { if (!left) ui.postDelayed(goSoon, 300); return; } // the list is still loading
         showPicks(false);
     }
 

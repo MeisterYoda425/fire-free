@@ -41,7 +41,11 @@ final class CardInfo {
                 boolean begun = pos > 0 && run > pos;
                 String r = stars(o.optDouble("CommunityRating", 0)), len = "Series".equals(type) ? "" : dur(run), fsk = fsk(o.optString("OfficialRating", ""));
                 c.facts(r, y, len, fsk);
-                c.facts(genres);
+                List<String> g = new ArrayList<>();
+                JSONArray raw = o.optJSONArray("Genres");
+                for (int i = 0; raw != null && i < raw.length(); i++) g.add(raw.optString(i));
+                g = Genres.show(g);
+                c.facts(String.join(", ", g.subList(0, Math.min(2, g.size()))));
                 int open = ud.optInt("UnplayedItemCount"), all = o.optInt("RecursiveItemCount");
                 if ("Series".equals(type)) c.facts(open > 0 ? open == 1 ? "1 Folge offen" : open + (all > open ? " von " + all : "") + " Folgen offen" : all > 0 ? all + " Folgen, alle gesehen" : "", ended(o.optString("Status", "")));
                 String dir = people(o.optJSONArray("People"), "Director", 1), cast = people(o.optJSONArray("People"), "Actor", 3);
@@ -114,10 +118,10 @@ final class CardInfo {
 
     static String ended(String status) { return "Ended".equals(status) ? "abgeschlossen" : "Continuing".equals(status) ? "läuft noch" : ""; }
 
-    /** "DE-16", "FSK-16", "FSK 16", "16" -> "FSK 16"; anything else as it is. */
+    /** "DE-16", "DE/16", "FSK-16", "FSK 16" -> "FSK 16"; any other system is neither converted nor shown. */
     static String fsk(String r) {
-        String d = r.replaceAll("(?i)^(de|fsk)[-/ ]*", "").trim();
-        return d.matches("\\d{1,2}") ? "FSK " + d : r;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)(?:de|fsk)[-/ ](0|6|12|16|18)").matcher(r.trim());
+        return m.matches() ? "FSK " + m.group(1) : "";
     }
 
     static String dur(long ticks) {
@@ -132,7 +136,7 @@ final class CardInfo {
     }
 
     public static void main(String[] a) {
-        assert fsk("DE-16").equals("FSK 16") && fsk("FSK-12").equals("FSK 12") && fsk("6").equals("FSK 6") && fsk("PG-13").equals("PG-13") && fsk("").isEmpty();
+        assert fsk("DE-16").equals("FSK 16") && fsk("FSK-12").equals("FSK 12") && fsk("DE/12").equals("FSK 12") && fsk("fsk 0").equals("FSK 0") && fsk("PG-13").isEmpty() && fsk("12+").isEmpty() && fsk("DE-13").isEmpty() && fsk("").isEmpty();
         assert dur(0).isEmpty() && dur(600_000_000L).equals("1 Min.") && dur(120 * 600_000_000L).equals("2 Std.") && dur(111 * 600_000_000L).equals("1 Std. 51 Min.");
         assert clock(2_450_000_000L).equals("4:05") && clock(0).isEmpty() && stars(7.94).equals("★ 7,9") && stars(0).isEmpty();
         CardInfo c = new CardInfo();

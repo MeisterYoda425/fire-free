@@ -21,21 +21,22 @@ final class Header extends FrameLayout {
         void tab(int i);      // OK on a tab
         void tabFocus(int i); // the focus rests on a tab: show its page, the focus stays here
         void search();
+        void house();
     }
 
     static final String[] TABS = {"Start", "Apps", "Einstellungen"};
     private static final int REST_MS = 350; // passing over a tab loads nothing
 
-    final TextView rate, sleep, wx, clock;
+    final TextView rate, rain, sleep, wx, clock;
     final WeatherIcon wxIcon;
     private final MainActivity a;
     private final Logo logo;
     private final LinearLayout pill;
-    private final ImageView search;
+    private final ImageView search, house;
     private final View white;
     private int active, pendingWas = -1; // pendingWas: the active tab before a focus change whose page has not followed yet
     private int pillFill = -1, searchFill = -1; // what they are painted with now
-    private boolean hidden;
+    private boolean hidden, houseLit;
     private ValueAnimator slide;
     private float x = -1, w;
     private Runnable rest;
@@ -50,7 +51,11 @@ final class Header extends FrameLayout {
         bl.setMargins(Look.u(Look.EDGE), Look.u(Look.BAR_TOP), Look.u(Look.EDGE), Look.u(12));
         addView(bar, bl);
         logo = new Logo(act, 20);
-        bar.addView(logo, new LayoutParams(-2, -2, Gravity.START | Gravity.CENTER_VERTICAL));
+        LinearLayout left = new LinearLayout(act); // the rate stands here: on the right it ran into the tabs beside weather and clock
+        left.setGravity(Gravity.CENTER_VERTICAL);
+        left.setClipChildren(false);
+        left.addView(logo);
+        bar.addView(left, new LayoutParams(-2, -2, Gravity.START | Gravity.CENTER_VERTICAL));
 
         int in = Look.u(3), th = Look.u(Look.CTRL - 6);
         FrameLayout box = new FrameLayout(act);
@@ -89,32 +94,46 @@ final class Header extends FrameLayout {
         LinearLayout right = new LinearLayout(act);
         right.setGravity(Gravity.CENTER_VERTICAL);
         right.setClipChildren(false);
-        rate = status(Look.T_CAPTION, Look.META, Look.REGULAR);
+        rate = status(Look.T_CAPTION, Look.INK, Look.REGULAR);
         rate.setText("↓ –");
-        rate.setGravity(Gravity.END);
         rate.setWidth((int) Math.ceil(rate.getPaint().measureText("↓ 888 Mbit/s"))); // fixed: a new reading only redraws its text
-        right.addView(rate);
+        left.addView(rate, gap(20));
+        rain = status(Look.T_CAPTION, Look.INK, Look.REGULAR);
+        left.addView(rain, gap(20));
         sleep = status(Look.T_CAPTION, Look.INK, Look.MEDIUM);
-        right.addView(sleep, gap(14));
+        right.addView(sleep);
         wxIcon = new WeatherIcon(act).size(20, 20);
-        right.addView(wxIcon, gap(14));
-        wx = status(Look.T_META, Look.META, Look.MEDIUM);
+        right.addView(wxIcon, gap(16));
+        wx = status(Look.T_META, Look.INK, Look.MEDIUM);
         right.addView(wx, gap(4));
         clock = status(Look.T_BODY, Look.INK, Look.MEDIUM);
         clock.setGravity(Gravity.END);
-        right.addView(clock, gap(14));
-        search = Look.icon(act, Look.Icon.SEARCH, Look.ICON, Look.INK);
-        search.setContentDescription("Suchen");
-        search.setFocusable(true);
-        if (android.os.Build.VERSION.SDK_INT >= 26) search.setDefaultFocusHighlightEnabled(false);
-        search.setOnFocusChangeListener((v, has) -> paint());
-        Press.click(search, 1f, .94f, cb::search);
-        LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(Look.u(Look.CTRL), Look.u(Look.CTRL));
-        sl.leftMargin = Look.u(16);
-        right.addView(search, sl);
+        right.addView(clock, gap(16));
+        house = round(right, Look.Icon.HOUSE, "Zuhause", cb::house);
+        house.setVisibility(GONE);
+        search = round(right, Look.Icon.SEARCH, "Suchen", cb::search);
         bar.addView(right, new LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL));
-        for (View v : new View[] {sleep, wxIcon, wx}) v.setVisibility(GONE);
+        for (View v : new View[] {rain, sleep, wxIcon, wx}) v.setVisibility(GONE);
         paint();
+    }
+
+    private ImageView round(LinearLayout into, int icon, String name, Runnable act) {
+        ImageView v = Look.icon(a, icon, Look.ICON, Look.INK);
+        v.setContentDescription(name);
+        v.setFocusable(true);
+        if (android.os.Build.VERSION.SDK_INT >= 26) v.setDefaultFocusHighlightEnabled(false);
+        v.setOnFocusChangeListener((x, has) -> paint());
+        Press.click(v, 1f, .94f, act);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Look.u(Look.CTRL), Look.u(Look.CTRL));
+        lp.leftMargin = Look.u(16);
+        into.addView(v, lp);
+        return v;
+    }
+
+    /** The house button is there while the service has devices for this user. */
+    void house(boolean on) {
+        if (!on && house.isFocused()) search.requestFocus();
+        house.setVisibility(on ? VISIBLE : GONE);
     }
 
     private TextView status(int size, int color, android.graphics.Typeface face) {
@@ -138,7 +157,7 @@ final class Header extends FrameLayout {
 
     // ---- focus
 
-    boolean has(View v) { return v != null && (v == search || v.getParent() == pill); }
+    boolean has(View v) { return v != null && (v == search || v == house || v.getParent() == pill); }
 
     void focusActive() { (active < 0 ? search : pill.getChildAt(active)).requestFocus(); }
 
@@ -146,8 +165,11 @@ final class Header extends FrameLayout {
 
     /** Left/right inside the bar; the ends hold. */
     void step(View from, int by) {
-        int n = pill.getChildCount(), i = from == search ? n : pill.indexOfChild(from), to = Math.max(0, Math.min(n, i + by));
-        (to == n ? search : pill.getChildAt(to)).requestFocus();
+        ArrayList<View> all = new ArrayList<>();
+        for (int i = 0; i < pill.getChildCount(); i++) all.add(pill.getChildAt(i));
+        if (house.getVisibility() == VISIBLE) all.add(house);
+        all.add(search);
+        all.get(Math.max(0, Math.min(all.size() - 1, all.indexOf(from) + by))).requestFocus();
     }
 
     /** From below only the page you are on can be reached: another tab would switch the page. */
@@ -207,7 +229,13 @@ final class Header extends FrameLayout {
         boolean bar = false;
         for (int i = 0; i < pill.getChildCount(); i++) bar |= pill.getChildAt(i).isFocused();
         boolean on = search.isFocused();
-        int fill = bar ? 0xFFFFFFFF : on ? 0 : 0x33FFFFFF, sf = on ? 0xFFFFFFFF : active < 0 && !bar ? 0x33FFFFFF : GLASS;
+        boolean home = house.isFocused();
+        if (home != houseLit || house.getBackground() == null) {
+            houseLit = home;
+            house.setBackground(home ? Look.box(0xFFFFFFFF, Look.CTRL / 2f) : Look.glass(Look.CTRL / 2f, Look.BAR_FILL));
+            house.setColorFilter(home ? 0xFF000000 : Look.INK);
+        }
+        int fill = bar ? 0xFFFFFFFF : on || home ? 0 : 0x33FFFFFF, sf = on ? 0xFFFFFFFF : active < 0 && !bar ? 0x33FFFFFF : GLASS;
         if (fill != pillFill || white.getBackground() == null) white.setBackground(Look.box(pillFill = fill, (Look.CTRL - 6) / 2f));
         if (sf != searchFill || search.getBackground() == null) {
             searchFill = sf;
@@ -220,7 +248,7 @@ final class Header extends FrameLayout {
 
     // ---- scrolling
 
-    void setScroll(int y) { logo.setAlpha(1f - Math.max(0f, Math.min(1f, y / (float) Look.u(72)))); }
+    void setScroll(int y) { ((View) logo.getParent()).setAlpha(1f - Math.max(0f, Math.min(1f, y / (float) Look.u(72)))); }
 
     boolean hidden() { return hidden; }
 

@@ -51,7 +51,7 @@ final class YearReview {
                 films++;
                 filmMin += x.runMin * x.count;
                 if (x.runMin > 0 && (longest == null || x.runMin > longest.runMin)) longest = x;
-                for (String g : x.genres) { String n = g.trim(); if (!n.isEmpty()) genres.merge(n, 1, Integer::sum); }
+                for (String g : Genres.show(x.genres)) { String n = g.trim(); if (!n.isEmpty()) genres.merge(n, 1, Integer::sum); }
             } else if ("Episode".equals(x.type)) {
                 eps++;
                 epMin += x.runMin * x.count;

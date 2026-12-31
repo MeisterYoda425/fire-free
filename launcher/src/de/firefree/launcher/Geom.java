@@ -4,6 +4,9 @@ package de.firefree.launcher;
 final class Geom {
     private Geom() {}
 
+    /** How much black (0..1) brings a spot of brightness `light` down to `max`; 0 when it is dark enough already. */
+    static float veil(float light, float max) { return light <= max ? 0f : 1f - max / light; }
+
     /** Zoom of a focused card (the player's focus look); Unfold builds its panel around it. */
     static final float ZOOM = 1.05f;
 
@@ -38,6 +41,7 @@ final class Geom {
     }
 
     public static void main(String[] a) {
+        assert veil(.2f, .35f) == 0f && veil(.35f, .35f) == 0f && Math.abs(veil(1f, .35f) - .65f) < .001f : "dark pictures stay as they are";
         assert rowAt(0, 5, 1) == 1 && rowAt(4, 5, 1) == 4 && rowAt(1, 5, -1) == 0 && rowAt(0, 5, -1) == -1;
         assert rowAt(-1, 5, 3) == 2 && rowAt(3, 5, 3) == 4 && rowAt(2, 5, -3) == 0 && rowAt(0, 5, -3) == -1 && rowAt(-1, 0, 3) == -1;
         float[] card = {100, 800, 368, 951, 12}, to = new float[5];

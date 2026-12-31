@@ -232,6 +232,7 @@ final class Detail extends FrameLayout {
             head.addView(ep, MainActivity.below(w, 10));
         }
         meta = Look.line(c, metaOf(it), Look.T_META, Look.META, Look.REGULAR);
+        meta.setEllipsize(null); // see Look.meta
         head.addView(meta, MainActivity.below(w, 10));
         overview = Look.text(c, it.overview == null ? "" : it.overview, Look.T_BODY, Look.BODY, Look.REGULAR);
         overview.setLineSpacing(0, 1.45f);
@@ -273,8 +274,9 @@ final class Detail extends FrameLayout {
         if (!fsk.isEmpty()) p.add("\u0001" + fsk);
         if (it.runTicks > 0) p.add(MainActivity.duration(it.runTicks));
         if (it.stars > 0) p.add(String.format(java.util.Locale.GERMANY, "★ %.1f", it.stars));
-        p.addAll(it.genres.subList(0, Math.min(3, it.genres.size())));
-        return Look.meta(p);
+        List<String> g = Genres.show(it.genres);
+        p.addAll(g.subList(0, Math.min(3, g.size())));
+        return Look.meta(p, Look.u(Look.HERO_TEXT_W));
     }
 
     void applyFull(String json) {
@@ -510,7 +512,7 @@ final class Detail extends FrameLayout {
     /** The next episode: wide still with its name and "S1 · E3". */
     View still(Jf.Item ep) {
         Tile c = new Tile(getContext(), Look.u(Look.WIDE_W), Look.u(Look.WIDE_H), Look.R_CARD)
-                .caption(ep.name, ep.episodeLabel(" · ") + (ep.posTicks > 0 && ep.runTicks > ep.posTicks ? " · " + MainActivity.remaining(ep) : ""));
+                .caption(ep.name, ep.episodeLabel(" ") + (ep.posTicks > 0 && ep.runTicks > ep.posTicks ? " · " + MainActivity.remaining(ep) : ""));
         Img.into(c.image, Jf.img(ep, ep.id, "Primary", ep.primaryTag, "maxWidth=400"));
         if (ep.played > 0) c.progress((float) ep.played / 100);
         c.setContentDescription(ep.name);

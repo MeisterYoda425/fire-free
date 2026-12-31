@@ -122,6 +122,10 @@ try { & "$launcher\build.ps1" } finally {
     foreach ($n in $saved.Keys) { if ($null -eq $saved[$n]) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue } else { Set-Item "Env:$n" $saved[$n] } }
 }
 $apk = "$launcher\build\fire-free.apk"
+# Without launcher\signing.local.ps1 (asks for the password) build.ps1 falls back to the debug key: never call that a release.
+$signer = Get-ChildItem "$env:LOCALAPPDATA\Android\Sdk\build-tools\*\lib\apksigner.jar" | Select-Object -Last 1
+$isDebugKey = [bool]((& java -jar $signer.FullName verify --print-certs $apk) -match 'CN=Android Debug')
+if ($isDebugKey -and -not $debug) { throw 'The APK carries the debug key: launcher\signing.local.ps1 is missing or no password was given.' }
 if (-not (Test-Path $apk)) { throw 'build did not produce launcher\build\fire-free.apk' }
 
 # APK check: the dex must not contain personal data either

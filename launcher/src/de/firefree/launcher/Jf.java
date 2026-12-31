@@ -85,7 +85,7 @@ final class Jf {
 
     String fetchRow(String key) throws Exception {
         String json = key.equals("next") ? datedNextUp() : key.equals("sets") ? boxSets() : key.equals("musicRecent") ? playedAlbums("DatePlayed") : key.equals("musicTop") ? playedAlbums("PlayCount") : http("GET", rowPath(key), null);
-        write(cacheFile(key), json);
+        try { write(cacheFile(key), json); } catch (java.io.IOException full) { android.util.Log.w("FireFree", "row cache " + key + ": " + full); } // the row is here all the same
         return json;
     }
 
@@ -268,11 +268,12 @@ final class Jf {
 
     String search(String term, boolean music) throws Exception {
         return http("GET", "/Items?userId=" + user() + "&searchTerm=" + URLEncoder.encode(term, "UTF-8")
-                + "&IncludeItemTypes=Movie,Series,Episode" + (music ? ",MusicAlbum,MusicArtist,Audio" : "") + "&Recursive=true&Limit=30" + FIELDS, null);
+                + "&IncludeItemTypes=Movie,Series,Episode" + (music ? ",MusicAlbum,MusicArtist,Audio" : "") + "&Recursive=true&Limit=60" + FIELDS, null); // more than is shown: the page ranks them and keeps the best 30
     }
 
+    /** genre: a name as shown (Genres). */
     String byGenre(String genre) throws Exception {
-        return http("GET", "/Items?userId=" + user() + "&Genres=" + URLEncoder.encode(genre, "UTF-8")
+        return http("GET", "/Items?userId=" + user() + "&Genres=" + URLEncoder.encode(Genres.query(genre, genres(false)), "UTF-8")
                 + "&IncludeItemTypes=Movie,Series&Recursive=true&SortBy=SortName&Limit=30" + FIELDS, null);
     }
 
@@ -295,7 +296,7 @@ final class Jf {
     /** One random unplayed film, optionally of a genre and a length class (0 any, 1 under 90 min, 2 90 to 150, 3 over 150); null if none fits. */
     Item surprise(String genre, int len) throws Exception {
         String q = "/Items?userId=" + user() + "&IncludeItemTypes=Movie&Recursive=true&SortBy=Random&Filters=IsUnplayed&Limit=60" + FIELDS
-                + (genre.isEmpty() ? "" : "&Genres=" + URLEncoder.encode(genre, "UTF-8"));
+                + (genre.isEmpty() ? "" : "&Genres=" + URLEncoder.encode(Genres.query(genre, genres(false)), "UTF-8"));
         for (Item it : parse(http("GET", q, null))) {
             long min = it.runTicks / 600_000_000L;
             if (len == 0 || it.runTicks == 0 || (len == 1 ? min < 90 : len == 2 ? min >= 90 && min <= 150 : min > 150)) return it;
@@ -630,6 +631,8 @@ final class Jf {
     }
 
     static void write(File f, String s) throws Exception {
-        try (OutputStream o = new FileOutputStream(f)) { o.write(s.getBytes(StandardCharsets.UTF_8)); }
+        File tmp = new File(f.getPath() + ".tmp"); // the TV can lose power at any moment: never half a row under the real name
+        try (OutputStream o = new FileOutputStream(tmp)) { o.write(s.getBytes(StandardCharsets.UTF_8)); }
+        if (!tmp.renameTo(f)) throw new java.io.IOException("rename");
     }
 }

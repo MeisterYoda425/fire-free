@@ -48,6 +48,7 @@ public class HomeService extends AccessibilityService {
     /** Timer over: pause/stop whatever plays (Moonfin, SmartTube), go home, Fire Free shows the black clock. */
     final Runnable sleepFire = () -> {
         cancelSleep(this);
+        HomeNet.night(new Jf(this)); // before the pause
         AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
         for (int k : new int[] {KeyEvent.KEYCODE_MEDIA_PAUSE, KeyEvent.KEYCODE_MEDIA_STOP})
             for (int a : new int[] {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) am.dispatchMediaKeyEvent(new KeyEvent(a, k));
@@ -57,6 +58,9 @@ public class HomeService extends AccessibilityService {
     };
 
     final Handler h = new Handler();
+    KitchenTimer kitchen;
+    VoiceKey voice;
+    HouseNotice house;
     boolean homeDown, longFired, backDown, amazonHome;
 
     final Runnable longPress = () -> {
@@ -68,6 +72,8 @@ public class HomeService extends AccessibilityService {
 
     @Override
     public boolean onKeyEvent(KeyEvent e) {
+        if (kitchen != null && kitchen.key(e)) return true;
+        if (voice != null && e.getAction() == KeyEvent.ACTION_DOWN && (e.getKeyCode() == KeyEvent.KEYCODE_BACK || e.getKeyCode() == KeyEvent.KEYCODE_HOME)) voice.cancel(e.getKeyCode() == KeyEvent.KEYCODE_BACK);
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) { // Amazon's page has nothing behind it: back from the store means back to Fire Free
             if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) backDown = store && amazonHome;
             if (!backDown) return false;
@@ -91,7 +97,10 @@ public class HomeService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent e) {
+        if (e.getEventType() == AccessibilityEvent.TYPE_WINDOWS_CHANGED && voice != null) voice.windows(); // comes only while VoiceKey watches
         if (e.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+        if (getPackageName().contentEquals(String.valueOf(e.getPackageName())) && "android.widget.TextView".contentEquals(String.valueOf(e.getClassName()))) return; // our own Notice: the app below is still in front
+        if (voice != null) voice.event(e);
         String before = lastWindow;
         lastWindow = String.valueOf(e.getPackageName());
         // only the Amazon home screen itself; its settings menu lives in the same package and must stay usable.
@@ -99,7 +108,7 @@ public class HomeService extends AccessibilityService {
         long now = System.currentTimeMillis();
         amazonHome = HomeFix.amazonHome(lastWindow, String.valueOf(e.getClassName()));
         store = HomeFix.inStore(lastWindow, store, now < storeUntil);
-        if (HomeFix.bounce(lastWindow, String.valueOf(e.getClassName()), store, now < allowAmazonUntil))
+        if (HomeFix.bounce(lastWindow, String.valueOf(e.getClassName()), store, now < allowAmazonUntil || voice != null && android.os.SystemClock.elapsedRealtime() < voice.quiet))
             goHome(this, !before.startsWith("com.amazon.tv.")); // out of Amazon's own menus: keep the page; from anywhere else only a Home press leads here
     }
 
@@ -119,13 +128,24 @@ public class HomeService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         running = true;
+        if (kitchen == null) kitchen = new KitchenTimer(this); // Fire OS may connect the same instance twice
+        if (voice == null) voice = new VoiceKey(this);
+        if (house == null) house = new HouseNotice(this);
         inst = this;
+        kitchen.tick();
         sleepAt = getSharedPreferences("ui", MODE_PRIVATE).getLong("sleepAt", 0);
         if (sleepAt > System.currentTimeMillis()) arm(); else if (sleepAt != 0) cancelSleep(this); // an expired timer is ignored
     }
 
     @Override
-    public void onDestroy() { running = false; inst = null; super.onDestroy(); }
+    public void onDestroy() {
+        h.removeCallbacksAndMessages(null); // re-bound after every start: a sleep timer left here would still fire after it was switched off
+        if (kitchen != null) kitchen.close();
+        if (voice != null) voice.close();
+        if (house != null) house.close();
+        if (inst == this) { running = false; inst = null; }
+        super.onDestroy();
+    }
 
     /** Re-enables this service if Fire OS has not bound it (it drops it on app updates). Needs WRITE_SECURE_SETTINGS (adb, once). */
     static void ensureEnabled(Context c) { ensureEnabled(c, !running); }
