@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 import karaoke  # next to this file
+import party  # next to this file
 import playlog  # next to this file
 
 ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -60,6 +61,7 @@ class Api:
         self.takt, self.songs, self.voice, self.stories, self.settings = takt, {}, voice, stories, settings  # settings: (list, save)
         self.quotes = quotes  # quotes.Quotes, answers /api/zitat
         self.home = home  # homeassistant.Home, answers /api/zuhause
+        self.party, self.names = party.Party(), {}
 
     def ask(self, path, authorization, timeout=10):
         """GET at Jellyfin with the caller's own sign-in -> (200, answer), (refusal code, None) or (503, None) when unreachable."""
@@ -93,10 +95,12 @@ class Api:
         with self.lock:
             if len(self.users) >= 256:
                 self.users.clear()
+                self.names.clear()
             self.users[key] = (now + 60, who)
+            self.names[me["Id"]] = str(me.get("Name") or "")[:40]
         return who
 
-    def answer(self, method, target, authorization, body=b""):
+    def answer(self, method, target, authorization, body=b"", peer=""):
         """-> (code, JSON object), (200, path of an audio file) or (200, (type, bytes))."""
         path, _, query = target.partition("?")
         who = self.user(authorization)
@@ -117,6 +121,8 @@ class Api:
             return self.quote(uid, q, authorization)
         if parts[:1] == ["zuhause"] and self.home:
             return self.home.answer(method, parts[1:], q, body, uid, admin, (re.search(r'\bDeviceId="([^"]{1,200})"', authorization) or ("", ""))[1])
+        if parts[:1] == ["party"]:
+            return self.party.answer(method, parts[1:], uid, self.names.get(uid) or "Gast", body, lambda: self.visible(uid, authorization), peer)
         if parts == ["einstellungen"] and self.settings:
             return self.switches(method, admin, body)
         if method == "GET" and parts in (["takt"], ["lauf"]):
@@ -299,7 +305,7 @@ class Api:
             n = h.headers.get("Content-Length") or "0"
             body = h.rfile.read(min(int(n), 160000 if h.path == "/api/geschichten/antwort" else 4096) if n.isdigit() else 0)
         try:
-            code, out = self.answer(method, h.path, h.headers.get("Authorization"), body)
+            code, out = self.answer(method, h.path, h.headers.get("Authorization"), body, h.client_address[0])
         except Exception as e:  # never the details to the outside
             code, out = 500, {"text": f"Fehler ({type(e).__name__})"}
         if isinstance(out, str):
@@ -367,6 +373,7 @@ def stream(h, path):
 
 def self_check():
     import io
+    party.self_check()
     me = {'MediaBrowser Token="a"': {"Id": "a" * 32}, 'MediaBrowser Token="boss"': {"Id": "b" * 32, "Policy": {"IsAdministrator": True}}}
     seen, down, ticks = [], [], [10 ** 9]
 
@@ -413,6 +420,27 @@ def self_check():
             assert api.reports["platz"].get()["filme"] == []
             assert api.answer("POST", "/api/karaoke/" + "c" * 32, a) == (200, {"status": "wartet"}) and any("/Items/" + "c" * 32 in u for u in seen)
             assert api.answer("GET", "/api/karaoke/" + "c" * 32 + ".m4a", a)[0] == 404 and api.answer("GET", "/api/karaoke/../x", a)[0] == 404
+            # two accounts at a party: the name and what each may see come from Jellyfin, whatever the app writes
+            both, mine, lists = "1" * 32, "2" * 32, []
+            me[a]["Name"], me[boss]["Name"] = "Gast", "Chefin"
+            api.users.clear()
+            def library(req, timeout):
+                auth = req.get_header("Authorization")
+                if "/Items?" not in req.full_url:
+                    return opener(req, timeout)
+                lists.append(req.full_url)
+                return io.BytesIO(json.dumps({"Items": [{"Id": both}] + [{"Id": mine}] * (auth == boss)}).encode())
+            api.opener = library
+            fest = lambda auth, what, d: api.answer("POST", "/api/party" + what, auth, json.dumps(d).encode())  # noqa: E731
+            assert api.answer("GET", "/api/party", None)[0] == fest(None, "", {"an": True})[0] == 401
+            nr = fest(boss, "", {"an": True, "von": "Falsch"})[1]["nr"]
+            assert api.answer("GET", "/api/party", a)[1] == {"partys": [{"nr": nr, "von": "Chefin"}]}
+            assert fest(a, "/lied", {"nr": nr, "id": mine, "uid": "b" * 32})[0] == 403 and fest(a, "/lied", {"nr": nr, "id": both})[0] == 200
+            assert fest(a, "/stand", {"nr": nr, "bis": 0, "offen": []})[0] == 410
+            assert fest(boss, "/stand", {"nr": nr, "bis": 0, "offen": []})[1] == {"neu": [{"nr": 1, "id": both, "von": "Gast"}]}
+            assert len(lists) == 2 and not any("Ids=" in u for u in lists)
+            api.opener = opener
+            api.songs.clear()
             class FakeVoice:
                 def status(self): return {"bereit": True}
                 def say(self, uid, text): return 200, [uid, text]
