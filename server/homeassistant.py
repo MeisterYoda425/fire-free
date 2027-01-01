@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 ADDRESS = re.compile(r"https?://([A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?|\[[0-9A-Fa-f:]+\])(?::(\d{1,5}))?", re.A)
 TOKEN = re.compile(r"[\w.\-]{20,1000}", re.A)
@@ -428,13 +429,15 @@ class Home:
             req = urllib.request.Request(access[0] + path, data=None if body is None else json.dumps(body).encode(), method=method, headers=head)
             with OPENER.open(req, timeout=timeout) as r:
                 data = r.read(limit + 1)
+                if r.headers.get("Content-Encoding") == "gzip":  # Home Assistant packs its playlists without being asked
+                    data = zlib.decompressobj(31).decompress(data, limit + 1)
                 if raw and len(data) > limit:
                     raise Down("Das Kamerabild ist zu groß.")
                 return (r.headers.get_content_type(), data) if raw else None
         except urllib.error.HTTPError as e:
             e.close()
             raise Down(f"Home Assistant hat das abgelehnt ({int(e.code)}).") from None
-        except (OSError, ValueError, http.client.HTTPException):
+        except (OSError, ValueError, http.client.HTTPException, zlib.error):
             raise Down("Home Assistant antwortet gerade nicht.") from None
         finally:
             slots.release()
@@ -537,8 +540,6 @@ class Home:
         begun = time.time()
         try:
             data = self.rest("GET", path + ("?" + urllib.parse.urlencode(wait) if wait and text else ""), raw=True, slots=self.eyes, timeout=25 if text else 10, limit=MAX_PART)[1]
-            if file.startswith("master") and not data.strip():  # Home Assistant leaves it empty at times; the video itself is there
-                data = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nplaylist.m3u8\n"
             if text and not own_files_only(data):
                 raise Down(f"Die Kamera liefert kein Video ({len(data)} Byte, {shape(data)}).")
         except Down as e:

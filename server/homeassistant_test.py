@@ -1,5 +1,6 @@
 """Self check of homeassistant.py against a small imitation of Home Assistant (REST and WebSocket) on 127.0.0.1."""
 import base64
+import gzip
 import hashlib
 import http.server
 import json
@@ -81,6 +82,8 @@ class Fake:
                 if path.startswith("/api/hls/"):
                     name = path.removeprefix(f"/api/hls/{HLS}/")
                     data = fake.video.get(name)
+                    if data and name.endswith(".m3u8"):  # as the real one does, asked or not
+                        return self.out(200, gzip.compress(data), "application/vnd.apple.mpegurl", **{"Content-Encoding": "gzip"})
                     return self.out(200 if data else 404, data or b"", "video/iso.segment")
                 if fake.slow:
                     fake.slow.wait(5)
@@ -451,9 +454,6 @@ def cameras(home, fake, S, A, logs, td):
     assert code == 200 and v["art"] == "video" and v["liste"] == f"/api/zuhause/live/{v['nr']}/master_playlist.m3u8" and v["sekunden"] == 600
     part = lambda name, uid=chef, nr=None, **q: get(f"live/{nr or v['nr']}/{name}", uid, **q)
     assert part("master_playlist.m3u8")[1][0] == "application/vnd.apple.mpegurl" and b"init.mp4" in part("playlist.m3u8", _HLS_msn=7, _HLS_part=1, token="x")[1][1] and fake.got[-1][1] == "_HLS_msn=7&_HLS_part=1"
-    full, fake.video["master_playlist.m3u8"] = fake.video["master_playlist.m3u8"], b"\n"
-    assert part("master_playlist.m3u8")[1][1].endswith(b"\nplaylist.m3u8\n")  # an empty main list: we write it
-    fake.video["master_playlist.m3u8"] = full
     assert H.shape(b"#EXTM3U\n#EXT-X-KEY:URI=\"http://a.b/c\"\nhttp://10.0.0.9/abcdefabcdefabcdef\n") == "#EXTM3U #EXT-X-KEY http://x.x.x.x/x"
     assert part("init.mp4") == (200, ("video/mp4", b"ftyp")) and part("segment/6.m4s")[1][1] == b"m" * 1000 and part("segment/7.0.m4s")[0] == 200 and part("segment/9.m4s")[0] == 503
     n = len(fake.got)
