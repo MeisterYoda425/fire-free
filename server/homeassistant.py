@@ -537,8 +537,10 @@ class Home:
         begun = time.time()
         try:
             data = self.rest("GET", path + ("?" + urllib.parse.urlencode(wait) if wait and text else ""), raw=True, slots=self.eyes, timeout=25 if text else 10, limit=MAX_PART)[1]
+            if file.startswith("master") and not data.strip():  # Home Assistant leaves it empty at times; the video itself is there
+                data = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nplaylist.m3u8\n"
             if text and not own_files_only(data):
-                raise Down("Die Kamera liefert kein Video.")
+                raise Down(f"Die Kamera liefert kein Video ({len(data)} Byte, {shape(data)}).")
         except Down as e:
             if not v.get("klage"):  # once per picture, without the camera's name
                 v["klage"] = True
@@ -1228,6 +1230,17 @@ class Home:
 
 def amount(n, one, many):
     return f"{n} {one if n == 1 else many}"
+
+
+def shape(playlist):
+    """The kind of lines in a playlist for the log: no names, no numbers, no addresses."""
+    kinds = []
+    for line in playlist[:4000].decode("utf-8", "replace").splitlines():
+        m = re.match(r"#EXT[A-Z0-9-]*", line)
+        kind = m[0] if m else "leer" if not line.strip() else re.sub(r"[A-Za-z]{13,}|\w*\d\w*", "x", line.strip())[:30]
+        if kind not in kinds:
+            kinds.append(kind)
+    return " ".join(kinds[:8]) or "leer"
 
 
 def own_files_only(playlist):

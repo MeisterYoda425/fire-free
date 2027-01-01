@@ -171,6 +171,8 @@ class Api:
         elif what == "liste":
             art = q.get("art")
             out = playlog.liste(uid, num("vor", 0, 1 << 62) if "vor" in q else 0, art if art in playlog.KINDS else None, num("limit", 100, 200))
+        elif what == "gesamt":
+            out = playlog.gesamt(uid)
         elif what == "monat":
             try:
                 out = playlog.monat(uid, q.get("monat") or time.strftime("%Y-%m"))
@@ -412,6 +414,7 @@ def self_check():
             assert api.answer("GET", "/api/verlauf/meist", a)[1]["aktiv"] is True and api.answer("GET", "/api/verlauf/meist", boss)[1]["aktiv"] is False
             assert [t["name"] for t in api.answer("GET", "/api/verlauf/liste?art=Audio&vor=x", a)[1]["titel"]] == ["Meins"]
             assert api.answer("GET", f"/api/verlauf/liste?userId={'a' * 32}", boss)[1] == {"titel": [], "aktiv": False}
+            assert api.answer("GET", "/api/verlauf/gesamt", a)[1]["arten"] and api.answer("GET", f"/api/verlauf/gesamt?userId={'a' * 32}", boss)[1] == {"arten": {}, "tage": {}, "aktiv": False}
             for length in (0, None, 10 ** 11):
                 ticks[0] = length
                 assert api.answer("POST", "/api/karaoke/" + "c" * 32, a)[0] == 413, length

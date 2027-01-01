@@ -188,18 +188,28 @@ def liste(user, vor=0, art=None, limit=100):
             + (" AND id<?" if vor else "") + " ORDER BY plays.id DESC LIMIT ?", (*args, *([vor] if vor else []), limit))]}
 
 
+def _sums(where, args):
+    """Seconds, plays and skips per kind, seconds per day."""
+    with db() as con:
+        return {"arten": {r[0]: {"sekunden": int(r[1]), "wiedergaben": r[2], "uebersprungen": r[3]}
+                          for r in con.execute("SELECT kind, total(heard), count(*), total(skipped) FROM plays WHERE " + where + " GROUP BY kind", args)},
+                "tage": {r[0]: int(r[1]) for r in con.execute("SELECT date(start,'unixepoch','localtime'), total(heard) FROM plays WHERE " + where + " GROUP BY 1 ORDER BY 1", args)}}
+
+
+def gesamt(user):
+    """Since the log was switched on."""
+    return _sums(*_filter(user))
+
+
 def monat(user, month):
     """month "YYYY-MM"; ValueError when it is none."""
     first = datetime.datetime.strptime(month, "%Y-%m").date()
     nxt = (first + datetime.timedelta(32)).replace(day=1)
     where, args = _filter(user, _ts(first), _ts(nxt))
     with db() as con:
-        arten = {r[0]: {"sekunden": int(r[1]), "wiedergaben": r[2], "uebersprungen": r[3]}
-                 for r in con.execute("SELECT kind, total(heard), count(*), total(skipped) FROM plays WHERE " + where + " GROUP BY kind", args)}
-        tage = {r[0]: int(r[1]) for r in con.execute("SELECT date(start,'unixepoch','localtime'), total(heard) FROM plays WHERE " + where + " GROUP BY 1 ORDER BY 1", args)}
         kuenstler = [{"name": r[0], "sekunden": int(r[1])} for r in con.execute(
             "SELECT artist, total(heard) FROM plays WHERE " + where + " AND kind='Audio' AND artist<>'' GROUP BY artist ORDER BY 2 DESC LIMIT 10", args)]
-    return {"monat": month, "arten": arten, "tage": tage, "kuenstler": kuenstler, "titel": _top(where, args, 10)}
+    return {"monat": month, **_sums(where, args), "kuenstler": kuenstler, "titel": _top(where, args, 10)}
 
 
 def self_check():
@@ -259,6 +269,8 @@ def self_check():
             assert z["abends"]["sekunden"] > 100 and z["morgens"]["titel"] == []
             m = monat("u", "2026-03")
             assert m["arten"]["Audio"]["uebersprungen"] == 3 and m["kuenstler"][0]["name"] == "K" and list(m["tage"]) == ["2026-03-10"]
+            g = gesamt("u")
+            assert (g["arten"], g["tage"]) == (m["arten"], m["tage"]) and gesamt("nobody") == {"arten": {}, "tage": {}} and g["tage"] != gesamt("other")["tage"]
             assert vor_einem_jahr("u", datetime.date(2027, 3, 10))["titel"][0]["id"] == "a"
             assert vor_einem_jahr("u", datetime.date(2028, 2, 29))["datum"] == "2027-02-28"
             n = len(rows())
