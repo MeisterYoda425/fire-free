@@ -2050,7 +2050,12 @@ VOICE = voice.Voice(lambda: os.path.join(HOME, "stimme"), voice_problem, log, vo
                     lambda: STORIES.texts() if ffconfig.CUR.on("dj_geschichten") else [], lambda: (ffmpeg_args() or [None, "ffmpeg"])[1])
 STORIES.spoken = VOICE.has
 TAKT = beats.Takt(takt_command, takt_env, takt_songs, takt_problem, takt_busy, log)
-HOUSE = homeassistant.Home(HOME, log, api, lambda key: saved_config().on(key), load_json, save_json)
+def turn_switch(key, v):
+    """A switch set from an app, with the same checks as on the status page."""
+    return do_settings({"aktion": "funktion", "id": key, "wert": v})[:2]
+
+
+HOUSE = homeassistant.Home(HOME, log, api, lambda key: saved_config().on(key), load_json, save_json, turn_switch)
 QUOTES = quotes.Quotes(os.path.join(HOME, "zitate.db"), log)
 APP = appapi.Api(lambda: URL, words_item_path,
                  {"platz": appapi.Report(lambda: platz.build(api), log),
@@ -3526,7 +3531,7 @@ def settings_checks(post):
         code, j = S({"aktion": "gemini_schluessel", "wert": probe})
         assert code == 200 and gemini_key() == probe and stories_view()["schluessel"] and probe not in json.dumps([j, status_snapshot()]) and probe not in scrub("Fehler " + probe)
         assert S({"aktion": "gemini_schluessel", "wert": ""})[0] == 200 and gemini_key() == "" and not os.path.exists(GEMINI_FILE)
-        g["HOUSE"], old_house = homeassistant.Home(home, log, api, lambda key: saved_config().on(key), load_json, save_json), HOUSE
+        g["HOUSE"], old_house = homeassistant.Home(home, log, api, lambda key: saved_config().on(key), load_json, save_json, turn_switch), HOUSE
         try:
             probe = "eyJhbGciOiJIUzI1NiJ9.nur-ein-test.0123456789"
             access = {"aktion": "ha_zugang", "wert": {"adresse": "http://127.0.0.1:9", "schluessel": probe}}
@@ -3534,6 +3539,7 @@ def settings_checks(post):
             code, j = S(access)
             assert code == 200 and HOUSE.view()["schluessel"] and not any(x in json.dumps([j, status_snapshot()]) for x in (probe, "127.0.0.1:9")) and probe not in scrub("Fehler " + probe)
             assert probe not in "".join(map(str, [*EVENTS, *ERRORS])) and S({"aktion": "ha_loeschen"})[0] == 200 and not HOUSE.view()["schluessel"]
+            assert turn_switch("ha_filmlicht", "an")[0] == 200 and HOUSE.on("ha_filmlicht") and HOUSE.turn("ha_filmlicht", "aus")[0] == 200 and not HOUSE.on("ha_filmlicht")
         finally:
             g["HOUSE"] = old_house
         assert S({"aktion": "geschichten_grenze", "wert": "501"})[0] == 400 and S({"aktion": "geschichten_grenze", "wert": "25"})[0] == 200 and STORIES.limit() == 25

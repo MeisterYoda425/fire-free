@@ -328,6 +328,7 @@ def run():
         film(home, fake, on, sessions, S, load)
         music(home, fake, on, sessions, S, load)
         night(home, fake, on, sessions, S, A)
+        film_app(home, fake, on, sessions, S, load)
         gate(home, fake, on, sessions, S, A)
 
         # the line breaks and comes back; switched off means off
@@ -574,6 +575,146 @@ def film(home, fake, on, sessions, S, load):
     tick(), tick()
     sessions[:] = []
     assert tick(3 * 3600) == 0 and lamp() == 10 and not home.running, "alter Stand: nachts geht kein Licht an"
+
+
+def film_app(home, fake, on, sessions, S, load):
+    """GET/POST /api/zuhause/filmlicht, and a change in the middle of a film."""
+    now, kid = [time.time() + 90000], "b" * 32
+
+    def P(device="tv", uid="a" * 32, admin=True, **d):
+        return home.answer("POST", ["filmlicht"], {}, json.dumps(d).encode(), uid, admin, device)
+
+    def G(device="tv", uid="a" * 32, admin=True):
+        return home.answer("GET", ["filmlicht"], {}, b"", uid, admin, device)
+    lamp = lambda e="light.sofa": H.level(fake.states[e])  # noqa: E731
+
+    def tick(seconds=3):
+        now[0] += seconds
+        n = len(fake.calls)
+        home.film_tick(now[0])
+        for c in fake.calls[n:]:
+            if fake.mode != "taub":
+                until(lambda e=c[1]["entity_id"]: H.level(home.states[e]) == H.level(fake.states[e]))
+        return [(c[1]["entity_id"], c[1].get("brightness_pct", 0)) for c in fake.calls[n:]]
+
+    def user(e, value, **a):
+        fake.set(e, value, **a)
+        until(lambda: H.level(home.states[e]) == H.level(fake.states[e]))
+    fake.mode, home.running, sessions[:] = "", None, []
+    for e in [e for e, p in home.devices.items() if p.get("film")]:
+        S("ha_film", e, "aus")
+    for e in ("light.sofa", "light.flur"):
+        S("ha_geraet", e, "an")
+    home.film, home.turn = {"geraet": "", "hell": 10, "pause": 40}, lambda k, v: ((on.add if v == "an" else on.discard)(k), (200, v))[1]
+    on.discard("ha_filmlicht")
+    home.users = []
+    assert G(uid=kid, admin=False)[0] == P(uid=kid, admin=False, an=True)[0] == 403
+    S("ha_nutzer", kid, "an")
+    v = G(uid=kid, admin=False)[1]
+    assert (v["an"], v["geraet"], v["hier"], v["hell"], v["pause"], v["geraete"]) == (False, "", False, 10, 40, []) and not any(d["an"] for d in v["lampen"])
+    assert {d["id"] for d in v["lampen"]} <= set(home.devices) and all(H.filmable(d["id"], home.shown(d["id"])["heikel"]) for d in v["lampen"]) and set(v["lampen"][0]) == {"id", "name", "raum", "erreichbar", "an"}
+    assert G("handy")[1]["geraete"] == [{"id": "tv", "name": "Fernseher · Fire Free Player"}] and G()[1]["geraete"] == []
+    free = next(e for e in home.states if e not in home.devices)
+    assert P(lampe=free, dabei=True) == P(lampe="light.gibtsnicht", dabei=True) == (404, {"text": "Dieses Gerät ist nicht freigegeben."})
+    fake.states["switch.hoftor9"] = home.states["switch.hoftor9"] = state("switch.hoftor9", "off", friendly_name="Hoftor")
+    home.devices["switch.hoftor9"] = {}
+    assert P(lampe="switch.hoftor9", dabei=True)[0] == 400 and "switch.hoftor9" not in {d["id"] for d in G()[1]["lampen"]}
+    before = json.dumps([home.film, home.devices])
+    for bad in ({}, {"x": 1}, {"an": 1}, {"an": "an"}, {"lampe": "light.sofa"}, {"dabei": True}, {"lampe": ["light.sofa"], "dabei": True}, {"hell": True}, {"hell": 101}, {"pause": -1}, {"hell": "5"}, {"geraet": "fremd"}, {"geraet": 5}, {"geraet": []}, {"lampe": "light.sofa", "dabei": True, "hell": 999}):
+        assert P(**bad)[0] in (400, 404), bad
+    assert home.answer("POST", ["filmlicht"], {}, b"[1]", "a" * 32, True, "tv")[0] == home.answer("POST", ["filmlicht"], {}, b"{", "a" * 32, True, "tv")[0] == 400
+    assert P(an=True)[0] == 409 and json.dumps([home.film, home.devices]) == before and "ha_filmlicht" not in on
+    code, v = P(uid=kid, admin=False, an=True, geraet="")
+    assert code == 200 and v["an"] and v["hier"] and home.film["geraet"] == "tv" and "geraete" not in v
+    assert G("handy", kid, False)[1]["geraete"] == [{"id": "tv", "name": "Fernseher · Fire Free Player"}] and not G("handy")[1]["hier"]
+    assert P("handy", geraet="")[1]["hier"] and home.film["geraet"] == "handy" and P("handy", geraet="tv")[1]["geraet"] == "tv"
+    assert P(lampe="light.sofa", dabei=True)[1]["text"] == "Gespeichert." and [d["id"] for d in G()[1]["lampen"] if d["an"]] == ["light.sofa"]
+    assert [r["id"] for r in home.listing()[2]["geraete"] if r["film"]] == ["light.sofa"] and load(home.choice_file, {})["film"] == home.film
+    assert (P(hell=60)[1]["pause"], P(pause=30)[1]["hell"], P(hell=10)[1]["pause"], P(pause=40)[1]["hell"]) == (60, 30, 30, 10)
+
+    user("light.sofa", "on", brightness=204)
+    user("light.flur", "on")
+    sessions[:] = [{"DeviceId": "tv", "NowPlayingItem": {"Type": "Movie", "Id": "1"}, "PlayState": {}}]
+    assert tick() == [("light.sofa", 10)] and tick() == []
+    P(hell=30)
+    assert tick() == [("light.sofa", 30)]  # at once
+    assert tick() == []
+    P(pause=50)
+    assert tick() == [], "Regler Pause ändert den laufenden Film nicht"
+    P(lampe="light.flur", dabei=True)
+    assert tick() == [("light.flur", 0)] and tick() == []
+    P(lampe="light.sofa", dabei=False)
+    assert tick() == [("light.sofa", 80)] and tick() == [] and set(home.running["lampen"]) == {"light.flur"}, "abgewählt: wie vorher"
+    P(lampe="light.sofa", dabei=True)
+    assert tick() == [("light.sofa", 30)] and tick() == []
+
+    fake.mode = "taub"  # two changes in one fade: late reports of the first way are nobody's hand
+    P(hell=70)
+    assert tick() == [("light.sofa", 70)]
+    P(hell=5)
+    assert tick(1) == [("light.sofa", 5)]
+    user("light.sofa", "on", brightness=round(70 * 2.55))
+    assert tick(1) == [] and "light.sofa" in home.running["lampen"]
+    user("light.sofa", "on", brightness=round(5 * 2.55))
+    assert tick(1) == [] and tick(9) == [] and home.running["lampen"]["light.sofa"]["da"]
+    P(hell=70)
+    assert tick() == [("light.sofa", 70)]
+    user("light.sofa", "on", brightness=round(40 * 2.55))  # on its way, just where the slider goes next
+    P(hell=40)
+    assert tick(1) == [("light.sofa", 40)], "sonst läuft sie weiter bis 70"
+    user("light.sofa", "on", brightness=round(40 * 2.55))
+    tick(9)
+    for v in (5, 30, 50):  # three in a row, and the lamp tells of the first one late
+        P(hell=v)
+        assert tick(1) == [("light.sofa", v)]
+    user("light.sofa", "on", brightness=round(5 * 2.55))
+    tick(1)
+    assert "light.sofa" in home.running["lampen"], "der eigene Weg ist keine fremde Hand"
+    user("light.sofa", "on", brightness=round(50 * 2.55))
+    tick(9), tick(9)
+    P(hell=10)
+    tick()
+    user("light.sofa", "on", brightness=26)  # says "there" at once, really it is still on its way
+    tick(4)
+    P(hell=20)
+    tick(1)
+    user("light.sofa", "on", brightness=round(35 * 2.55))
+    tick(1)
+    assert "light.sofa" in home.running["lampen"]
+    user("light.sofa", "on", brightness=51)
+    tick(9), tick(9)
+    fake.mode = ""
+
+    user("light.sofa", "on", brightness=128)  # by hand: no slider brings it back into the film
+    tick()
+    P(hell=15)
+    assert tick() == [] and "light.sofa" not in home.running["lampen"]
+    home.running["lampen"].clear()  # as "Gute Nacht" does
+    P(hell=25)
+    assert tick() == []
+    sessions[:] = []
+    tick(20), tick(), tick()
+    assert not home.running and lamp() == 50
+
+    user("light.sofa", "on", brightness=204)  # a run from before this version goes on
+    P(lampe="light.flur", dabei=False)
+    sessions[:] = [{"DeviceId": "tv", "NowPlayingItem": {"Type": "Movie", "Id": "1"}, "PlayState": {}}]
+    home.running = {"phase": "film", "zuletzt": now[0], "gesichert": now[0], "film": "1", "seit": now[0], "lampen": {"light.sofa": {"vorher": 90, "dimmbar": True, "von": 90, "ziel": 80, "da": True, "mal": 1, "um": 0}}}
+    assert tick() == []
+    P(an=False)
+    assert tick() == [("light.sofa", 90)] and "ha_filmlicht" not in on
+    tick(9), tick()
+    assert not home.running
+    sessions[:] = ["weg"]
+    assert G("handy")[0] == 200
+    home.turn = None
+    assert P(an=True)[0] == 409
+    home.stir.clear()
+    P(hell=12)
+    assert home.stir.is_set()
+    del home.devices["switch.hoftor9"]
+    S("ha_film_werte", None, {"geraet": "tv", "hell": 10, "pause": 40})
+    on.add("ha_filmlicht")
 
 
 def music(home, fake, on, sessions, S, load):
