@@ -179,6 +179,15 @@ def vor_einem_jahr(user, today, limit=50):
     return {"datum": day.isoformat(), "titel": _top(*_filter(user, _ts(day), _ts(day + datetime.timedelta(1))), limit)}
 
 
+def liste(user, vor=0, art=None, limit=100):
+    """The single plays, newest first; `vor`: only those before this number (the last one of the page before)."""
+    where, args = _filter(user, kind=art)
+    with db() as con:
+        return {"titel": [dict(r) for r in con.execute(
+            "SELECT id nr, item id, kind art, name, artist kuenstler, start wann, CAST(heard AS INTEGER) sekunden, skipped uebersprungen FROM plays WHERE " + where
+            + (" AND id<?" if vor else "") + " ORDER BY plays.id DESC LIMIT ?", (*args, *([vor] if vor else []), limit))]}
+
+
 def monat(user, month):
     """month "YYYY-MM"; ValueError when it is none."""
     first = datetime.datetime.strptime(month, "%Y-%m").date()
@@ -242,6 +251,10 @@ def self_check():
             assert [x["id"] for x in meist("u", t + 3000)["titel"]] == ["a", "b", "c"] and meist("other", t + 3000)["titel"][0]["id"] == "x"
             assert meist("u", t + 3000, art="Movie")["titel"] == [] and meist("nobody", t + 3000)["titel"] == []
             assert [(x["id"], x["uebersprungen"]) for x in uebersprungen("u", t + 3000)["titel"]] == [("a", 3)]
+            l = liste("u", limit=3)["titel"]
+            assert [x["id"] for x in l] == ["c", "a", "c"] and l[0]["nr"] > l[1]["nr"] and l[1]["uebersprungen"] == 1 and abs(l[0]["wann"] - t - 1005) < 2, l
+            assert [x["id"] for x in liste("u", l[-1]["nr"])["titel"]] == ["a", "b", "a", "a"] and liste("u", 1)["titel"] == []
+            assert liste("u", art="Movie")["titel"] == liste("nobody")["titel"] == [] and [x["id"] for x in liste("other")["titel"]] == ["x"]
             z = tageszeit("u", t + 3000)["zeiten"]
             assert z["abends"]["sekunden"] > 100 and z["morgens"]["titel"] == []
             m = monat("u", "2026-03")
