@@ -85,6 +85,8 @@ final class Unfold extends LinearLayout {
         measure(MeasureSpec.makeMeasureSpec(pw, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(ph, MeasureSpec.EXACTLY));
         int px = Math.round(left ? x - info : x), py = Math.round(card.getTop() - h * (Geom.ZOOM - 1) / 2);
         items.getOverlay().add(this);
+        int wide = Math.round(w * (1 + (Geom.ZOOM - 1) / 2)) + info; // picture and panel
+        captions(card, left ? w - wide : 0, wide);
         if (getParent() instanceof ViewGroup) ((ViewGroup) getParent()).setClipChildren(false); // the enlarged height sticks out of the row
         layout(px, py, px + pw, py + ph);
         ((Look.Ring) card.frame.getForeground()).on(false);
@@ -115,6 +117,15 @@ final class Unfold extends LinearLayout {
         for (int i = rows.length - 1; i > 0; i--) { body.measure(spec, any); if (body.getMeasuredHeight() <= ph) return; rows[i].setVisibility(GONE); }
     }
 
+    /** The lines under the picture take the unfolded width: set once per open and close, without a layout pass of the row. */
+    private static void captions(Tile card, int x, int width) {
+        for (int i = 1; i < card.getChildCount(); i++) {
+            View t = card.getChildAt(i);
+            t.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(t.getHeight(), MeasureSpec.EXACTLY));
+            t.layout(x, t.getTop(), x + width, t.getBottom());
+        }
+    }
+
     private void step(float v) {
         f = v;
         body.setAlpha(Math.max(0f, (v - .45f) / .55f));
@@ -134,6 +145,7 @@ final class Unfold extends LinearLayout {
         if (anim != null) anim.cancel();
         anim = null;
         items.getOverlay().remove(this);
+        captions(card, 0, card.getWidth());
         if (card.isFocused()) ((Look.Ring) card.frame.getForeground()).on(true);
         for (int i = 0; i < items.getChildCount(); i++) {
             View n = items.getChildAt(i);

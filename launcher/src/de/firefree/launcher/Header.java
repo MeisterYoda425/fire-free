@@ -45,10 +45,11 @@ final class Header extends FrameLayout {
         super(act);
         a = act;
         setClipChildren(false);
+        forceHasOverlappingRendering(false); // fades with the first press: no layer of its own for that
         FrameLayout bar = new FrameLayout(act);
         bar.setClipChildren(false);
         LayoutParams bl = new LayoutParams(-1, Look.u(Look.BAR), Gravity.TOP);
-        bl.setMargins(Look.u(Look.EDGE), Look.u(Look.BAR_TOP), Look.u(Look.EDGE), Look.u(12));
+        bl.setMargins(Look.u(Look.EDGE), Look.u(Look.BAR_TOP), Look.u(Look.EDGE), Look.u(Look.S1H));
         addView(bar, bl);
         logo = new Logo(act, 20);
         LinearLayout left = new LinearLayout(act); // the rate stands here: on the right it ran into the tabs beside weather and clock
@@ -72,7 +73,7 @@ final class Header extends FrameLayout {
             int n = i;
             TextView t = Look.text(act, TABS[i], Look.T_BODY, Look.INK_TAB, Look.MEDIUM);
             t.setGravity(Gravity.CENTER);
-            t.setPadding(Look.u(16), 0, Look.u(16), 0);
+            t.setPadding(Look.u(Look.GAP), 0, Look.u(Look.GAP), 0);
             t.setFocusable(true);
             if (android.os.Build.VERSION.SDK_INT >= 26) t.setDefaultFocusHighlightEnabled(false);
             t.setOnFocusChangeListener((v, has) -> {
@@ -87,7 +88,7 @@ final class Header extends FrameLayout {
             });
             Press.click(t, 1f, 1f, () -> { removeCallbacks(rest); pendingWas = -1; cb.tab(n); });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, th);
-            if (i > 0) lp.leftMargin = Look.u(2);
+            if (i > 0) lp.leftMargin = Look.u(Look.NUDGE);
             pill.addView(t, lp);
         }
 
@@ -125,7 +126,7 @@ final class Header extends FrameLayout {
         v.setOnFocusChangeListener((x, has) -> paint());
         Press.click(v, 1f, .94f, act);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Look.u(Look.CTRL), Look.u(Look.CTRL));
-        lp.leftMargin = Look.u(16);
+        lp.leftMargin = Look.u(Look.GAP);
         into.addView(v, lp);
         return v;
     }

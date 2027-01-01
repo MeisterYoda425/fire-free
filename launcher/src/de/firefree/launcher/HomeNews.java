@@ -51,13 +51,16 @@ final class HomeNews {
     /** The picture of the camera, about `width` px wide, or null. Not on the main thread. */
     static Bitmap picture(Jf jf, long nr, int width) {
         try {
-            byte[] b = HomeNet.of(jf).picture(nr);
-            BitmapFactory.Options o = new BitmapFactory.Options();
-            o.inJustDecodeBounds = true;
-            BitmapFactory.decodeByteArray(b, 0, b.length, o);
-            o.inJustDecodeBounds = false;
-            for (o.inSampleSize = 1; o.outWidth / (o.inSampleSize * 2) >= width; ) o.inSampleSize *= 2;
-            return BitmapFactory.decodeByteArray(b, 0, b.length, o);
+            return decode(HomeNet.of(jf).picture(nr), width);
         } catch (Exception | OutOfMemoryError none) { return null; }
+    }
+
+    static Bitmap decode(byte[] b, int width) {
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(b, 0, b.length, o);
+        o.inJustDecodeBounds = false;
+        for (o.inSampleSize = 1; o.outWidth / (o.inSampleSize * 2) >= width; ) o.inSampleSize *= 2;
+        return BitmapFactory.decodeByteArray(b, 0, b.length, o);
     }
 }

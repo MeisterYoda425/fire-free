@@ -45,6 +45,9 @@ final class Tile extends LinearLayout {
         return this;
     }
 
+    /** A further line below the caption. */
+    void third(String s) { line(s, Look.T_CAPTION, Look.INK3, Look.REGULAR, 2); }
+
     private void line(String s, int size, int color, Typeface face, int gap) {
         if (s == null || s.isEmpty()) return;
         TextView t = Look.line(getContext(), s, size, color, face);
@@ -60,8 +63,8 @@ final class Tile extends LinearLayout {
             View v = new View(getContext());
             v.setBackground(Look.box(i == 0 ? Look.TRACK : Look.INK, 1.5f));
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(i == 0 ? w : Math.max(h, Math.min(w, Math.round(w * part))), h, Gravity.BOTTOM | Gravity.START);
-            lp.leftMargin = Look.u(10);
-            lp.bottomMargin = Look.u(8);
+            lp.leftMargin = Look.u(Look.S1H);
+            lp.bottomMargin = Look.u(Look.S1);
             frame.addView(v, lp);
         }
     }
@@ -71,10 +74,10 @@ final class Tile extends LinearLayout {
         TextView t = Look.text(getContext(), String.valueOf(n), Look.T_CAPTION, 0xFF000000, Look.BOLD);
         t.setGravity(Gravity.CENTER);
         t.setMinWidth(Look.u(20));
-        t.setPadding(Look.u(6), 0, Look.u(6), 0);
+        t.setPadding(Look.u(Look.S1), 0, Look.u(Look.S1), 0);
         t.setBackground(Look.box(Look.INK, 10));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, Look.u(20), Gravity.TOP | Gravity.END);
-        lp.setMargins(0, Look.u(6), Look.u(6), 0);
+        lp.setMargins(0, Look.u(Look.S1), Look.u(Look.S1), 0);
         frame.addView(t, lp);
     }
 

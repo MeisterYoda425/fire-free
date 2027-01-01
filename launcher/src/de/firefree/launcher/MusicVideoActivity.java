@@ -74,10 +74,10 @@ public class MusicVideoActivity extends Activity {
         caption.setOrientation(LinearLayout.VERTICAL);
         caption.setAlpha(0f);
         title = Look.line(this, "", Look.T_PAGE, Look.INK, Look.BOLD);
-        sub = Look.line(this, "", 16, Look.META, Look.REGULAR);
+        sub = Look.line(this, "", Look.T_LEAD, Look.META, Look.REGULAR);
         caption.addView(title, new LinearLayout.LayoutParams(-1, -2));
         LinearLayout.LayoutParams ls = new LinearLayout.LayoutParams(-1, -2);
-        ls.topMargin = Look.u(4);
+        ls.topMargin = Look.u(Look.S0);
         caption.addView(sub, ls);
         FrameLayout.LayoutParams lc = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.START);
         lc.setMargins(Look.u(Look.EDGE), 0, Look.u(Look.EDGE), Look.u(Look.EDGE));
@@ -85,8 +85,7 @@ public class MusicVideoActivity extends Activity {
         black = new View(this);
         black.setBackgroundColor(0xFF000000);
         root.addView(black, new FrameLayout.LayoutParams(-1, -1));
-        note = Look.text(this, "", 16, Look.INK2, Look.REGULAR);
-        note.setAlpha(0f);
+        note = Look.text(this, "Musikvideos laden …", Look.T_LEAD, Look.INK2, Look.REGULAR); // until the first picture
         root.addView(note, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
         setContentView(root);
         new Thread(() -> {
@@ -100,7 +99,7 @@ public class MusicVideoActivity extends Activity {
                 ui.post(() -> { deck = d; loaded = true; begin(); });
             } catch (Exception e) {
                 Log.w("FireFree", "musikvideo list: " + e);
-                ui.post(() -> end("Keine Verbindung zum Server"));
+                ui.post(() -> end("Server nicht erreichbar"));
             }
         }).start();
     }
@@ -159,6 +158,7 @@ public class MusicVideoActivity extends Activity {
                 if (what != MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START || x != player) return false;
                 ui.removeCallbacks(stall);
                 failures = 0;
+                fade(note, 0f, 300);
                 fade(black, 0f, 800);
                 volume(x, 0f, 1f, 900);
                 showCaption(it, CAPTION_MS);

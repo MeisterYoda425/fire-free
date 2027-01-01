@@ -822,7 +822,7 @@ def control_state(full=True):
     if not controls_on():
         return {"aktiv": False, "einrichten": True} if setup_open() else {"aktiv": False}
     return {"aktiv": True, "automatik": auto_on(), "angefordert": os.path.exists(RUN_NOW), "naechster": NEXT_PASS[0], "suchen": list(PASSES.items()),
-            "protokoll": log_tail() if full else [], "frei": freemusic.state() if full else [], "pausiert": mediafix.paused(), "fenster": os.environ.get("CONVERT_HOURS", "23-7"),
+            "protokoll": log_tail() if full else [], "frei": freemusic.state() if full else [], "pausiert": mediafix.paused(), "fenster": os.environ.get("CONVERT_HOURS") or mediafix.HOURS[0] or "23-7",
             "offen": mediafix.window_open(), "gesperrt": not full, "warteschlange": list(mediafix.QUEUE) if full else [],
             "titel": sorted(([i, n] for i, n in KNOWN_TITLES.items()), key=lambda t: t[1].lower()) if full else []}
 

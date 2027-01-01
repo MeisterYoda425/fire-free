@@ -41,6 +41,8 @@ final class Look {
     static final int ROW_TOP = 14, ROW_BOTTOM = 24; // air around the cards of a row: zoom and ring are never cut
     static final int HERO_TEXT_W = 432, HERO_BOTTOM = 31, LOGO_W = 360, LOGO_H = 110, LOGO_MIN = 56, PAGE_TOP = 84, PAGE_BODY = 136, PANEL_W = 240, DIALOG_W = 320, SET_W = 560;
     static final int T_PAGE = 30, T_HERO = 34, T_ROW = 20, T_BODY = 14, T_META = 13, T_CAPTION = 13;
+    static final int NUDGE = 2, S0 = 4, S1 = 8, S1H = 12, S3 = 24; // spacing grid (with GAP 16 and EDGE 48)
+    static final int T_LEAD = 16;
     static final float ZOOM = Geom.ZOOM;
     static final int ANCHOR = 130; // a focused row's title rests this far below the top
     static final int FOCUS_MS = 160, PAGE_MS = 200;

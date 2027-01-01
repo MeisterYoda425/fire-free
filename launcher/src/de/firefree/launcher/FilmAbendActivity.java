@@ -85,6 +85,10 @@ public class FilmAbendActivity extends Activity {
         refreshChips();
         enter(stageSetup);
         (time == Mood.ANY_TIME && mood == Mood.ANY_MOOD ? moodChips.get(Mood.ANY_MOOD) : moodChips.get(mood)).requestFocus();
+        load();
+    }
+
+    void load() {
         new Thread(() -> {
             try {
                 List<Jf.Item> all = jf.unwatchedMovies();
@@ -132,7 +136,7 @@ public class FilmAbendActivity extends Activity {
     /** Chips side by side, wrapping onto a second line when the row is full. */
     Flow chipRow(String[] names, List<View> into, boolean isTime) {
         Flow row = new Flow(this, Look.u(10), Look.u(10));
-        row.setPadding(0, Look.u(12), 0, 0);
+        row.setPadding(0, Look.u(Look.S1H), 0, 0);
         for (int i = 0; i < names.length; i++) {
             int n = i;
             View c = chip(names[i], () -> {
@@ -252,11 +256,18 @@ public class FilmAbendActivity extends Activity {
     void go() {
         prefs.edit().putInt("faTime", time).putInt("faMood", mood).apply();
         ui.removeCallbacks(goSoon); // OK pressed twice: one pick, not two in a row
-        if (pool == null) { if (!left) ui.postDelayed(goSoon, 300); return; } // the list is still loading
-        showPicks(false);
+        if (failed) { failed = false; pool = null; load(); } // the server may be back
+        if (pool == null) { // the list is still loading: say so, then pick
+            if (inCards) { note.setText("Lädt …"); note.setVisibility(View.VISIBLE); } else ((TextView) this.go).setText("Lädt …");
+            if (!left) ui.postDelayed(goSoon, 300);
+            return;
+        }
+        ((TextView) this.go).setText("Los");
+        showPicks(inCards);
     }
 
     void reshuffle() {
+        if (failed) { go(); return; }
         addRecent(shown); // what you have just seen comes last the next time
         showPicks(true);
     }
@@ -299,7 +310,7 @@ public class FilmAbendActivity extends Activity {
         if (it.stars > 0) parts.add(String.format(java.util.Locale.GERMANY, "★ %.1f", it.stars));
         Tile card = new Tile(this, Look.u(188), Look.u(282), Look.R_CARD).caption(it.name, android.text.TextUtils.join(" · ", parts));
         Img.into(card.image, Jf.poster(it, 720));
-        ((LinearLayout.LayoutParams) card.getLayoutParams()).setMargins(Look.u(16), 0, Look.u(16), 0);
+        ((LinearLayout.LayoutParams) card.getLayoutParams()).setMargins(Look.u(Look.GAP), 0, Look.u(Look.GAP), 0);
         card.setTag(it);
         card.setContentDescription(it.name);
         View.OnFocusChangeListener look = card.getOnFocusChangeListener();
@@ -400,6 +411,8 @@ public class FilmAbendActivity extends Activity {
     /** Back from the suggestions to the questions. */
     void backToSetup() {
         inCards = false;
+        ui.removeCallbacks(goSoon); // a pick still waiting must not bring the cards back
+        ((TextView) go).setText("Los");
         stopTrailer();
         focusedItem = null;
         back.animate().alpha(0f).setDuration(Look.PAGE_MS).start();

@@ -16,21 +16,26 @@ final class HomeLogic {
     private HomeLogic() {}
 
     /** A device as GET /api/zuhause gives it; NaN = no such value. */
-    static final class Dev {
-        String id = "", name = "", raum = "", art = "", zustand = "";
+    static final class Dev implements Cloneable {
+        String id = "", name = "", raum = "", art = "", zustand = "", klasse = ""; // klasse: Home Assistant's own word, "" = none
         boolean heikel, erreichbar = true, an;
         Set<String> akt = new HashSet<>();
         String einheit = "";
         double hell = Double.NaN, soll = Double.NaN, ist = Double.NaN, min = 5, max = 30, schritt = .5, pos = Double.NaN, wert = Double.NaN;
 
+        int farbe; // of a lamp, 0 = none
+
         boolean can(String a) { return akt.contains(a); }
+        Dev copy() { try { return (Dev) clone(); } catch (CloneNotSupportedException never) { throw new AssertionError(never); } }
     }
 
     /** One order for a device. */
     static final class Act {
         final String aktion;
         final double wert; // NaN = none
-        Act(String aktion, double wert) { this.aktion = aktion; this.wert = wert; }
+        final int farbe;   // 0 = none
+        Act(String aktion, double wert) { this.aktion = aktion; this.wert = wert; farbe = 0; }
+        Act(int farbe) { aktion = "farbe"; wert = Double.NaN; this.farbe = farbe; }
         @Override public String toString() { return aktion + (Double.isNaN(wert) ? "" : " " + num(wert)); }
     }
 
@@ -194,6 +199,7 @@ final class HomeLogic {
             case "an": case "aus": d.an = a.aktion.equals("an"); d.zustand = a.aktion; break;
             case "umschalten": d.an = !d.an; d.zustand = d.an ? "an" : "aus"; break;
             case "helligkeit": d.an = true; d.hell = a.wert; break;
+            case "farbe": d.an = true; d.farbe = a.farbe; break;
             case "soll": d.soll = a.wert; break;
             case "position": d.pos = a.wert; break;
             case "auf": if (!Double.isNaN(d.pos)) d.pos = 100; d.zustand = "öffnet"; d.an = true; break;

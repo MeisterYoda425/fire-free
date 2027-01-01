@@ -45,15 +45,18 @@ final class HomeNet {
     static final class State {
         boolean an, bereit, musiklicht;
         String fehler = "";
-        final List<HomeLogic.Dev> devs = new ArrayList<>();
+        final List<HomeLogic.Dev> devs = new ArrayList<>(), szenen = new ArrayList<>();
+        final List<HomePlan.Cam> kameras = new ArrayList<>(); // none with an older service
     }
 
     /** One short sentence for the user. */
     static String text(Exception e) { return e instanceof Refused ? e.getMessage() : "Der Dienst von Fire Free antwortet nicht."; }
 
-    State load() throws IOException {
+    State load() throws IOException { return read(new String(call("/api/zuhause", null, 8000, 2_000_000), "UTF-8")); }
+
+    static State read(String json) throws IOException {
         try {
-            JSONObject o = new JSONObject(new String(call("/api/zuhause", null, 8000, 2_000_000), "UTF-8"));
+            JSONObject o = new JSONObject(json);
             State s = new State();
             s.an = o.optBoolean("an");
             s.bereit = o.optBoolean("bereit");
@@ -73,41 +76,86 @@ final class HomeNet {
             for (int i = 0; l != null && i < l.length(); i++) {
                 JSONObject g = l.optJSONObject(i);
                 if (g == null || g.optString("id").isEmpty()) continue;
-                HomeLogic.Dev d = new HomeLogic.Dev();
-                d.id = g.optString("id");
-                d.name = g.optString("name", d.id);
-                d.raum = g.optString("raum");
-                d.art = g.optString("art");
-                d.zustand = g.optString("zustand");
-                d.heikel = g.optBoolean("heikel");
-                d.erreichbar = g.optBoolean("erreichbar", true);
-                d.an = g.optBoolean("an");
-                JSONArray a = g.optJSONArray("aktionen");
-                for (int k = 0; a != null && k < a.length(); k++) d.akt.add(a.optString(k));
-                d.hell = g.optDouble("helligkeit");
-                d.soll = g.optDouble("soll");
-                d.ist = g.optDouble("ist");
-                d.pos = g.optDouble("position");
-                d.wert = g.optDouble("wert");
-                d.einheit = g.optString("einheit");
-                d.min = g.optDouble("soll_min", 5);
-                d.max = g.optDouble("soll_max", 30);
-                d.schritt = g.optDouble("schritt", .5);
-                d.heikel |= HomeLogic.risky(d);
-                s.devs.add(d);
+                s.devs.add(dev(g));
+            }
+            l = o.optJSONArray("szenen");
+            for (int i = 0; l != null && i < l.length(); i++) {
+                JSONObject g = l.optJSONObject(i);
+                if (g == null || g.optString("id").isEmpty()) continue;
+                HomeLogic.Dev d = dev(g);
+                d.art = "szene";
+                d.akt.add("starten");
+                s.szenen.add(d);
+            }
+            l = o.optJSONArray("kameras");
+            for (int i = 0; l != null && i < l.length(); i++) {
+                JSONObject g = l.optJSONObject(i);
+                if (g == null || !CAMERA.matcher(g.optString("id")).matches()) continue;
+                HomePlan.Cam c = new HomePlan.Cam();
+                c.id = g.optString("id");
+                c.name = g.optString("name");
+                c.raum = g.optString("raum");
+                c.erreichbar = g.optBoolean("erreichbar", true);
+                s.kameras.add(c);
             }
             return s;
         } catch (JSONException e) { throw new IOException("no JSON"); }
     }
 
+    private static HomeLogic.Dev dev(JSONObject g) {
+        HomeLogic.Dev d = new HomeLogic.Dev();
+        d.id = g.optString("id");
+        d.name = g.optString("name", d.id);
+        d.raum = g.optString("raum");
+        d.art = g.optString("art");
+        d.zustand = g.optString("zustand");
+        d.heikel = g.optBoolean("heikel");
+        d.erreichbar = g.optBoolean("erreichbar", true);
+        d.an = g.optBoolean("an");
+        JSONArray a = g.optJSONArray("aktionen");
+        for (int k = 0; a != null && k < a.length(); k++) d.akt.add(a.optString(k));
+        d.hell = g.optDouble("helligkeit");
+        d.soll = g.optDouble("soll");
+        d.ist = g.optDouble("ist");
+        d.pos = g.optDouble("position");
+        d.wert = g.optDouble("wert");
+        d.einheit = g.optString("einheit");
+        d.min = g.optDouble("soll_min", 5);
+        d.max = g.optDouble("soll_max", 30);
+        d.schritt = g.optDouble("schritt", .5);
+        d.klasse = g.optString("klasse");
+        String c = g.isNull("farbe") ? "" : g.optString("farbe");
+        if (c.matches("#[0-9a-fA-F]{6}")) d.farbe = 0xFF000000 | Integer.parseInt(c.substring(1), 16);
+        d.heikel |= HomeLogic.risky(d);
+        return d;
+    }
+
+    /** What came of an order. */
+    static final class Said {
+        String text = "";
+        Boolean sure;      // null = an older service that does not say
+        HomeLogic.Dev now; // as the device is now, or null
+    }
+
     /** The only way to switch something. Gives what the service says about it. `yes`: the user answered the question that delicate devices need. */
-    String act(HomeLogic.Dev d, HomeLogic.Act a, boolean yes) throws IOException {
+    String act(HomeLogic.Dev d, HomeLogic.Act a, boolean yes) throws IOException { return order(d, a, yes, false).text; }
+
+    /** `wait`: the service answers when the device has really done it (up to 2 s). */
+    Said order(HomeLogic.Dev d, HomeLogic.Act a, boolean yes, boolean wait) throws IOException {
         if (!HomeLogic.may(d, yes)) throw new Refused(0, "„" + d.name + "“ schaltet nur nach einer Rückfrage.");
         try {
-            if (a.aktion.equals("gutenacht")) return new JSONObject(new String(call("/api/zuhause/gutenacht", "{}", 30_000, 65_536), "UTF-8")).optString("text");
+            Said s = new Said();
+            if (a.aktion.equals("gutenacht")) { s.text = new JSONObject(new String(call("/api/zuhause/gutenacht", "{}", 30_000, 65_536), "UTF-8")).optString("text"); return s; }
             JSONObject o = new JSONObject().put("id", d.id).put("aktion", a.aktion);
             if (a.wert == Math.rint(a.wert)) o.put("wert", (int) a.wert); else if (!Double.isNaN(a.wert)) o.put("wert", a.wert);
-            return new JSONObject(new String(call("/api/zuhause/geraet", o.toString(), 15_000, 65_536), "UTF-8")).optString("text");
+            if (a.farbe != 0) o.put("wert", String.format("#%06x", a.farbe & 0xFFFFFF));
+            if (wait) o.put("warten", true);
+            o = new JSONObject(new String(call("/api/zuhause/geraet", o.toString(), 15_000, 65_536), "UTF-8"));
+            s.text = o.optString("text");
+            if (o.has("bestaetigt")) s.sure = o.optBoolean("bestaetigt");
+            JSONObject g = o.optJSONObject("geraet");
+            if (g != null && g.optString("id").equals(d.id)) s.now = dev(g);
+            return s;
         } catch (JSONException e) { throw new IOException("no JSON"); }
     }
 
@@ -150,11 +198,45 @@ final class HomeNet {
         } finally { c.disconnect(); }
     }
 
+    // ------------------------------------------------------------------ cameras
+
+    static final java.util.regex.Pattern CAMERA = java.util.regex.Pattern.compile("camera\\.[a-z0-9_]{1,200}");
+    private static final java.util.regex.Pattern LIVE = java.util.regex.Pattern.compile("/api/zuhause/live/[A-Za-z0-9_-]{1,100}/master_playlist\\.m3u8");
+
+    private static String camera(String id) throws IOException {
+        if (id == null || !CAMERA.matcher(id).matches()) throw new IOException("no camera");
+        return id;
+    }
+
+    /** A picture of now; `big`: every second a new one, larger. */
+    byte[] still(String id, boolean big) throws IOException { return call("/api/zuhause/kamera?id=" + camera(id) + (big ? "&live=1" : ""), null, 12_000, 4 << 20); }
+
+    static final class Film { String nr = "", url; } // url null = only pictures, one a second
+
+    /** Starts the live picture. The first answer can take half a minute. */
+    Film live(String id) throws IOException {
+        try {
+            JSONObject o = new JSONObject(new String(call("/api/zuhause/live", new JSONObject().put("id", camera(id)).toString(), 40_000, 65_536), "UTF-8"));
+            Film f = new Film();
+            f.nr = o.optString("nr");
+            String l = o.optString("liste");
+            if ("video".equals(o.optString("art")) && LIVE.matcher(l).matches()) f.url = at + l;
+            return f;
+        } catch (JSONException e) { throw new IOException("no JSON"); }
+    }
+
+    /** The live picture is over: the service lets go of the camera at once. */
+    void end(String nr) {
+        if (!nr.matches("[A-Za-z0-9_-]{1,100}")) return;
+        new Thread(() -> { try { call("/api/zuhause/live/" + nr + "/ende", "{}", 8000, 65_536); } catch (IOException itEndsAlone) {} }, "ff-home-end").start();
+    }
+
     /** Something that happened in the house. */
     static final class News {
         long nr;
         boolean ring, bild;
-        String text = "";
+        String text = "", name = "", kamera = ""; // kamera: the one at the door, "" = none for this user
+        long zeit; // seconds
     }
 
     static final class Newer { long stand; final List<News> list = new ArrayList<>(); }
@@ -174,6 +256,9 @@ final class HomeNet {
                 n.ring = "klingel".equals(m.optString("art"));
                 n.bild = m.optBoolean("bild");
                 n.text = n.ring ? "Es klingelt: " + m.optString("name") : m.optString("name") + ": " + m.optString("text");
+                n.name = m.optString("name");
+                n.zeit = m.optLong("zeit");
+                n.kamera = CAMERA.matcher(m.optString("kamera")).matches() ? m.optString("kamera") : "";
                 r.list.add(n);
             }
             return r;
@@ -205,26 +290,29 @@ final class HomeNet {
         });
     }
 
+    static volatile Runnable seen = () -> {}; // `on` may be different now, whoever asked; any thread
+
     /** Asks at most once a minute whether there is something to show. `changed` runs on a background thread when that is different now. */
     static synchronized void check(Jf jf, Runnable changed) {
         long now = System.currentTimeMillis();
         String who = Jf.base + "|" + jf.user();
-        if (!who.equals(asked)) { on = who.equals(jf.prefs.getString(SEEN, "")); if (on) changed.run(); } // as last time, until the answer is in
+        if (!who.equals(asked)) { on = who.equals(jf.prefs.getString(SEEN, "")); seen.run(); if (on) changed.run(); } // as last time, until the answer is in
         else if (now < until && until - now <= 60_000) return;
         asked = who;
         until = now + 60_000;
-        if (!jf.connected()) { on = false; return; }
+        if (!jf.connected()) { on = false; seen.run(); return; }
         Thread t = new Thread(() -> {
             boolean was = on, is = was;
             try {
                 State s = of(jf).load();
-                is = s.an && (!s.devs.isEmpty() || !s.bereit && was);
+                is = s.an && (!s.devs.isEmpty() || !s.szenen.isEmpty() || !s.kameras.isEmpty() || !s.bereit && was);
             } catch (Exception e) {
                 if (!(e instanceof Refused) || ((Refused) e).code != 403 && ((Refused) e).code != 404) return; // only out of reach: as before
                 is = false; // not for this user, or an older service without this part
             }
             if (!who.equals(Jf.base + "|" + jf.user())) return;
             on = is;
+            seen.run();
             jf.prefs.edit().putString(SEEN, is ? who : "").apply();
             if (is != was) changed.run();
         }, "ff-home");

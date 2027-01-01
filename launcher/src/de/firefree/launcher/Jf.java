@@ -435,6 +435,13 @@ final class Jf {
         return true;
     }
 
+    /** Name and password, only where Quick Connect is off. The password goes into the JSON body and is never logged or stored. */
+    void login(String user, String pw) throws Exception {
+        JSONObject r = new JSONObject(http("POST", "/Users/AuthenticateByName", new JSONObject().put("Username", user).put("Pw", pw).toString()));
+        prefs.edit().putString("token", r.getString("AccessToken"))
+                .putString("user", r.getJSONObject("User").getString("Id")).apply();
+    }
+
     /** Server clock minus ours (from the Date header of the last answer, second resolution). */
     static volatile long serverSkew;
 
@@ -456,7 +463,7 @@ final class Jf {
         }
         int code = c.getResponseCode();
         if (c.getDate() > 0) { serverSkew = c.getDate() - System.currentTimeMillis(); }
-        if (code == 401 && prefs.getString("token", null) != null && !path.startsWith("/QuickConnect")) {
+        if (code == 401 && prefs.getString("token", null) != null && !path.startsWith("/QuickConnect") && !path.startsWith("/Users/Authenticate")) {
             // A lone 401 can be a server restart or the reverse proxy. Only a 401 that is still there a minute
             // later means the token was really revoked; then log out.
             long first = prefs.getLong("first401", 0), now = System.currentTimeMillis();

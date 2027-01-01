@@ -69,6 +69,8 @@ final class Detail extends FrameLayout {
     final ScrollView scroll;
     final LinearLayout col;
     final ArrayDeque<Jf.Item> trail = new ArrayDeque<>();
+    private final ArrayDeque<String> picked = new ArrayDeque<>(); // the card each step of the trail left from, "row:id"
+    private String want; // the card to focus again after Back
     final List<View> rowBoxes = new ArrayList<>();
     Jf.Item cur, nextEp;
     int gen, videoW, videoH;
@@ -119,6 +121,8 @@ final class Detail extends FrameLayout {
 
     void open(Jf.Item seed) {
         trail.clear();
+        picked.clear();
+        want = null;
         left = false;
         load(seed, false);
         if (host.motion()) {
@@ -130,7 +134,7 @@ final class Detail extends FrameLayout {
     /** True when the page is now gone (the caller restores the focus). */
     boolean back() {
         if (player != null) { stopTrailer(); return false; }
-        if (!trail.isEmpty()) { load(trail.pop(), true); return false; }
+        if (!trail.isEmpty()) { want = picked.pop(); load(trail.pop(), true); return false; }
         return true;
     }
 
@@ -227,7 +231,7 @@ final class Detail extends FrameLayout {
             });
         }
         if (it.isEpisode()) {
-            TextView ep = Look.text(c, it.episodeLabel(" · ") + " · " + it.name, 16, Look.INK, Look.MEDIUM);
+            TextView ep = Look.text(c, it.episodeLabel(" · ") + " · " + it.name, Look.T_LEAD, Look.INK, Look.MEDIUM);
             ep.setMaxLines(2);
             head.addView(ep, MainActivity.below(w, 10));
         }
@@ -340,9 +344,14 @@ final class Detail extends FrameLayout {
         b.removeAllViews();
         b.addView(heading(name));
         LinearLayout row = new LinearLayout(getContext());
-        for (Jf.Item f : films) row.addView(poster(f, () -> goTo(f)));
+        for (Jf.Item f : films) {
+            View v = poster(f, () -> goTo(f, 2));
+            v.setTag("2:" + f.id);
+            row.addView(v);
+        }
         b.addView(scrollRow(row));
         reveal(b);
+        refocus(row);
     }
 
     void fillCast(JSONArray people) {
@@ -365,13 +374,28 @@ final class Detail extends FrameLayout {
         if (items.isEmpty()) return;
         LinearLayout b = boxes[4];
         LinearLayout row = new LinearLayout(getContext());
-        for (Jf.Item s : items) row.addView(poster(s, () -> goTo(s)));
+        for (Jf.Item s : items) {
+            View v = poster(s, () -> goTo(s, 4));
+            v.setTag("4:" + s.id);
+            row.addView(v);
+        }
         b.addView(scrollRow(row));
         reveal(b);
+        refocus(row);
     }
 
-    void goTo(Jf.Item it) {
+    /** After Back: the card that was chosen, unless the viewer has moved on meanwhile. */
+    private void refocus(View row) {
+        View v = want == null ? null : row.findViewWithTag(want);
+        if (v == null) return;
+        want = null;
+        if (playBtn.isFocused()) row.post(v::requestFocus); // after layout, so the page scrolls to the right place
+    }
+
+    void goTo(Jf.Item it, int row) {
         trail.push(cur);
+        picked.push(row + ":" + it.id);
+        want = null;
         load(it, true);
     }
 
@@ -537,7 +561,7 @@ final class Detail extends FrameLayout {
         if (x.getParent() != col) return;
         int y = x == col.getChildAt(0) ? 0 : Math.max(0, x.getTop() - Look.u(Look.ANCHOR));
         if (y > 0 && player != null) stopTrailer(); // out of sight: no sound either
-        if (host.motion()) scroll.smoothScrollTo(0, y); else scroll.scrollTo(0, y);
+        if (host.motion()) Glide.y(scroll, Math.min(y, Math.max(0, col.getHeight() + scroll.getPaddingTop() + scroll.getPaddingBottom() - scroll.getHeight()))); else scroll.scrollTo(0, y);
     }
 
     /** Round glass button with an icon, like the player's secondary actions. */
@@ -547,7 +571,7 @@ final class Detail extends FrameLayout {
         Look.focus(v, Look.CTA / 2f, Look.ZOOM);
         Press.click(v, Look.ZOOM, .94f, click);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Look.u(Look.CTA), Look.u(Look.CTA));
-        lp.leftMargin = Look.u(12);
+        lp.leftMargin = Look.u(Look.S1H);
         into.addView(v, lp);
         return v;
     }

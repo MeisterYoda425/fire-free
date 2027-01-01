@@ -55,7 +55,7 @@ final class TvKeyboard {
         LinearLayout panel = new LinearLayout(a);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setGravity(Gravity.CENTER_HORIZONTAL);
-        panel.setPadding(Look.u(14), Look.u(12), Look.u(14), Look.u(12));
+        panel.setPadding(Look.u(Look.S1H), Look.u(Look.S1H), Look.u(Look.S1H), Look.u(Look.S1H));
         panel.setBackground(Look.glass(30, Look.SHEET_FILL)); // one frame, the keys inside have none
         line = Look.text(a, "", Look.T_ROW, a.INK, Look.MEDIUM);
         line.setSingleLine(true);

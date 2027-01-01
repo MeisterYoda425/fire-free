@@ -28,6 +28,7 @@ final class ReviewView extends FrameLayout {
     List<YearReview.Card> cards = new ArrayList<>();
     int at = -1, gen;
     boolean ended;
+    private Runnable retry; // set while the error page shows "Erneut versuchen"
     final long t0 = SystemClock.uptimeMillis() - new java.util.Random().nextInt(600_000);
 
     ReviewView(Context c, boolean motion) {
@@ -81,6 +82,27 @@ final class ReviewView extends FrameLayout {
         text(msg, 16, Look.INK2, Look.REGULAR);
     }
 
+    /** The server did not answer: the message and one focused pill. OK asks again. */
+    void failed(String msg, Runnable again) {
+        failed(msg);
+        TextView b = text("Erneut versuchen", Look.T_BODY, 0xFF000000, Look.BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(Look.u(Look.S3), 0, Look.u(Look.S3), 0);
+        b.setBackground(Look.box(Look.INK, Look.CTA / 2f));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, Look.u(Look.CTA));
+        lp.topMargin = Look.u(Look.S3);
+        b.setLayoutParams(lp);
+        retry = () -> {
+            retry = null;
+            stage.removeAllViews();
+            text("…", 16, Look.INK2, Look.REGULAR);
+            again.run();
+        };
+        b.setOnClickListener(v -> { if (retry != null) retry.run(); });
+        b.setFocusable(true);
+        b.requestFocus(); // for VoiceView; the activity sends the keys to key()
+    }
+
     void show(int i) {
         if (i < 0 || i >= cards.size() || ended) return;
         at = i;
@@ -93,11 +115,11 @@ final class ReviewView extends FrameLayout {
             text(c.kicker, 16, Look.META, Look.MEDIUM);
             TextView h = text(c.head, i == 0 ? 88 : 40, Look.INK, Look.BOLD);
             h.setMaxWidth(Look.u(640));
-            ((LinearLayout.LayoutParams) h.getLayoutParams()).topMargin = Look.u(8);
+            ((LinearLayout.LayoutParams) h.getLayoutParams()).topMargin = Look.u(Look.S1);
             for (String l : c.lines) {
                 TextView t = text(l, 18, Look.META, Look.REGULAR);
                 t.setMaxWidth(Look.u(620));
-                ((LinearLayout.LayoutParams) t.getLayoutParams()).topMargin = Look.u(10);
+                ((LinearLayout.LayoutParams) t.getLayoutParams()).topMargin = Look.u(Look.S1);
             }
             for (int d = 0; d < dots.getChildCount(); d++) dots.getChildAt(d).animate().alpha(d == at ? 1f : .3f).setDuration(motion ? Look.PAGE_MS : 0).start();
             if (motion) {
@@ -111,6 +133,7 @@ final class ReviewView extends FrameLayout {
 
     /** Left/right move; true = key used. Back is handled by the activity. */
     boolean key(int code) {
+        if (retry != null && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER)) { retry.run(); return true; }
         if (code == KeyEvent.KEYCODE_DPAD_RIGHT) { show(Math.min(at + 1, cards.size() - 1)); return true; }
         if (code == KeyEvent.KEYCODE_DPAD_LEFT) { show(Math.max(at - 1, 0)); return true; }
         return false;

@@ -66,7 +66,7 @@ final class HomeSheet extends Dialog {
         only = ids;
     }
 
-    static void open(Activity a, Jf jf, boolean touch) { show(new HomeSheet(a, jf, HomeNet.of(jf), null, null, touch)); }
+    static void open(Activity a, Jf jf, boolean touch) { close(); HomePage.open(a, jf, touch); }
 
     private static void show(HomeSheet s) {
         close();
@@ -74,7 +74,7 @@ final class HomeSheet extends Dialog {
         s.show();
     }
 
-    static void close() { if (open != null) try { open.dismiss(); } catch (RuntimeException gone) {} }
+    static void close() { HomePage.close(); if (open != null) try { open.dismiss(); } catch (RuntimeException gone) {} }
 
     // ------------------------------------------------------------------ spoken
 

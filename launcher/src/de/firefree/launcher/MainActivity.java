@@ -740,7 +740,7 @@ public class MainActivity extends Activity {
             });
         });
         page.setClipChildren(false);
-        page.setPadding(0, 0, 0, Look.u(16)); // with the row's own air: the last row rests clear of the edge
+        page.setPadding(0, 0, 0, Look.u(Look.GAP)); // with the row's own air: the last row rests clear of the edge
         scroller.addView(page);
         // Trailer window like Amazon: 16:9 at the top right where the backdrop's art is, faded into black at the
         // left and bottom, so logo, apps and rows stay visible. Box alpha 0 = not drawn at all while idle.
@@ -791,7 +791,7 @@ public class MainActivity extends Activity {
             }
             public void tabFocus(int i) { if (i == 0) closePage(); else openPage(PAGES[i], true); }
             public void search() { openPage("search"); }
-            public void house() { HomeSheet.open(MainActivity.this, jf, false); }
+            public void house() { MainActivity.this.house(); }
         });
         header.setTranslationZ(9); // over the home screen and every page
         header.setOutlineProvider(null);
@@ -875,7 +875,7 @@ public class MainActivity extends Activity {
         progressBar.setScaleX(0f);
         track.addView(progressBar, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout.LayoutParams ltr = new LinearLayout.LayoutParams(Look.u(240), Look.u(3));
-        ltr.topMargin = Look.u(4);
+        ltr.topMargin = Look.u(Look.S0);
         heroText.addView(track, ltr);
         progressTrack = track;
         track.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> { if (t != ot || b != ob) keepBigShift(); });
@@ -894,7 +894,7 @@ public class MainActivity extends Activity {
         play.addView(Look.icon(this, Look.Icon.PLAY, 16, 0xFF000000));
         heroPlayText = Look.text(this, "Abspielen", Look.T_BODY, 0xFF000000, Look.BOLD);
         LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(-2, -2);
-        tl.leftMargin = Look.u(8);
+        tl.leftMargin = Look.u(Look.S1);
         play.addView(heroPlayText, tl);
         heroPlay = play;
         heroBtns.addView(play, new LinearLayout.LayoutParams(-2, Look.u(Look.CTA)));
@@ -932,7 +932,7 @@ public class MainActivity extends Activity {
         b.setBackground(Look.glass(Look.CTRL / 2f, Look.BAR_FILL));
         b.setContentDescription(name);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Look.u(Look.CTRL), Look.u(Look.CTRL));
-        lp.leftMargin = Look.u(8);
+        lp.leftMargin = Look.u(Look.S1);
         heroBtns.addView(b, lp);
         return b;
     }
@@ -1341,7 +1341,7 @@ public class MainActivity extends Activity {
     boolean trailerOn, resumed;
 
     // only from the hero's own block (not from the poster rows, not from the bar)
-    final Runnable trailerStart = () -> { if (autoTrailer() && !MainActivity.this.ambientOn && heroCurrent != null && !pageOpen() && MainActivity.this.panel == null && !header.has(getCurrentFocus()) && heroFocus(sectionOf(getCurrentFocus()))) { ui.removeCallbacks(MainActivity.this.rotate); loadTrailer(heroCurrent, true); } }; // wheel waits while the trailer loads
+    final Runnable trailerStart = () -> { if (autoTrailer() && hasWindowFocus() && !MainActivity.this.ambientOn && heroCurrent != null && !pageOpen() && MainActivity.this.panel == null && !header.has(getCurrentFocus()) && heroFocus(sectionOf(getCurrentFocus()))) { ui.removeCallbacks(MainActivity.this.rotate); loadTrailer(heroCurrent, true); } }; // wheel waits while the trailer loads
 
     /** auto: idle timer, plays only a local trailer file. Manual (Play key): falls back to the YouTube trailer in SmartTube. */
     void loadTrailer(Jf.Item it, boolean auto) {
@@ -1363,6 +1363,7 @@ public class MainActivity extends Activity {
         android.graphics.SurfaceTexture st = trailerView.getSurfaceTexture();
         if (st == null) return;
         stopTrailer(holdOpen); // between two trailers the big view stays open
+        trailerGone(); // one surface for all trailers
         try {
             player = new android.media.MediaPlayer();
             player.setAudioAttributes(new android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE).build());
@@ -1604,16 +1605,39 @@ public class MainActivity extends Activity {
         android.media.MediaPlayer p = themePlayer;
         themePlayer = null;
         if (p == null) return;
-        if (!resumed) { p.release(); return; }
+        if (!resumed) { free(p); return; }
         ValueAnimator out = ValueAnimator.ofFloat(.4f, 0f).setDuration(350);
         out.addUpdateListener(a -> { try { p.setVolume((float) a.getAnimatedValue(), (float) a.getAnimatedValue()); } catch (IllegalStateException ignored) {} });
         out.addListener(new android.animation.AnimatorListenerAdapter() {
-            @Override public void onAnimationEnd(android.animation.Animator a) { p.release(); }
+            @Override public void onAnimationEnd(android.animation.Animator a) { free(p); }
         });
         out.start();
     }
 
+    /** "Zuhause" covers everything: nothing sounds on behind it. */
+    void house() {
+        stopTrailer();
+        stopTheme();
+        HomeSheet.open(this, jf, false);
+    }
+
     void stopTrailer() { stopTrailer(false); }
+
+    private Thread trailerEnd;
+
+    /** release() waits for the media server (110 ms on the Fire TV): never on the UI thread while keys come in. */
+    private static Thread free(android.media.MediaPlayer p) {
+        Thread t = new Thread(() -> { try { p.setVolume(0f, 0f); } catch (IllegalStateException ignored) {} p.release(); }, "ff-player-end");
+        t.start();
+        return t;
+    }
+
+    /** The last trailer has let go of the picture surface and the decoder. */
+    private void trailerGone() {
+        Thread t = trailerEnd;
+        trailerEnd = null;
+        if (t != null) try { t.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
 
     /** keepOpen: the big view stays (next trailer follows); otherwise it folds back, also after a held-open gap. */
     void stopTrailer(boolean keepOpen) {
@@ -1621,7 +1645,8 @@ public class MainActivity extends Activity {
         trailerOn = false;
         android.media.MediaPlayer p = player;
         player = null;
-        if (p != null) p.release(); // at once: animation end-actions never run once we're in the background
+        if (p != null) trailerEnd = free(p); // at once: animation end-actions never run once we're in the background
+        if (!resumed) trailerGone(); // another app may need the video decoder now, also when the trailer was stopped just before
         ui.removeCallbacks(progressTick);
         progressBar.setScaleX(0f);
         trailerBox.animate().alpha(0f).setDuration(400).start(); // the last video frame fades out
@@ -1733,7 +1758,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < n; i++) {
             View d = dots.getChildAt(i);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Look.u(i == active % n ? 22 : 5), Look.u(5));
-            if (i > 0) lp.leftMargin = Look.u(6);
+            if (i > 0) lp.leftMargin = Look.u(Look.S1);
             d.setLayoutParams(lp);
             d.setAlpha(i == active % n ? 1f : .3f);
         }
@@ -2047,13 +2072,17 @@ public class MainActivity extends Activity {
         review = rv;
         content.addView(rv, new FrameLayout.LayoutParams(-1, -1));
         if (motionAllowed()) { rv.setAlpha(0f); rv.animate().alpha(1f).setDuration(600).setInterpolator(EASE).start(); }
+        loadReview(rv, year);
+    }
+
+    void loadReview(ReviewView rv, int year) {
         net.execute(() -> {
             List<YearReview.Card> cards = null;
             try { cards = YearReview.build(jf.played(year), year); } catch (Exception e) { android.util.Log.w("FireFree", "review: " + e); }
             List<YearReview.Card> c = cards;
             ui.post(() -> {
                 if (review != rv) return;
-                if (c == null) rv.failed("Server nicht erreichbar.");
+                if (c == null) rv.failed("Server nicht erreichbar.", () -> loadReview(rv, year));
                 else if (c.isEmpty()) rv.failed("Noch keine Wiedergaben in " + year + ".");
                 else rv.setCards(c);
             });
@@ -2224,24 +2253,69 @@ public class MainActivity extends Activity {
         Panel d = openPanel("Jellyfin verbinden", null);
         TextView code = Look.text(this, "…", 40, INK, Look.BOLD);
         code.setLetterSpacing(0.2f);
-        code.setPadding(Look.u(12), 0, 0, 0);
+        code.setPadding(Look.u(Look.S1H), 0, 0, 0);
         TextView hint = Look.text(this, "Öffne Jellyfin am Handy oder im Browser:\nProfil → Quick Connect → diesen Code eingeben", Look.T_BODY, INK2, Look.REGULAR);
         hint.setLineSpacing(0, 1.3f);
-        hint.setPadding(Look.u(12), Look.u(12), Look.u(12), Look.u(16));
+        hint.setPadding(Look.u(Look.S1H), Look.u(Look.S1H), Look.u(Look.S1H), Look.u(Look.GAP));
         d.body.addView(code);
         d.body.addView(hint);
         panelRow(d, "Abbrechen", null, () -> {});
         d.focus();
-        Runnable fail = () -> { code.setText("Fehler"); hint.setText("Server nicht erreichbar oder Quick Connect ist aus."); };
+        Runnable fail = () -> { code.setText("Fehler"); hint.setText("Server nicht erreichbar."); };
         net.execute(() -> {
             try {
                 JSONObject q = jf.quickConnectStart();
                 ui.post(() -> { code.setText(q.optString("Code")); pollQuickConnect(d, q.optString("Secret"), 100, fail); });
             } catch (Exception e) {
-                ui.post(fail);
+                boolean off = "HTTP 401".equals(e.getMessage()) || "HTTP 404".equals(e.getMessage()); // switched off on the server
+                ui.post(() -> { if (!d.showing()) return; if (off) { d.close(); passwordDialog(); } else fail.run(); });
             }
         });
     }
+
+    /** Quick Connect is off on the server: name and password instead. */
+    void passwordDialog() {
+        Panel p = openPanel("Jellyfin verbinden", "Benutzername und Passwort");
+        EditText name = input("Benutzername"), pw = input("Passwort");
+        name.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        pw.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD); // hides it, also in the line of the keyboard
+        name.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        pw.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, Look.u(Look.CTA));
+        lp.bottomMargin = Look.u(Look.S1);
+        p.body.addView(name, lp);
+        p.rows.add(name);
+        TextView status = dialogField(p, pw, "Quick Connect ist auf dem Server aus.");
+        boolean[] busy = {false};
+        View go = menuRow("Anmelden", null, () -> {
+            String u = name.getText().toString().trim(), w = pw.getText().toString();
+            if (busy[0]) return;
+            if (u.isEmpty()) { status.setText("Bitte Benutzername eingeben"); return; }
+            busy[0] = true;
+            status.setText("Melde an …");
+            net.execute(() -> {
+                String err = null;
+                try { jf.login(u, w); }
+                catch (Exception e) { err = "HTTP 401".equals(e.getMessage()) ? "Name oder Passwort stimmt nicht" : "Anmeldung nicht möglich, bitte später noch einmal"; }
+                String msg = err;
+                ui.post(() -> {
+                    busy[0] = false;
+                    if (msg != null) { status.setText(msg); return; }
+                    pw.setText("");
+                    if (p.showing()) p.close();
+                    connected();
+                });
+            });
+        });
+        p.body.addView(go);
+        p.rows.add(go);
+        panelRow(p, "Abbrechen", null, () -> {});
+        name.setOnEditorActionListener((v, a, e) -> { hideKeyboard(); pw.requestFocus(); return true; });
+        pw.setOnEditorActionListener((v, a, e) -> { hideKeyboard(); go.requestFocus(); return true; });
+        p.focus();
+    }
+
+    void connected() { toast("Jellyfin verbunden"); checkReview(); applyJellyfin(); refreshJellyfin(); refreshPages(); if (!pageOpen()) focusHome(); }
 
     /** One short check every 3 s (~5 min), scheduled on the UI handler: the shared `net` thread stays free for the rows. */
     void pollQuickConnect(Panel d, String secret, int left, Runnable fail) {
@@ -2250,7 +2324,7 @@ public class MainActivity extends Activity {
             try {
                 boolean ok = d.showing() && jf.quickConnectDone(secret);
                 ui.post(() -> {
-                    if (ok) { d.close(); toast("Jellyfin verbunden"); checkReview(); applyJellyfin(); refreshJellyfin(); refreshPages(); if (!pageOpen()) focusHome(); } // the pressed "Jellyfin verbinden" card is gone
+                    if (ok) { d.close(); connected(); } // the pressed "Jellyfin verbinden" card is gone
                     else pollQuickConnect(d, secret, left - 1, fail);
                 });
             } catch (Exception e) { // a network hiccup: the code is still valid, keep asking
@@ -2293,12 +2367,12 @@ public class MainActivity extends Activity {
         List<String> labels = new ArrayList<>();
         List<Runnable> acts = new ArrayList<>();
         if (canPlay(it)) {
-            labels.add(it.posTicks > 0 ? "Weiterschauen" : "Abspielen");
+            labels.add(it.posTicks > 0 ? "Fortsetzen" : "Abspielen");
             acts.add(() -> playItem(it));
-            if (it.posTicks > 0 && !"Series".equals(it.type)) { labels.add("Von vorn abspielen"); acts.add(() -> gate(() -> playNow(it, 0), mediaApp)); }
+            if (it.posTicks > 0 && !"Series".equals(it.type)) { labels.add("Von vorn"); acts.add(() -> gate(() -> playNow(it, 0), mediaApp)); }
             if (pref("okDetail", 0) == 1) { labels.add("In Fire Free öffnen"); acts.add(() -> openInJellyfin(it)); }
         }
-        labels.add(fav ? "Aus Merkliste" : "Merken");
+        labels.add(fav ? "Von der Merkliste nehmen" : "Merken");
         acts.add(() -> userFlag("/UserFavoriteItems/", fid, fav, favOver));
         labels.add(it.isAlbum() ? (seen ? "Als ungehört markieren" : "Als gehört markieren") : seen ? "Als ungesehen markieren" : "Als gesehen markieren");
         acts.add(() -> userFlag("/UserPlayedItems/", it.id, seen, playedOver));
@@ -2715,6 +2789,7 @@ public class MainActivity extends Activity {
         Intent i = pm.getLeanbackLaunchIntentForPackage(pkg);
         if (i == null) i = pm.getLaunchIntentForPackage(pkg);
         if (i == null) return;
+        if (MediaApp.FIREFREE.equals(pkg)) i = new Intent("de.firefree.player.OPEN").setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); // its own pages again, not the title the launcher opened last
         if (HomeService.STORE.equals(pkg)) HomeService.storeUntil = System.currentTimeMillis() + HomeService.STORE_MS;
         if (MediaApp.FIREFREE.equals(pkg)) startPlayer(i, null); else startActivity(i);
     }
@@ -2807,7 +2882,7 @@ public class MainActivity extends Activity {
         TextView t = Look.text(this, s, Look.T_CAPTION, Look.INK3, Look.BOLD);
         t.setAllCaps(true);
         t.setLetterSpacing(.06f);
-        t.setPadding(Look.u(4), Look.u(24), 0, Look.u(8));
+        t.setPadding(Look.u(Look.S0), Look.u(Look.S3), 0, Look.u(Look.S1));
         return t;
     }
 
@@ -2833,7 +2908,7 @@ public class MainActivity extends Activity {
         LinearLayout r = new LinearLayout(this);
         r.setGravity(Gravity.CENTER_VERTICAL);
         r.setMinimumHeight(Look.u(44));
-        r.setPadding(Look.u(16), Look.u(6), Look.u(16), Look.u(6));
+        r.setPadding(Look.u(Look.GAP), Look.u(Look.S1), Look.u(Look.GAP), Look.u(Look.S1));
         r.setBackground(Look.box(Look.CARD, Look.R_CARD));
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
@@ -2843,7 +2918,7 @@ public class MainActivity extends Activity {
         Look.focus(r, Look.R_CARD, 1f);
         Press.click(r, 1f, .97f, click);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Look.u(Look.SET_W), -2);
-        lp.bottomMargin = Look.u(4);
+        lp.bottomMargin = Look.u(Look.S0);
         r.setLayoutParams(lp);
         return r;
     }
@@ -2854,10 +2929,10 @@ public class MainActivity extends Activity {
         TextView v = Look.line(this, value, Look.T_META, Look.INK3, Look.REGULAR);
         v.setMaxWidth(Look.u(260)); // a long value never pushes the title out of the row
         LinearLayout.LayoutParams lv = new LinearLayout.LayoutParams(-2, -2);
-        lv.leftMargin = Look.u(16);
+        lv.leftMargin = Look.u(Look.GAP);
         r.addView(v, lv);
         LinearLayout.LayoutParams lc = new LinearLayout.LayoutParams(Look.u(16), Look.u(16));
-        lc.leftMargin = Look.u(4);
+        lc.leftMargin = Look.u(Look.S0);
         r.addView(Look.icon(this, Look.Icon.CHEVRON, 16, Look.INK3), lc);
         return r;
     }
@@ -3098,7 +3173,7 @@ public class MainActivity extends Activity {
         ambTime.setFontFeatureSettings("tnum");
         ambTime.setLetterSpacing(-.01f);
         ambDate = text(22, INK2, false);
-        ambDate.setPadding(dp(4), dp(4), 0, 0);
+        ambDate.setPadding(dp(Look.S0), dp(Look.S0), 0, 0);
         ambLeft.addView(ambTime, new LinearLayout.LayoutParams(-2, -2)); // not the vertical default (match_parent): that clips to the card's width
         ambLeft.addView(ambDate, new LinearLayout.LayoutParams(-2, -2));
         ambLine = new View(this); // the accent, once: a short light line under the date
@@ -3106,7 +3181,7 @@ public class MainActivity extends Activity {
         acc.setCornerRadius(dp(1));
         ambLine.setBackground(acc);
         LinearLayout.LayoutParams ll = new LinearLayout.LayoutParams(dp(44), dp(2));
-        ll.setMargins(dp(6), dp(20), 0, 0);
+        ll.setMargins(dp(Look.S1), dp(20), 0, 0);
         ambLeft.addView(ambLine, ll);
 
         ambWxCard = new LinearLayout(this);
@@ -3114,14 +3189,14 @@ public class MainActivity extends Activity {
         LinearLayout wn = new LinearLayout(this); // now; under it the next days
         wn.setGravity(Gravity.CENTER_VERTICAL);
         ambWxCard.setBackground(new Card(dp(14), 1));
-        ambWxCard.setPadding(dp(14), dp(12), dp(22), dp(12));
+        ambWxCard.setPadding(dp(Look.S1H), dp(Look.S1H), dp(Look.S3), dp(Look.S1H));
         ambWx = new WeatherIcon(this).sized(30, 40);
         wn.addView(ambWx);
         ambTemp = text(30, INK, false);
         ambTemp.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
         ambTemp.setIncludeFontPadding(false);
         ambTemp.setFontFeatureSettings("tnum");
-        ambTemp.setPadding(dp(10), 0, dp(18), 0);
+        ambTemp.setPadding(dp(Look.S1H), 0, dp(Look.GAP), 0);
         wn.addView(ambTemp);
         LinearLayout wc = new LinearLayout(this);
         wc.setOrientation(LinearLayout.VERTICAL);
@@ -3139,12 +3214,12 @@ public class MainActivity extends Activity {
             d.addView(new WeatherIcon(this).sized(18, 22)); // never set active: stands still
             TextView t = text(13, INK2, false);
             t.setFontFeatureSettings("tnum");
-            t.setPadding(dp(6), 0, dp(i < 2 ? 18 : 0), 0);
+            t.setPadding(dp(Look.S1), 0, dp(i < 2 ? 18 : 0), 0);
             d.addView(t);
             ambDays.addView(d);
         }
         LinearLayout.LayoutParams ld = cardRow(10);
-        ld.leftMargin = dp(8);
+        ld.leftMargin = dp(Look.S1);
         ambWxCard.addView(ambDays, ld);
         LinearLayout.LayoutParams lw = new LinearLayout.LayoutParams(-2, -2);
         lw.topMargin = dp(30);
@@ -3160,7 +3235,7 @@ public class MainActivity extends Activity {
             ambCalCard.addView(t, lt);
         }
         LinearLayout.LayoutParams lk = new LinearLayout.LayoutParams(-2, -2);
-        lk.topMargin = dp(14);
+        lk.topMargin = dp(Look.S1H);
         ambLeft.addView(ambCalCard, lk);
         ambHouse = ambCard("Zuhause"); // only to be read, too
         for (int i = 0; i < HOUSE_LINES; i++) {
@@ -3170,13 +3245,13 @@ public class MainActivity extends Activity {
             n.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             v.setSingleLine(true);
             v.setFontFeatureSettings("tnum");
-            v.setPadding(dp(18), 0, 0, 0);
+            v.setPadding(dp(Look.GAP), 0, 0, 0);
             r.addView(n, new LinearLayout.LayoutParams(0, -2, 1));
             r.addView(v);
             ambHouse.addView(r, cardRow(i == 0 ? 8 : 4));
         }
         LinearLayout.LayoutParams lho = new LinearLayout.LayoutParams(dp(340), -2);
-        lho.topMargin = dp(14);
+        lho.topMargin = dp(Look.S1H);
         ambLeft.addView(ambHouse, lho);
         box.addView(ambLeft, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
@@ -3190,7 +3265,7 @@ public class MainActivity extends Activity {
         nr.addView(ambNowThumb, new LinearLayout.LayoutParams(dp(96), dp(54)));
         LinearLayout nc = new LinearLayout(this);
         nc.setOrientation(LinearLayout.VERTICAL);
-        nc.setPadding(dp(14), 0, 0, 0);
+        nc.setPadding(dp(Look.S1H), 0, 0, 0);
         ambNowTitle = text(15, INK, true);
         ambNowSub = text(13, INK2, false);
         for (TextView t : new TextView[] {ambNowTitle, ambNowSub}) { t.setSingleLine(true); t.setEllipsize(TextUtils.TruncateAt.END); nc.addView(t); }
@@ -3198,7 +3273,7 @@ public class MainActivity extends Activity {
         ambNowCard.addView(nr, cardRow(10));
         ambNowBar = new Card.Bar(this);
         LinearLayout.LayoutParams lb = new LinearLayout.LayoutParams(-1, dp(2));
-        lb.topMargin = dp(12);
+        lb.topMargin = dp(Look.S1H);
         ambNowCard.addView(ambNowBar, lb);
 
         ambNewCard = ambCard("Neu in deiner Bibliothek");
@@ -3206,7 +3281,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 3; i++) {
             ambPosters[i] = new RoundImage(this, dp(10));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(62), dp(93));
-            if (i > 0) lp.leftMargin = dp(12);
+            if (i > 0) lp.leftMargin = dp(Look.S1H);
             pr.addView(ambPosters[i], lp);
         }
         ambNewCard.addView(pr, cardRow(12));
@@ -3218,7 +3293,7 @@ public class MainActivity extends Activity {
         ambStatCard.addView(ambStatRun, cardRow(8));
         ambStatBar = new Card.Bar(this);
         LinearLayout.LayoutParams ls = new LinearLayout.LayoutParams(-1, dp(2));
-        ls.topMargin = dp(10);
+        ls.topMargin = dp(Look.S1);
         ambStatCard.addView(ambStatBar, ls);
         ambStatSum = text(13, INK2, false);
         ambStatSum.setMaxLines(2);
@@ -3228,7 +3303,7 @@ public class MainActivity extends Activity {
 
         for (View c : new View[] {ambNowCard, ambNewCard, ambStatCard}) {
             LinearLayout.LayoutParams lc = new LinearLayout.LayoutParams(-1, -2);
-            if (ambCol.getChildCount() > 0) lc.topMargin = dp(14);
+            if (ambCol.getChildCount() > 0) lc.topMargin = dp(Look.S1H);
             ambCol.addView(c, lc);
         }
         FrameLayout.LayoutParams lcol = new FrameLayout.LayoutParams(dp(300), -2, Gravity.END | Gravity.CENTER_VERTICAL);
@@ -3243,7 +3318,7 @@ public class MainActivity extends Activity {
         ambHint.setText("Nochmal Zurück für die Startseite");
         ambHint.setVisibility(View.GONE);
         ambHint.setBackground(Look.box(Look.SHEET_FILL, Look.R_PANEL)); // with every card on it lies over the lowest one
-        ambHint.setPadding(dp(14), dp(8), dp(14), dp(8));
+        ambHint.setPadding(dp(Look.S1H), dp(Look.S1), dp(Look.S1H), dp(Look.S1));
         ambHint.setTranslationZ(4);
         FrameLayout.LayoutParams lh = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START); // under the clock column, clear of the cards
         lh.leftMargin = dp(84);
@@ -3259,7 +3334,7 @@ public class MainActivity extends Activity {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(new Card(dp(14), 1));
-        c.setPadding(dp(18), dp(14), dp(18), dp(16));
+        c.setPadding(dp(Look.GAP), dp(Look.S1H), dp(Look.GAP), dp(Look.GAP));
         TextView l = text(13, INK2, false);
         l.setLetterSpacing(.04f);
         l.setText(label);
@@ -3838,20 +3913,20 @@ public class MainActivity extends Activity {
         sheet.setBackground(Look.glass(Look.R_PANEL, Look.SHEET_FILL));
         sheet.setPadding(pad, pad, pad, pad);
         TextView t = dialog ? Look.line(this, title, Look.T_ROW, INK, Look.BOLD) : Look.line(this, title, Look.T_CAPTION, Look.INK3, Look.BOLD);
-        t.setPadding(Look.u(12), Look.u(6), Look.u(12), Look.u(4));
+        t.setPadding(Look.u(Look.S1H), Look.u(Look.S1), Look.u(Look.S1H), Look.u(Look.S0));
         sheet.addView(t);
         if (sub != null) {
             TextView s = Look.text(this, sub, dialog ? Look.T_BODY : Look.T_CAPTION, INK2, Look.REGULAR);
             s.setLineSpacing(0, 1.3f);
-            s.setPadding(Look.u(12), Look.u(2), Look.u(12), Look.u(6));
+            s.setPadding(Look.u(Look.S1H), Look.u(Look.NUDGE), Look.u(Look.S1H), Look.u(Look.S1));
             sheet.addView(s);
         }
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new SoftScroll(this);
         sv.setVerticalScrollBarEnabled(false);
         sv.setFocusable(false);
         p.body = new LinearLayout(this);
         p.body.setOrientation(LinearLayout.VERTICAL);
-        if (dialog) p.body.setPadding(0, Look.u(8), 0, 0);
+        if (dialog) p.body.setPadding(0, Look.u(Look.S1), 0, 0);
         sv.addView(p.body);
         sheet.addView(sv, new LinearLayout.LayoutParams(-1, -2, 1f)); // as tall as its rows, scrolls when they do not fit
         p.sheet = sheet;
@@ -3901,7 +3976,7 @@ public class MainActivity extends Activity {
     View menuRow(String label, String value, Runnable click) {
         LinearLayout r = new LinearLayout(this);
         r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(Look.u(12), 0, Look.u(12), 0);
+        r.setPadding(Look.u(Look.S1H), 0, Look.u(Look.S1H), 0);
         boolean red = label.startsWith("Deinstallieren") || label.equals("PIN entfernen") || label.equals("Abmelden");
         r.addView(Look.line(this, label, Look.T_BODY, red ? Look.RED : INK, Look.MEDIUM), new LinearLayout.LayoutParams(0, -2, 1f));
         if (CHECKED.equals(value)) r.addView(Look.icon(this, Look.Icon.CHECK, 16, INK));
@@ -3909,7 +3984,7 @@ public class MainActivity extends Activity {
             TextView v = Look.line(this, value, Look.T_CAPTION, Look.INK3, Look.MEDIUM);
             v.setMaxWidth(Look.u(170));
             LinearLayout.LayoutParams lv = new LinearLayout.LayoutParams(-2, -2);
-            lv.leftMargin = Look.u(12);
+            lv.leftMargin = Look.u(Look.S1H);
             r.addView(v, lv);
         }
         r.setLayoutParams(new LinearLayout.LayoutParams(-1, Look.u(38)));
@@ -4000,7 +4075,7 @@ public class MainActivity extends Activity {
         p.body.addView(in, new LinearLayout.LayoutParams(-1, Look.u(Look.CTA)));
         p.rows.add(in);
         TextView st = Look.text(this, note, Look.T_CAPTION, INK2, Look.REGULAR);
-        st.setPadding(Look.u(12), Look.u(8), Look.u(12), Look.u(8));
+        st.setPadding(Look.u(Look.S1H), Look.u(Look.S1), Look.u(Look.S1H), Look.u(Look.S1));
         p.body.addView(st);
         return st;
     }
@@ -4016,7 +4091,7 @@ public class MainActivity extends Activity {
                 prefs.getBoolean("autoTrailer", true) ? "An" : "Aus", null, null, null));
         List<Runnable> acts = new ArrayList<>(Arrays.asList(this::sleepMenu, () -> kitchenMenu(""), () -> toggleAuto("themeMusic"), () -> toggleAuto("autoTrailer"),
                 () -> showAmbient(false), () -> fullRefresh("manual"), this::surprise));
-        if (HomeNet.on) { labels.add(0, "Zuhause"); vals.add(0, null); acts.add(0, () -> HomeSheet.open(this, jf, false)); }
+        if (HomeNet.on) { labels.add(0, "Zuhause"); vals.add(0, null); acts.add(0, this::house); }
         if (filmabendOn()) { labels.add("Filmabend"); vals.add(null); acts.add(this::filmabend); }
         if (mvOn()) { labels.add("Musikvideos"); vals.add(null); acts.add(this::musicVideos); }
         if (reviewYear > 0) { labels.add("Jahresrückblick"); vals.add(String.valueOf(reviewYear)); acts.add(this::openReview); }
@@ -4097,10 +4172,10 @@ public class MainActivity extends Activity {
         g.draw(new Canvas(b));
         v.image.set(b, false);
         FrameLayout.LayoutParams li = new FrameLayout.LayoutParams(Look.u(36), Look.u(36), Gravity.END | Gravity.TOP);
-        li.setMargins(0, Look.u(12), Look.u(12), 0);
+        li.setMargins(0, Look.u(Look.S1H), Look.u(Look.S1H), 0);
         v.frame.addView(Look.icon(this, (int) f[2], 36, 0x8CFFFFFF), li);
         FrameLayout.LayoutParams lt = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        lt.setMargins(Look.u(12), 0, Look.u(12), Look.u(10));
+        lt.setMargins(Look.u(Look.S1H), 0, Look.u(Look.S1H), Look.u(Look.S1));
         v.frame.addView(Look.line(this, name, Look.T_BODY, INK, Look.BOLD), lt);
         v.setTag(f[1]);
         v.setContentDescription(name);
@@ -4233,7 +4308,7 @@ public class MainActivity extends Activity {
         col.addView(Look.line(this, top, Look.T_META, INK, Look.MEDIUM));
         col.addView(Look.line(this, sub.isEmpty() ? where : sub + " · " + where, Look.T_CAPTION, Look.INK3, Look.REGULAR), below(-2, 2));
         FrameLayout.LayoutParams lc = new FrameLayout.LayoutParams(-1, -1);
-        lc.setMargins(h + Look.u(14), 0, Look.u(84), 0);
+        lc.setMargins(h + Look.u(Look.S1H), 0, Look.u(84), 0);
         bar.addView(col, lc);
         TextView st = Look.text(this, paused ? "Weiter" : "Pause", Look.T_CAPTION, INK, Look.BOLD);
         FrameLayout.LayoutParams ls = new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL);
@@ -4411,12 +4486,12 @@ public class MainActivity extends Activity {
         TextView[] t = new TextView[4];
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER);
-        row.setPadding(0, Look.u(4), 0, Look.u(8));
+        row.setPadding(0, Look.u(Look.S0), 0, Look.u(Look.S1));
         for (int i = 0; i < 4; i++) {
             t[i] = Look.text(this, "", Look.T_PAGE, INK, Look.BOLD);
             t[i].setGravity(Gravity.CENTER);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Look.u(56), Look.u(64));
-            lp.leftMargin = i == 0 ? 0 : Look.u(12);
+            lp.leftMargin = i == 0 ? 0 : Look.u(Look.S1H);
             t[i].setForeground(new Look.Ring(Look.R_CARD));
             row.addView(t[i], lp);
         }
@@ -4663,7 +4738,7 @@ public class MainActivity extends Activity {
         lh.setMargins(Look.u(Look.EDGE), Look.u(search ? 106 : Look.PAGE_TOP), 0, 0);
         if (search || kind.equals("settings")) { lh.gravity = Gravity.CENTER_HORIZONTAL; lh.leftMargin = 0; }
         pg.addView(h, lh);
-        ScrollView sv = new ScrollView(this) { // not drawn: only keeps the focused row clear of the cut below the title and the screen edge
+        ScrollView sv = new SoftScroll(this) { // not drawn: only keeps the focused row clear of the cut below the title and the screen edge
             @Override public int getVerticalFadingEdgeLength() { return Look.u(24); }
         };
         sv.setFocusable(false); // otherwise the page itself takes the focus and no card shows it
@@ -4673,7 +4748,7 @@ public class MainActivity extends Activity {
         body.setClipChildren(false);
         body.setClipToPadding(false); // zoom and ring of the first card reach into the margin
         int side = kind.equals("settings") ? (getResources().getDisplayMetrics().widthPixels - Look.u(Look.SET_W)) / 2 : Look.u(Look.EDGE); // the settings stand in the middle
-        body.setPadding(side, Look.u(12), side, Look.u(60));
+        body.setPadding(side, Look.u(Look.S1H), side, Look.u(60));
         sv.addView(body);
         FrameLayout.LayoutParams ls = new FrameLayout.LayoutParams(-1, -1);
         ls.topMargin = Look.u(search ? 204 : Look.PAGE_BODY);
@@ -4754,7 +4829,7 @@ public class MainActivity extends Activity {
 
     View chip(String label, Runnable click) {
         TextView c = Look.line(this, label, Look.T_CAPTION, 0xFFF0F0F2, Look.BOLD);
-        c.setPadding(Look.u(14), 0, Look.u(14), 0);
+        c.setPadding(Look.u(Look.S1H), 0, Look.u(Look.S1H), 0);
         c.setGravity(Gravity.CENTER_VERTICAL);
         GradientDrawable bg = Look.box(Look.CARD, 15);
         bg.setStroke(Look.u(1), Look.LINE);
@@ -4775,10 +4850,10 @@ public class MainActivity extends Activity {
         g.setCornerRadius(Look.u(Look.R_CARD));
         v.setBackground(g);
         FrameLayout.LayoutParams li = new FrameLayout.LayoutParams(Look.u(48), Look.u(48), Gravity.END | Gravity.TOP);
-        li.setMargins(0, Look.u(8), Look.u(8), 0);
+        li.setMargins(0, Look.u(Look.S1), Look.u(Look.S1), 0);
         v.addView(new GenreIcon(this, name, Look.mix(c, 0xFFFFFFFF, .55f) & 0xFFFFFF | 0x59000000), li);
         FrameLayout.LayoutParams lt = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        lt.setMargins(Look.u(12), 0, Look.u(12), Look.u(10));
+        lt.setMargins(Look.u(Look.S1H), 0, Look.u(Look.S1H), Look.u(Look.S1));
         v.addView(Look.line(this, name, Look.T_BODY, INK, Look.BOLD), lt);
         Look.focus(v, Look.R_CARD, Look.ZOOM);
         Press.click(v, Look.ZOOM, .94f, click);
@@ -4813,7 +4888,7 @@ public class MainActivity extends Activity {
         HorizontalScrollView hs = new FocusRow(this);
         hs.setHorizontalScrollBarEnabled(false);
         hs.setClipToPadding(false);
-        hs.setPadding(0, Look.u(10), 0, Look.u(24));
+        hs.setPadding(0, Look.u(Look.S1), 0, Look.u(Look.S3));
         hs.addView(chips);
         recent.addView(hs);
 
@@ -4835,7 +4910,7 @@ public class MainActivity extends Activity {
                     results.removeAllViews();
                     in.setNextFocusDownId(View.NO_ID);
                     start.setVisibility(View.GONE);
-                    if (items == null) { say.accept("Suche fehlgeschlagen. Ist der Server erreichbar?"); return; }
+                    if (items == null) { say.accept("Server nicht erreichbar."); return; }
                     List<View> shown = new ArrayList<>(); // what can be focused, in order
                     if (term == null) {
                         for (Jf.Item it : items) shown.add(mediaCard(it, true, false, it.name));
@@ -4874,7 +4949,7 @@ public class MainActivity extends Activity {
             List<String> gl = pref("hide_genres", 0) == 0 ? filmGenres() : new ArrayList<>();
             if (gl.isEmpty()) return;
             genres.addView(rowTitle("Nach Genre durchsuchen", 0));
-            genres.getChildAt(0).setPadding(0, 0, 0, Look.u(12));
+            genres.getChildAt(0).setPadding(0, 0, 0, Look.u(Look.S1H));
             List<View> tiles = new ArrayList<>();
             for (String t : gl) tiles.add(genreTile(t, tiles.size(), () -> { in.setText(t); ui.removeCallbacks(typed); go.run(null, () -> jf.byGenre(t), true); }));
             grid(genres, tiles, 5, 12);
@@ -4924,6 +4999,7 @@ public class MainActivity extends Activity {
             int w = -gap;
             for (Jf.Item it : items) if (Best.TILES[k].equals(it.type)) {
                 View c = mediaCard(it, !it.isEpisode(), false, it.name);
+                if (it.isEpisode() && it.series != null) ((Tile) c).third(it.name); // two hits of one series must not look alike
                 g.add(c);
                 w += c.getLayoutParams().width + gap;
             }
@@ -4979,7 +5055,7 @@ public class MainActivity extends Activity {
     View songRow(Jf.Item it) {
         LinearLayout box = new LinearLayout(this);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(Look.u(8), 0, Look.u(16), 0);
+        box.setPadding(Look.u(Look.S1), 0, Look.u(Look.GAP), 0);
         RoundImage img = new RoundImage(this, Look.u(6));
         Img.into(img, Jf.poster(it, 120));
         box.addView(img, new LinearLayout.LayoutParams(Look.u(40), Look.u(40)));
@@ -4988,11 +5064,11 @@ public class MainActivity extends Activity {
         col.addView(Look.line(this, it.name, Look.T_BODY, INK, Look.BOLD));
         if (it.artist != null) col.addView(Look.line(this, it.artist, Look.T_CAPTION, INK2, Look.REGULAR));
         LinearLayout.LayoutParams lc = new LinearLayout.LayoutParams(0, -2, 1f);
-        lc.leftMargin = Look.u(12);
+        lc.leftMargin = Look.u(Look.S1H);
         box.addView(col, lc);
         Look.focus(box, Look.R_CARD, 1f);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, Look.u(56));
-        lp.topMargin = Look.u(4);
+        lp.topMargin = Look.u(Look.S0);
         box.setLayoutParams(lp);
         box.setContentDescription(it.name + (it.artist != null ? ", " + it.artist : "") + ", Lied");
         box.setTag(it); // the Menu key opens itemMenu for it
@@ -5022,7 +5098,7 @@ public class MainActivity extends Activity {
         col.addView(t);
         col.addView(Look.line(this, TextUtils.join(" · ", m), Look.T_BODY, INK2, Look.REGULAR), below(-2, 8));
         LinearLayout.LayoutParams lc = new LinearLayout.LayoutParams(0, -2, 1f);
-        lc.setMargins(Look.u(16), 0, Look.u(8), 0);
+        lc.setMargins(Look.u(Look.GAP), 0, Look.u(Look.S1), 0);
         box.addView(col, lc);
         card(box, w + Look.u(192), h);
         box.setContentDescription("Bester Treffer: " + it.name + ", " + kind);
@@ -5036,7 +5112,7 @@ public class MainActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.BOTTOM);
-        box.setPadding(Look.u(14), Look.u(10), Look.u(14), Look.u(12));
+        box.setPadding(Look.u(Look.S1H), Look.u(Look.S1), Look.u(Look.S1H), Look.u(Look.S1H));
         box.addView(Look.line(this, t, Look.T_META, INK, Look.MEDIUM));
         box.addView(Look.line(this, sub, Look.T_CAPTION, Look.INK3, Look.REGULAR), below(-2, 2));
         card(box, Look.u(Look.WIDE_W), Look.u(Look.WIDE_H));

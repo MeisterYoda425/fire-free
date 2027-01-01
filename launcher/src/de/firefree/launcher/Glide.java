@@ -22,6 +22,7 @@ final class Glide implements Runnable {
 
     static void x(View v, int to) { go(v, true, to); }
     static void y(View v, int to) { go(v, false, to); }
+    static int endY(View v) { Glide g = all.get(v); return g != null && g.on ? g.to : v.getScrollY(); }
 
     /** `to` has to be a place the view can reach, or the motion ends abruptly there. */
     private static void go(View v, boolean across, int to) {
