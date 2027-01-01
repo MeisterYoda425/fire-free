@@ -39,7 +39,10 @@ MIN_AGE = 3600  # seconds; younger files are probably still being downloaded / m
 CRF, PRESET = "18", "slow"
 CAP_FACTOR = 1.25  # re-encoded video may use at most this x the source bitrate (stops CRF 18 inflating low-bitrate sources; None = off)
 
+CAP_DENSE = {"hevc", "av1", "vp9"}  # already as dense as the target: at 1.25 x every busy scene loses, 4 x keeps the picture (the file may grow)
+
 COMPAT_AUDIO = {"aac", "ac3", "eac3", "mp3", "opus", "flac", "vorbis"}  # decoded natively on Fire TV / Android / PC / web
+PICTURES = {"png": ("image/png", ".png"), "mjpeg": ("image/jpeg", ".jpg")}
 SUB_TO_SRT = {"mov_text", "text", "microdvd", "subviewer", "subviewer1", "sami", "realtext", "jacosub", "mpl2", "pjs", "vplayer", "stl"}
 SUB_DROP = {"eia_608", "dvb_teletext", "cc_dec", "arib_caption", "bin_data"}  # MKV cannot carry these
 IMAGE_SUBS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"}
@@ -109,6 +112,9 @@ def parse_probe(text):
         elif kind == "audio":
             s["channels"] = channels_of(rest)
         streams.append(s)
+    if any(s["type"] == "video" and s["codec"] not in PICTURES for s in streams):
+        for s in streams:  # a picture next to the film is its cover, also where an older version of this script lost the mark
+            s["cover"] = s["cover"] or (s["type"] == "video" and s["codec"] in PICTURES)
     return {"duration": duration, "kbps": int(kb.group(1)) if kb else 0, "streams": streams}
 
 
@@ -150,13 +156,14 @@ def decide(info, ext):
             shown.add(s["idx"])
         if s["type"] == "video":
             if s["cover"]:
-                vids.append({"src": s["idx"], "type": "video", "act": "copy", "cover": True})
+                vids.append({"src": s["idx"], "type": "video", "act": "copy", "cover": True, "codec": s["codec"]})
             elif video_ok(s):
                 vids.append({"src": s["idx"], "type": "video", "act": "copy", "codec": s["codec"], "hdr": s["hdr"]})
             else:
                 vids.append({"src": s["idx"], "type": "video", "act": "hevc", "hdr": s["hdr"], "codec": s["codec"],
                              "w": s["w"], "h": s["h"], "interlaced": s["interlaced"],
-                             "kbps": s["kbps"] or info.get("kbps", 0), "color": s["color"]})
+                             "kbps": s["kbps"] or info.get("kbps", 0), "color": s["color"],
+                             **({"cap": 4} if s["codec"] in CAP_DENSE else {}), **({"preset": "medium"} if s["codec"] in CAP_DENSE or s["w"] > 1920 else {})})  # measured: same picture as "slow" in half the time
                 reasons.append(f"video {s['codec']} {s['pix_fmt']} -> hevc 10-bit")
         elif s["type"] == "audio":
             auds.append({"src": s["idx"], "type": "audio", "act": "copy", "codec": s["codec"], "ch": s["channels"],
@@ -167,6 +174,9 @@ def decide(info, ext):
             elif s["codec"] in SUB_TO_SRT:
                 subs.append({"src": s["idx"], "type": "subtitle", "act": "srt", "codec": s["codec"]})
                 reasons.append(f"subtitle {s['codec']} -> srt")
+            elif s["codec"] == "xsub":  # DivX pictures: MKV cannot carry them, DVD pictures it can
+                subs.append({"src": s["idx"], "type": "subtitle", "act": "dvdsub", "codec": s["codec"]})
+                reasons.append("subtitle xsub -> dvdsub")
             else:
                 subs.append({"src": s["idx"], "type": "subtitle", "act": "copy", "codec": s["codec"]})
         elif s["type"] == "attachment":
@@ -196,7 +206,7 @@ def decide(info, ext):
     out += auds + subs + atts
     if any(v["act"] == "hevc" for v in vids):
         kind = "video"
-    elif kind == "none" and (ext != ".mkv" or any(x["act"] == "srt" for x in subs) or len(out) != len(
+    elif kind == "none" and (ext != ".mkv" or any(x["act"] in ("srt", "dvdsub") for x in subs) or len(out) != len(
             [s for s in st if s["type"] in ("video", "audio", "subtitle", "attachment")])):
         kind = "remux"
         if ext != ".mkv":
@@ -208,7 +218,7 @@ def decide(info, ext):
 
 def _tracks(info):
     """What must survive a conversion: (kind, codec, language, channels, default, forced) of every sound and subtitle track."""
-    codec = lambda c: "flac" if c.startswith("pcm_") else "subrip" if c in SUB_TO_SRT or c == "srt" else c
+    codec = lambda c: "flac" if c.startswith("pcm_") else "subrip" if c in SUB_TO_SRT or c == "srt" else "dvd_subtitle" if c == "xsub" else c
     lang = lambda x: "" if x == "und" else x
     return [(s["type"], codec(s["codec"]), lang(s["lang"]), s.get("channels", 0), s["default"], "(forced)" in s["rest"])
             for s in info["streams"] if s["type"] in ("audio", "subtitle")]
@@ -293,10 +303,10 @@ def free_originals(exe, log, now=None):
 
 
 def vbv(o):
-    """x265 params capping the bitrate at CAP_FACTOR x the source's (when known)."""
+    """x265 params capping the peak bitrate at CAP_FACTOR (or the plan's own factor) x the source's (when known)."""
     if not CAP_FACTOR or not o.get("kbps"):
         return ""
-    cap = int(o["kbps"] * CAP_FACTOR)
+    cap = int(o["kbps"] * o.get("cap", CAP_FACTOR))
     return f":vbv-maxrate={cap}:vbv-bufsize={2 * cap}"
 
 
@@ -329,10 +339,15 @@ def gpu_encoder(exe):
 def build_cmd(exe, src, dst, plan):
     enc = gpu_encoder(exe) if GPU[0] and plan["kind"] == "video" else ""
     cmd = [exe, "-hide_banner", "-y", "-fflags", "+genpts"] + (VAAPI if enc == "hevc_vaapi" else []) + ["-i", src]
-    for o in plan["out"]:
+    pics = [o for o in plan["out"] if o.get("file")]  # covers convert() has saved: MKV knows them only as attachments
+    outs = [o for o in plan["out"] if not o.get("file")]
+    for o in outs:
         cmd += ["-map", f"0:{o['src']}"]
     cmd += ["-map_chapters", "0", "-map_metadata", "0"]
-    for i, o in enumerate(plan["out"]):
+    for i, o in enumerate(pics, len(outs)):
+        mime, end = PICTURES[o["codec"]]
+        cmd += ["-attach", o["file"], f"-metadata:s:{i}", f"mimetype={mime}", f"-metadata:s:{i}", f"filename=cover{end}"]
+    for i, o in enumerate(outs):
         t, a = o["type"], o["act"]
         if a == "hevc":
             if enc:
@@ -355,7 +370,7 @@ def build_cmd(exe, src, dst, plan):
         elif a == "new":
             cmd += [f"-c:{i}", o["codec"], f"-b:{i}", o["br"], f"-ac:{i}", str(o["ch"]), f"-metadata:s:{i}", f"title={o['title']} (compat)",
                     f"-disposition:{i}", "+default"]
-        elif a in ("srt", "flac"):
+        elif a in ("srt", "dvdsub", "flac"):
             cmd += [f"-c:{i}", a]
         else:
             cmd += [f"-c:{i}", "copy"]
@@ -388,6 +403,15 @@ def verify(info_in, plan, info_out):
     if plan.get("shrink"):
         if _tracks(info_in) != _tracks(info_out) or _count(info_in, "attachment") != _count(info_out, "attachment"):
             return "Spuren weichen ab"
+    elif plan["kind"] == "video":
+        was = [t for t in _tracks(info_in) if t[1] not in SUB_DROP]
+        now = _tracks(info_out)[1 if first_audio and first_audio["act"] == "new" else 0:]
+        # by kind (an avi or mp4 may mix the order); which sound is the default may change on purpose
+        same = lambda ts: [t[:4] + t[5:] for t in ts if t[0] == "audio"] + [t for t in ts if t[0] == "subtitle"]
+        if same(was) != same(now) or _count(info_in, "attachment") != _count(info_out, "attachment"):
+            return "Spuren weichen ab"
+        if any(s["hdr"] for s in info_in["streams"] if s["type"] == "video") and not any(s["hdr"] for s in vs):
+            return "HDR-Angaben fehlen"
     return ""
 
 
@@ -991,12 +1015,21 @@ def convert(exe, path, owner, plan, info, tick=None, pending=None, intent=None):
     os.makedirs(work, exist_ok=True)
     tmp = os.path.join(work, os.path.basename(root) + ".mediafix.mkv")
     before = os.path.getmtime(path)
+    plan = dict(plan, out=[dict(o) for o in plan["out"]])
+    for o in plan["out"]:
+        if o.get("cover") and o["codec"] in PICTURES:
+            pic = f"{tmp}.{o['src']}{PICTURES[o['codec']][1]}"
+            subprocess.run([exe, "-v", "error", "-nostdin", "-y", "-i", path, "-map", f"0:{o['src']}", "-c", "copy", "-frames:v", "1", "-f", "image2pipe", pic],
+                           capture_output=True, timeout=600)
+            if os.path.isfile(pic) and os.path.getsize(pic):  # else it is copied as before
+                o["file"] = pic
     cmd = build_cmd(exe, path, tmp, plan)
     cmd = cmd[:2] + ["-nostats", "-progress", "pipe:1"] + cmd[2:]  # progress lines on stdout, errors stay on stderr
     if shutil.which("nice"):
         cmd = ["nice", "-n", "10"] + cmd  # Jellyfin streams / library scans come first
-    # worst case 4K at 0.1x realtime; plus an hour
-    timeout = int((info["duration"] or 3 * 3600) * 12 + 3600) if plan["kind"] == "video" else 6 * 3600
+    # only against a hanging ffmpeg: 4K at 60 pictures a second next to other work runs far below 0.1x realtime; plus an hour
+    slow = 40 if any(o.get("w", 0) > 1920 for o in plan["out"]) else 12
+    timeout = int((info["duration"] or 3 * 3600) * slow + 3600) if plan["kind"] == "video" else 6 * 3600
     try:
         name = os.path.basename(path)
         night = plan["kind"] == "video"  # re-encoding only in the night window, remux / audio any time
@@ -1021,6 +1054,10 @@ def convert(exe, path, owner, plan, info, tick=None, pending=None, intent=None):
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
+    finally:
+        for o in plan["out"]:
+            if o.get("file"):
+                os.remove(o["file"])
     if final != path:  # new path = new item anyway: keep its date. Same path: leave the new mtime so Jellyfin re-probes it
         try:
             os.utime(final, (time.time(), before))
@@ -1041,9 +1078,12 @@ RANK = {"remux": 0, "audio": 1, "video": 2}
 
 
 def order(job):
-    """Cheap jobs first, then shrinking (highest bitrate first: most space per hour), then the other re-encodes."""
+    """Cheap jobs first, then what no TV plays by itself (HEVC 12 bit, H.264 10 bit), then the other formats Jellyfin has to
+    convert while somebody watches, shrinking last (highest bitrate first: most space per hour)."""
     rank, path, _m, info, plan = job
-    return (rank, 0, -info["kbps"], path) if plan.get("shrink") else (rank, 1, 0, path)
+    if plan.get("shrink"):
+        return rank, 2, -info["kbps"], path
+    return rank, 0 if any(s["type"] == "video" and not s["cover"] and s["bits"] > 8 for s in info.get("streams", ())) else 1, 0, path
 
 
 def find_files():
@@ -1305,6 +1345,40 @@ def self_check():
     assert d(H264, AAC, "Subtitle: eia_608")["kind"] == "remux"
     cmd = build_cmd("ffmpeg", "a.avi", "b.mkv", d("Video: mpeg4 (Simple Profile), yuv420p, 853x479", AAC, ext=".avi"))
     assert "scale=trunc(iw/2)*2:trunc(ih/2)*2" in cmd and "libx265" in cmd and cmd[-1] == "b.mkv"
+    # HEVC 12 bit is re-encoded with room for its dense source; 4K faster; a track that got lost is noticed
+    def job(*lines, ext=".mkv"):
+        text = "Input #0, x, from 'f':\n  Duration: 01:00:00.00, start: 0.0, bitrate: 900 kb/s\n" + "\n".join(f"  Stream #0:{i}: {l}" for i, l in enumerate(lines))
+        i = parse_probe(text)
+        return i, decide(i, ext)
+    H12, FORCED = "Video: hevc (Rext), yuv420p12le(tv, bt709), 1280x720, 600 kb/s, 24 fps", "Subtitle: subrip (forced)"
+    i12, p12 = job(H12, AAC, FORCED, "Attachment: ttf")
+    c12 = build_cmd("ffmpeg", "a", "b", p12)
+    assert p12["kind"] == "video" and "yuv420p10le" in c12 and c12[c12.index("-preset:0") + 1] == "medium" and "vbv-maxrate=2400:" in " ".join(c12), c12
+    H12K = "Video: hevc (Rext), yuv420p12le(tv, bt2020nc/bt2020/smpte2084), 3840x2160, 6158 kb/s, 60 fps"
+    assert job(H12K, AAC)[1]["out"][0]["preset"] == "medium"
+    assert "vbv-maxrate=750:" in " ".join(build_cmd("ffmpeg", "a", "b", job("Video: mpeg4, yuv420p, 720x400, 600 kb/s, 25 fps", AAC)[1]))
+    N10 = "Video: hevc (Main 10), yuv420p10le(tv), 1280x720"
+    assert verify(i12, p12, job(N10, AAC, FORCED, "Attachment: ttf")[0]) == ""
+    for lost in ((N10, AAC, "Subtitle: subrip", "Attachment: ttf"), (N10, AAC, FORCED, FORCED.replace("Subtitle: subrip", "Data: bin"))):
+        assert verify(i12, p12, job(*lost)[0]) == "Spuren weichen ab"
+    assert "HDR" in verify(*job(H12K, AAC), job(N10, AAC)[0]) and verify(*job(H12K, AAC), job(HEVC10, AAC)[0]) == ""
+    iv, pv = job(H12, DTS, "Subtitle: eia_608")
+    assert verify(iv, pv, job(N10, "Audio: eac3, 48000 Hz, 5.1(side), fltp, 640 kb/s (default)", DTS.replace(" (default)", ""))[0]) == ""
+    ix, px = job("Video: mpeg4, yuv420p, 720x576", "Subtitle: xsub", ext=".divx")
+    assert [o["act"] for o in px["out"]] == ["hevc", "dvdsub"] and "dvdsub" in build_cmd("ffmpeg", "a", "b", px)
+    assert verify(ix, px, job(N10, "Subtitle: dvd_subtitle (dvdsub), 640x480")[0]) == ""
+    # a cover stays a cover: also one that an older version copied as a second film track; saved to a file it is attached
+    for mark in (" (attached pic)", ""):
+        ic, pc = job("Video: hevc (Main), yuv420p(tv), 1280x720", "Video: png, rgb24(pc), 1080x608" + mark, AAC)
+        assert pc["kind"] == "none" and ic["streams"][1]["cover"]
+    pc["out"][1]["file"] = "c.png"
+    cc = build_cmd("ffmpeg", "a", "b", pc)
+    assert "0:1" not in cc and cc[cc.index("-attach") + 1] == "c.png" and "-metadata:s:2" in cc and cc[cc.index("-c:1") + 1] == "copy"
+    assert job("Video: mjpeg, yuvj420p(pc), 640x480, 25 fps", AAC, ext=".avi")[1]["kind"] == "video"  # an old camera film
+    # what stutters while watching comes before what only saves space
+    big = job(H264.replace("1920x1080", "1920x1080, 9000 kb/s"), AAC)[0]
+    todo = [(2, "a", 0, big, shrink(big, decide(big, ".mkv"))), (2, "b", 0, *job("Video: mpeg4, yuv420p, 720x576", AAC)), (2, "z", 0, i12, p12), (0, "q", 0, *job(H264, ext=".mp4"))]
+    assert [t[1] for t in sorted(todo, key=order)] == ["q", "z", "b", "a"]
     # shrinking: only big SDR H.264; every track stays, PCM becomes FLAC
     def small(*lines, kb=9000):
         text = f"Input #0, x, from 'f':\n  Duration: 01:00:00.00, start: 0.0, bitrate: {kb} kb/s\n" + "\n".join(f"  Stream #0:{i}: {l}" for i, l in enumerate(lines))
@@ -1326,7 +1400,7 @@ def self_check():
     assert "fehlt" in covered(src, small(X265, AAC, SUB, "Attachment: ttf")[0]) and "Schriften" in covered(src, small(X265, AAC, FLAC, SUB)[0])
     assert "Bild" in covered(src, small(X265.replace("1920x1080", "1280x720"), AAC, FLAC, SUB, "Attachment: ttf")[0])
     jobs = [(2, "a", 0, {"kbps": 1}, {}), (2, "b", 0, {"kbps": 5}, {"shrink": True}), (2, "c", 0, {"kbps": 9}, {"shrink": True}), (0, "d", 0, {"kbps": 1}, {})]
-    assert [j[1] for j in sorted(jobs, key=order)] == ["d", "c", "b", "a"]
+    assert [j[1] for j in sorted(jobs, key=order)] == ["d", "a", "c", "b"]
     # probe parsing details
     assert channels_of(", 48000 Hz, 7.1, s32") == 8 and channels_of(", 44100 Hz, mono, fltp") == 1
     assert parse_probe("  Duration: 01:42:03.50, start: 0")["duration"] == 6123.5

@@ -1117,7 +1117,7 @@ const ART={lampe:'Lampe',schalter:'Schalter',heizung:'Heizung',rollladen:'Rollla
 let HA={},THINGS=null;  // THINGS: the open list, redraws only the devices, so nothing typed elsewhere gets lost
 async function things(){
   const r=await post('ha_liste');if(!r.ok)return;
-  let d=r.daten;const box=$('hal'),list=el('div'),find=el('input'),all=el('div');$('haurl').value=$('haurl').value||d.adresse;
+  let d=r.daten;const box=$('hal'),list=el('div'),find=el('input'),all=el('div'),room=el('div'),cam=el('div');$('haurl').value=$('haurl').value||d.adresse;
   find.type='search';find.placeholder='Gerät suchen';find.setAttribute('aria-label','Gerät suchen');
   const load=async()=>{const said=$('smsg').textContent,r=await post('ha_liste');if(!r.ok)return;$('smsg').textContent=said==='…'?'':said;d=r.daten;show()};
   const row=g=>{
@@ -1137,12 +1137,23 @@ async function things(){
     if(o.firstChild)e.append(o);
     return e;
   };
+  const rooms=()=>{const c=el('div');for(const r of d.raeume||[]){const e=el('div','ctl');
+    e.append(tickbox(r.name,r.an===r.von,v=>change(e,'ha_raum',r.name,v,load).then(x=>{if(x.code!==428)load()})),el('span','lab',r.an+' von '+r.von));c.append(e)}
+    if(!c.firstChild)c.append(el('div','lab','Home Assistant kennt noch keine Räume mit passenden Geräten. Ordne die Geräte dort einem Bereich zu.'));return c};
+  const who=()=>d.nutzer.filter(u=>u.admin||u.an);
+  const cams=()=>{const c=el('div');for(const k of d.kameras){const e=el('div','ctl');
+    e.append(tickbox(k.name,k.an,v=>post('ha_kam',k.id,v).then(load)),el('span','lab',k.raum));
+    if(k.an){const o=el('div','ctl');o.style.cssText='flex-basis:100%;margin:0 0 0 28px;color:var(--mute)';o.append(el('span','lab',k.nutzer.length?'Sehen dürfen:':'Noch niemand ausgewählt:'));
+      for(const u of who())o.append(tickbox(u.name,k.nutzer.includes(u.id),v=>post('ha_kam_nutzer',k.id,{nutzer:u.id,an:v==='an'}).then(load)));e.append(o)}
+    c.append(e)}
+    if(!d.kameras.length)c.append(el('div','lab','Home Assistant hat noch keine Kamera. Reolink hat dort eine eigene Integration, andere IP-Kameras gehen über ONVIF oder „Generic Camera“.'));return c};
   const show=()=>{
     const q=find.value.trim().toLowerCase();list.replaceChildren(...d.geraete.filter(g=>!q||(g.name+' '+g.raum+' '+(ART[g.art]||'')).toLowerCase().includes(q)).map(row));
     if(!d.verbunden)list.prepend(el('div','lab',!HA.an?'Home Assistant ist ausgeschaltet. Schalte oben „Home Assistant verbinden“ ein.':HA.schluessel?'Noch nicht verbunden. Die Geräte erscheinen von selbst, sobald die Verbindung steht.':'Trage zuerst oben Adresse und Schlüssel ein.'));
     else if(!d.geraete.length)list.append(el('div','lab','Verbunden, aber Home Assistant liefert keine Geräte. Darf der Benutzer, zu dem der Schlüssel gehört, sie dort sehen?'));
     const bar=el('div','ctl');bar.style.marginTop='12px';const b=(text,v)=>{const x=el('button',null,text);x.type='button';x.onclick=async()=>{const r=await change(bar,'ha_alle',undefined,v,load);if(r.code!==428)load()};return x};
     bar.append(b('Alle Geräte freigeben','an'),b('Alle abwählen','aus'));all.replaceChildren(bar);all.hidden=!d.verbunden&&!d.geraete.length;
+    room.replaceChildren(rooms());cam.replaceChildren(cams());
   };
   find.oninput=show;show();
   THINGS=()=>{if(HA.verbunden&&!d.verbunden)load()};
@@ -1153,7 +1164,9 @@ async function things(){
   b.onclick=()=>post('ha_film_werte',undefined,{geraet:tv,hell:+dim.value,pause:+up.value});f.append(b);
   const m=el('div','ctl');m.append(pick('Gerät für das Musiklicht',[['','Gerät wählen'],...d.abspieler.map(a=>[a.id,a.name])],d.musik.geraet,v=>post('ha_musik_geraet',undefined,v)));
   const h=t=>{const x=el('h3',null,t);x.style.marginTop='36px';return x};
-  box.replaceChildren(h('Was darf Fire Free schalten?'),el('div','lab','Angehakte Geräte erscheinen in den Apps und lassen sich dort schalten oder ansehen. Alles andere bleibt für Fire Free unsichtbar. Eine Szene schaltet alles, was in ihr steckt.'),all,find,list,
+  box.replaceChildren(h('Räume'),el('div','lab','Ein Haken gibt Lampen, Heizung, Rollläden, Szenen, Temperatur und Fenster eines Raums frei. Schalter, Unklares und alles, was eine Tür oder ein Tor öffnet, bleibt aus und steht unten einzeln.'),room,
+    h('Kameras'),el('div','lab','Jede Kamera ist aus, bis du sie anhakst und auswählst, wer sie sehen darf, auch bei Administratoren. Bilder werden nicht gespeichert. Das Bild beim Klingeln sehen alle, die „Zuhause“ benutzen dürfen.'),cam,
+    h('Was darf Fire Free schalten?'),el('div','lab','Angehakte Geräte erscheinen in den Apps und lassen sich dort schalten oder ansehen. Alles andere bleibt für Fire Free unsichtbar. Eine Szene schaltet alles, was in ihr steckt.'),all,find,list,
     h('Licht passt zum Film'),el('div','lab','Eine eigene Funktion: Nur Lampen, bei denen oben zusätzlich „Licht zum Film“ angehakt ist, werden beim Film dunkler. Dazu das Gerät wählen, auf dem du schaust.'),f,
     h('Licht folgt der Musik'),el('div','lab','Farblampen mit „Licht zur Musik“ nehmen die Farben des Covers an, solange auf diesem Gerät Musik läuft. Lampen, die aus sind, bleiben aus.'),m,
     h('Gute Nacht'),el('div','lab','Geräte mit „bei Gute Nacht aus“ gehen aus, wenn der Einschlaftimer abläuft oder du in der App auf „Gute Nacht“ drückst. Es geht nie etwas an oder auf.'),
@@ -2949,8 +2962,70 @@ def guarded(what, flags, fn):
         mediafix.unwant(what)
 
 
+def film_folders():
+    """Loose films get their own folder. Not while mediafix converts: then new_titles() tries again a few minutes later."""
+    c = ffconfig.CUR
+    if not any(os.path.isdir(m) for m in c.roots["filme"]) or not c.active("filmordner"):
+        mediafix.unwant("Filmordner")
+        return
+    try:
+        plans = [(m, movie_folders.plan(m)[0]) for m in c.roots["filme"] if os.path.isdir(m)]
+        plans = [(m, p) for m, p in plans if p]
+        if not plans or c.dry("filmordner"):
+            mediafix.unwant("Filmordner")
+        for movies, moves in plans:
+            if c.dry("filmordner"):
+                log(f"Filmordner (Probelauf): {len(moves)} lose Filme würden in eigene Ordner verschoben, nichts geändert: " + "; ".join(b for b, _ in moves[:10]))
+                continue
+            with mediafix.exclusive("Filmordner", log) as ok:
+                if ok:
+                    movie_folders.apply(movies, moves)
+                    log(f"✓ Filme: {len(moves)} lose Filme in eigene Ordner verschoben: " + "; ".join(b for b, _ in moves[:10]))
+                    api("/Library/Refresh", "POST")  # Jellyfin sees the new paths; their trailers follow in new_titles()
+    except Exception as e:
+        err("Filmordner", "Schritt abgebrochen", e)
+
+
+TITLES = None  # paths of the films and series the trailer and theme steps have looked at
+TITLE_QUERY = "/Items?Recursive=true&IncludeItemTypes=Movie,Series&CollapseBoxSetItems=false&Fields=Path,RemoteTrailers,LocalTrailerCount,ProductionYear,ProviderIds,OriginalTitle&EnableImages=false"
+
+
+def new_titles():
+    """Between two passes: a film or series that is new in Jellyfin, or was just moved into its folder, gets its trailer and
+    theme music within minutes instead of on the next day. One request, the steps see only these titles."""
+    global TITLES
+    c = ffconfig.CUR
+    if not c.dry("filmordner") and not someone_watches():  # a film that plays keeps its path; the trial run logs once per pass
+        film_folders()
+    if TITLES is None or not (c.on("trailer") or c.on("titelmusik")):
+        return
+    try:
+        new = [i for i in api(TITLE_QUERY)["Items"] if i.get("Path") not in TITLES and target_for(i)]
+    except Exception:  # Jellyfin is away: at the next look
+        return
+    if not new:
+        return
+    TITLES |= {i["Path"] for i in new}
+    KNOWN_TITLES.update({i["Id"]: i.get("Name") or "?" for i in new})
+    log(f"▶ Neu in Jellyfin: {len(new)} Titel: " + "; ".join(i.get("Name") or "?" for i in new[:10]))
+    got = 0
+    for what, key, step in (("Trailer", "trailer", trailers_once), ("Titelmusik", "titelmusik", themes_thread)):
+        if c.on(key):
+            stage_start(what)
+            try:
+                n = step(new)
+                got += n if isinstance(n, int) else n[0]
+                stage_end(what)
+            except Exception as e:
+                err(what, "Stufe abgebrochen", e)
+                stage_end(what, ok=False)
+    if got:
+        api("/Library/Refresh", "POST")
+
+
 def run_once(only=None):
     """`only`: one of PASSES (button "Nur das suchen"); None = everything."""
+    global TITLES
     reset_stages()
     if ffconfig.POLICY[0] is not None:  # a running service (not a test of one step)
         reload_config()
@@ -2978,25 +3053,7 @@ def run_once(only=None):
         guarded("Playlists", (PLAYLIST_FLAG,), playlists_once)
     except Exception as e:
         err("Playlists", "Schritt abgebrochen", e)
-    if not any(os.path.isdir(m) for m in c.roots["filme"]) or not c.active("filmordner"):
-        mediafix.unwant("Filmordner")
-    else:
-        try:
-            plans = [(m, movie_folders.plan(m)[0]) for m in c.roots["filme"] if os.path.isdir(m)]
-            plans = [(m, p) for m, p in plans if p]
-            if not plans or c.dry("filmordner"):
-                mediafix.unwant("Filmordner")
-            for movies, moves in plans:
-                if c.dry("filmordner"):
-                    log(f"Filmordner (Probelauf): {len(moves)} lose Filme würden in eigene Ordner verschoben, nichts geändert: " + "; ".join(b for b, _ in moves[:10]))
-                    continue
-                with mediafix.exclusive("Filmordner", log) as ok:
-                    if ok:
-                        movie_folders.apply(movies, moves)
-                        log(f"✓ Filme: {len(moves)} lose Filme in eigene Ordner verschoben: " + "; ".join(b for b, _ in moves[:10]))
-                        api("/Library/Refresh", "POST")  # Jellyfin sees the new paths; their trailers follow on the next pass
-        except Exception as e:
-            err("Filmordner", "Schritt abgebrochen", e)
+    film_folders()
     if only not in (None, "mixe"):
         pass  # another step was asked for
     elif c.active("mix_erkennen") and c.roots["musik"] and musicfix.have_mutagen():
@@ -3023,7 +3080,8 @@ def run_once(only=None):
         return
     items = []
     if need["trailers"] or need["themes"]:
-        items = api("/Items?Recursive=true&IncludeItemTypes=Movie,Series&CollapseBoxSetItems=false&Fields=Path,RemoteTrailers,LocalTrailerCount,ProductionYear,ProviderIds,OriginalTitle&EnableImages=false")["Items"]
+        items = api(TITLE_QUERY)["Items"]
+        TITLES = {i["Path"] for i in items if target_for(i)}
         KNOWN_TITLES.clear()
         KNOWN_TITLES.update({i["Id"]: i.get("Name") or "?" for i in items if i.get("Id")})
         log(f"▶ Durchlauf: {len(items)} Titel in Jellyfin (Filme und Serien)")
@@ -3523,6 +3581,61 @@ def settings_checks(post):
     assert callable(g.get("finalize"))
 
 
+def new_titles_check():
+    """A film that was moved or is new gets its trailer and theme between two passes: once, and only this one."""
+    import tempfile
+    g = globals()
+    names = ("api", "log", "someone_watches", "trailers_once", "themes_thread", "TITLES", "stage_start", "stage_end")
+    keep, cur, plan, calls, refreshed = {k: g[k] for k in names}, ffconfig.CUR, movie_folders.plan, [], []
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            old, moved = os.path.join(d, "A.mkv"), os.path.join(d, "A", "A.mkv")
+            os.mkdir(os.path.join(d, "A"))
+            open(moved, "w").close()
+            items, on = [{"Id": "1", "Name": "A", "Type": "Movie", "Path": old}], {"trailer", "titelmusik", "filmordner"}
+            ffconfig.CUR = type("C", (), {"on": lambda s, k: k in on, "active": lambda s, k: k in on, "dry": lambda s, k: False,
+                                          "video_roots": lambda s: [d], "roots": {"filme": [d]}})()
+            g.update(api=lambda path, method="GET": refreshed.append(path) if method == "POST" else {"Items": list(items)}, log=lambda m: None, TITLES=set(), someone_watches=lambda: False,
+                     trailers_once=lambda i: calls.append(("t", i[0]["Path"], len(i))) or (1, 0, False),
+                     themes_thread=lambda i: calls.append(("m", i[0]["Path"], len(i))) or 0, stage_start=lambda n: None, stage_end=lambda n, ok=True: None)
+            movie_folders.plan = lambda m: ([], [])
+            new_titles()
+            assert not calls  # Jellyfin still names the old path
+            items[0] = dict(items[0], Path=moved)
+            new_titles()
+            assert calls == [("t", moved, 1), ("m", moved, 1)] and refreshed == ["/Library/Refresh"]
+            new_titles()
+            assert len(calls) == 2  # a second look does nothing
+            on -= {"trailer", "titelmusik"}
+            g["TITLES"] = set()
+            new_titles()
+            assert len(calls) == 2 and not g["TITLES"]
+            on.add("trailer")
+            g["TITLES"] = None  # no pass has looked yet: not every title is "new"
+            new_titles()
+            assert len(calls) == 2
+            # films wait for the running conversion and are moved at the next look; until then no new conversion starts
+            did = []
+            movie_folders.plan, apply = lambda m: ([("B", ["B.mkv"])], []), movie_folders.apply
+            movie_folders.apply = lambda *a: did.append(a)
+            try:
+                with mediafix.BUSY:
+                    new_titles()
+                    assert not did and mediafix.holding()
+                g["someone_watches"] = lambda: True
+                new_titles()
+                assert not did
+                g["someone_watches"] = lambda: False
+                new_titles()
+                assert did and not mediafix.holding()
+            finally:
+                movie_folders.apply = apply
+        finally:
+            movie_folders.plan, ffconfig.CUR = plan, cur
+            mediafix.unwant("Filmordner")
+            g.update(keep)
+
+
 def playlog_settings_check():
     """The administrator's choice through do_settings(), and the one-heavy-job rule between alignment and karaoke."""
     import tempfile
@@ -3776,6 +3889,7 @@ def self_check():
         stories.self_check()
         appapi.self_check()
         api_http_check()
+        new_titles_check()
         playlog_settings_check()
         backup_check()
         _self_check()
@@ -4260,6 +4374,7 @@ if __name__ == "__main__":
         while (left := end - time.time()) > 0 and not WAKE_MAIN.wait(min(MIX_EVERY, left)):
             if wait != 600 and auto_on():
                 quick_mix()
+                new_titles()
         # Restart only between two conversions: one can take days (it sleeps outside CONVERT_HOURS), and waiting for it
         # here would stop all passes. Busy -> next pass with the code already loaded.
         mediafix.want("Neustart")  # no NEW conversion from now on, else back-to-back ones would never leave a gap

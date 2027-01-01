@@ -1,7 +1,7 @@
 """Home Assistant for the apps: the only place that holds its address and key.
 
 One thread keeps a WebSocket open (states, rooms, changes), actions and camera pictures go over REST. The apps see only
-what the owner ticked on the status page and may only do what ACTIONS lists; there is no free service call. Everything
+what the owner ticked on the status page and may only do what do() lists; there is no free service call. Everything
 that can end up in a log or an answer is a text of this file, never one of Home Assistant or of an exception: those can
 contain the key."""
 import base64
@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import secrets
 import socket
 import ssl
 import struct
@@ -46,6 +47,12 @@ STATES = {"on": "an", "off": "aus", "open": "offen", "closed": "geschlossen", "o
           "pending": "wartet", "triggered": "ausgelöst"}
 PICTURES = ("image/jpeg", "image/png", "image/webp")
 MAX_PICTURE, MAX_FRAME = 4 << 20, 32 << 20
+MAX_PART = 24 << 20  # one piece of a live picture, a few seconds of 4K at most
+EASY = {"light", "climate", "cover", "scene"}  # what a whole room releases, besides sensors of these classes. A switch may drive anything: one by one
+EASY_CLASSES = {"temperature", "humidity", "window", "door", "opening", "garage_door"}
+SCENE_PARTS = {"light", "switch", "input_boolean", "climate", "cover", "fan", "media_player"}  # anything else in a scene: nobody can say what it does
+LIVE_FILE = re.compile(r"(?:master_playlist|playlist)\.m3u8|init\.mp4|segment/\d{1,9}(?:\.\d{1,5})?\.m4s", re.A)
+LIVE_URL = re.compile(r"(/api/hls/[a-f0-9]{16,128}/)master_playlist\.m3u8", re.A)
 FAR, REFUSED = "Home Assistant ist nicht erreichbar. Stimmt die Adresse? Namen mit .local gehen hier meist nicht, nimm die IP-Adresse.", "Home Assistant lehnt den Schlüssel ab. Bitte einen neuen eintragen."
 NO_CERT = "Das Zertifikat von Home Assistant wird nicht anerkannt. Im Heimnetz hilft meist die Adresse mit http://."
 
@@ -162,6 +169,28 @@ class Socket:
         return out if isinstance(out, dict) else {}
 
 
+def signed_in(access, timeout=10):
+    """An open connection Home Assistant has accepted the key on."""
+    ws = Socket(access[0], timeout)
+    try:
+        word = lambda: next(m for m in iter(ws.read, None) if m).get("type")  # noqa: E731  (a ping may come in between)
+        if word() != "auth_required":
+            raise Down(FAR)
+        ws.send({"type": "auth", "access_token": access[1]})
+        answer = word()
+        if answer == "auth_invalid":
+            raise Refused(REFUSED)
+        if answer != "auth_ok":
+            raise Down(FAR)
+        return ws
+    except OSError:
+        ws.close()
+        raise Down(FAR) from None
+    except Down:
+        ws.close()
+        raise
+
+
 def number(v, low, high):
     """`v` when it is a real number in the range (JSON knows true and NaN too), else None."""
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and low <= v <= high else None
@@ -172,6 +201,9 @@ def words_of(eid, name):
 
 
 class Home:
+    SURE = 2  # seconds an app that asks for it waits for the new state
+    STILL, FRESH = 10, 1  # seconds a camera picture is good for: on the page / of an opened camera
+    LIVE, IDLE, LIVE_ALL, LIVE_EACH, LIVE_BYTES = 600, 45, 4, 2, 600 << 20  # per live picture: seconds, seconds unused; at a time: all, one user; bytes
     SETTLE, END, STALE = 8, 15, 600  # seconds: a fade is over / the film is over / a remembered state is worth nothing any more
 
     def __init__(self, folder, log, ask, on, load, save):
@@ -186,6 +218,9 @@ class Home:
         d = load(self.choice_file, {})
         d = d if isinstance(d, dict) else {}
         self.devices, self.users = dict(d.get("geraete") or {}), list(d.get("nutzer") or [])
+        # apart from the devices, so nothing that works on "all devices" ever releases one; camera -> who may see it, administrators too only when ticked
+        self.cams = {e: list(u) for e, u in (d.get("kameras") or {}).items()}
+        self.eyes, self.stills, self.live = threading.BoundedSemaphore(8), {}, {}  # own places: a hanging camera must not block the lamps
         self.film = dict({"geraet": "", "hell": 10, "pause": 40}, **(d.get("film") or {}))
         self.running = load(self.film_file, None) or None  # the film light in progress; survives the daily restart
         self.music, self.tune_file = dict({"geraet": ""}, **(d.get("musik") or {})), os.path.join(folder, "homeassistant_musik.json")
@@ -265,20 +300,8 @@ class Home:
 
     def session(self, access):
         """One connection, until it breaks (Down) or is no longer wanted (returns)."""
-        ws = Socket(access[0])
+        ws = signed_in(access)
         try:
-            try:
-                word = lambda: next(m for m in iter(ws.read, None) if m).get("type")  # noqa: E731  (a ping may come in between)
-                if word() != "auth_required":
-                    raise Down(FAR)
-                ws.send({"type": "auth", "access_token": access[1]})
-                answer = word()
-                if answer == "auth_invalid":
-                    raise Refused(REFUSED)
-                if answer != "auth_ok":
-                    raise Down(FAR)
-            except OSError:
-                raise Down(FAR) from None
             ids, asked = {}, 0
 
             def send(kind, **more):
@@ -392,18 +415,19 @@ class Home:
             if slot:
                 slot["da"].set()
 
-    def rest(self, method, path, body=None, raw=False):
+    def rest(self, method, path, body=None, raw=False, slots=None, timeout=10, limit=MAX_PICTURE):
         access = self.access()
         if not access:
             raise Down("Es ist kein Zugang zu Home Assistant hinterlegt.")
         head = {"Authorization": "Bearer " + access[1], "Content-Type": "application/json"}
-        if not self.slots.acquire(timeout=5):
+        slots = slots or self.slots
+        if not slots.acquire(timeout=5):
             raise Down("Home Assistant ist gerade beschäftigt.")
         try:
             req = urllib.request.Request(access[0] + path, data=None if body is None else json.dumps(body).encode(), method=method, headers=head)
-            with OPENER.open(req, timeout=10) as r:
-                data = r.read(MAX_PICTURE + 1)
-                if raw and len(data) > MAX_PICTURE:
+            with OPENER.open(req, timeout=timeout) as r:
+                data = r.read(limit + 1)
+                if raw and len(data) > limit:
                     raise Down("Das Kamerabild ist zu groß.")
                 return (r.headers.get_content_type(), data) if raw else None
         except urllib.error.HTTPError as e:
@@ -412,7 +436,112 @@ class Home:
         except (OSError, ValueError, http.client.HTTPException):
             raise Down("Home Assistant antwortet gerade nicht.") from None
         finally:
-            self.slots.release()
+            slots.release()
+
+    # ---- cameras: every request asks again whether this user may, so a tick taken away also ends a running picture
+    def sees(self, eid, uid):
+        with self.lock:
+            return uid in self.cams.get(eid, ()) and eid in self.states
+
+    def cameras(self, uid):
+        with self.lock:
+            out = [{"id": d["id"], "name": d["name"], "raum": d["raum"], "erreichbar": d["erreichbar"]} for d in (self.shown(e) for e in self.cams if self.sees(e, uid))]
+        return sorted(out, key=lambda d: (d["raum"] == "", d["raum"].lower(), d["name"].lower()))
+
+    def still(self, eid, live):
+        """One picture for everybody who asks within STILL (small, for the page) or FRESH (large, camera is open) seconds. Memory only."""
+        with self.lock:
+            slot = self.stills.setdefault((eid, live), {"lock": threading.Lock(), "zeit": 0, "bild": None})
+        if not slot["lock"].acquire(timeout=12):
+            return 503, {"text": "Die Kamera antwortet gerade nicht."}
+        try:
+            if time.time() - slot["zeit"] > (5 if not slot["bild"] else self.FRESH if live else self.STILL):  # one that does not answer is left alone for a moment
+                slot["bild"] = None
+                try:  # Home Assistant scales only when both are given
+                    kind, data = self.rest("GET", f"/api/camera_proxy/{eid}?" + ("width=1280&height=720" if live else "width=640&height=360"), raw=True, slots=self.eyes, limit=2 * MAX_PICTURE)
+                    if kind in PICTURES and data:
+                        slot["bild"] = (kind, data)
+                except Down:
+                    pass
+                slot["zeit"] = time.time()
+            return (200, slot["bild"]) if slot["bild"] else (503, {"text": "Die Kamera antwortet gerade nicht."})
+        finally:
+            slot["lock"].release()
+
+    def sweep(self):
+        """Forgets live pictures nobody watches any more and old stills. Home Assistant itself stops a stream 30 s after the last request."""
+        now = time.time()
+        with self.lock:
+            self.live = {k: v for k, v in self.live.items() if v["bis"] > now and v["zuletzt"] > now - self.IDLE and v["bytes"] < self.LIVE_BYTES and self.sees(v["id"], v["nutzer"])}
+            self.stills = {k: v for k, v in self.stills.items() if v["lock"].locked() or v["zeit"] > now - 60 and k[0] in self.cams}
+
+    def watch(self, eid, uid):
+        """-> {"art": "video", ...} with a playlist of ours, or {"art": "bilder"}: ask for stills instead."""
+        stills = {"art": "bilder", "takt": self.FRESH}
+        with self.lock:
+            feat, name = ((self.states.get(eid) or {}).get("attributes") or {}).get("supported_features"), secrets.token_hex(16)
+            if not isinstance(feat, int) or not feat & 2:
+                return 200, stills
+            self.sweep()
+            mine = [k for k, v in self.live.items() if v["nutzer"] == uid]
+            for k in mine[:max(0, len(mine) + 1 - self.LIVE_EACH)]:  # the oldest: most likely left over from an app that was killed
+                del self.live[k]
+            if len(self.live) >= self.LIVE_ALL:
+                return 429, {"text": "Es laufen schon zu viele Livebilder."}
+            now = time.time()
+            self.live[name] = {"id": eid, "nutzer": uid, "bis": now + self.LIVE, "zuletzt": now, "bytes": 0, "pfad": ""}
+        path = ""
+        try:
+            path = self.stream_path(eid)
+        except Down as e:
+            self.log(f"✗ Home Assistant: kein Livebild: {e}")
+        with self.lock:
+            v = self.live.get(name)
+            if not path or not v:
+                self.live.pop(name, None)
+                return 200, stills
+            v["pfad"] = path
+        return 200, {"art": "video", "nr": name, "liste": f"/api/zuhause/live/{name}/master_playlist.m3u8", "sekunden": self.LIVE}
+
+    def stream_path(self, eid):
+        """Where Home Assistant serves this camera's video. An own short connection: writing on the long one from here would mix with its reader."""
+        access = self.access()
+        if not access:
+            raise Down("Es ist kein Zugang zu Home Assistant hinterlegt.")
+        ws = signed_in(access)
+        try:
+            ws.sock.settimeout(20)  # it asks the camera first
+            ws.send({"id": 1, "type": "camera/stream", "entity_id": eid, "format": "hls"})
+            m = next(m for m in iter(ws.read, None) if m.get("id") == 1)
+        except OSError:
+            raise Down("Home Assistant antwortet gerade nicht.") from None
+        finally:
+            ws.close()
+        url = (m.get("result") or {}).get("url") if m.get("success") is True else None
+        found = LIVE_URL.fullmatch(url) if isinstance(url, str) else None
+        if not found:
+            raise Down("Die Kamera liefert kein Video.")
+        return found[1]
+
+    def live_part(self, name, file, q, uid):
+        """A playlist or piece of the video. The app only ever knows our number, never Home Assistant's path."""
+        self.sweep()
+        with self.lock:
+            v = self.live.get(name)
+            if not v or v["nutzer"] != uid or not v["pfad"] or not LIVE_FILE.fullmatch(file):
+                return 404, {"text": "Das Livebild ist beendet."}
+            v["zuletzt"], path = time.time(), v["pfad"] + file
+        wait = {k: q[k] for k in ("_HLS_msn", "_HLS_part") if re.fullmatch(r"\d{1,9}", q.get(k, ""), re.A)}  # low latency: the answer waits for the next piece
+        text = file.endswith(".m3u8")
+        try:
+            data = self.rest("GET", path + ("?" + urllib.parse.urlencode(wait) if wait and text else ""), raw=True, slots=self.eyes, timeout=25 if text else 10, limit=MAX_PART)[1]
+            if text and not own_files_only(data):
+                raise Down("Die Kamera liefert kein Video.")
+        except Down as e:
+            return 503, {"text": str(e)}
+        with self.lock:
+            v["bytes"] += len(data)
+        return 200, ("application/vnd.apple.mpegurl" if text else "video/mp4", data)
 
     # ---- what a device is and can do
     def shown(self, eid):
@@ -422,7 +551,9 @@ class Home:
         a, state, domain = s.get("attributes") or {}, s.get("state"), eid.split(".")[0]
         gone = state == "unavailable" or not s or (state == "unknown" and domain not in ("scene", "event"))
         out = {"id": eid, "name": str(a.get("friendly_name") or eid), "raum": room, "art": "klingel" if pick.get("melden") == "klingel" else KINDS.get(domain, "sensor"),
-               "heikel": risky(eid, a), "erreichbar": not gone, "an": None, "zustand": "nicht erreichbar" if gone else STATES.get(state, str(state)), "aktionen": []}
+               "heikel": risky(eid, a) or domain == "scene" and self.scene(eid) == "heikel", "erreichbar": not gone, "an": None, "zustand": "nicht erreichbar" if gone else STATES.get(state, str(state)), "aktionen": []}
+        if isinstance(a.get("device_class"), str):
+            out["klasse"] = a["device_class"]  # Home Assistant's own word: window, door, temperature ...
         if gone:
             return out
         acts, feat = out["aktionen"], a.get("supported_features")
@@ -462,13 +593,34 @@ class Home:
             out["zustand"] = "" if state == "unknown" else "zuletzt ausgelöst"
         return out
 
-    def apps(self, device=""):
+    def scene(self, eid):
+        """What a scene would switch: "" harmless, "heikel" a door or the like is in it, "unbekannt" Home Assistant does not say (scenes of a bridge)."""
+        with self.lock:
+            parts = ((self.states.get(eid) or {}).get("attributes") or {}).get("entity_id")
+            if not isinstance(parts, list) or not parts:
+                return "unbekannt"
+            parts = [e for e in parts if isinstance(e, str)]
+            if any(risky(e, (self.states.get(e) or {}).get("attributes") or {}) for e in parts):
+                return "heikel"
+            return "" if all(e in self.states and e.split(".")[0] in SCENE_PARTS for e in parts) else "unbekannt"
+
+    def careful(self, eid):
+        """Needs its own yes before it is released."""
+        return self.shown(eid)["heikel"] or eid.startswith("scene.") and self.scene(eid) != ""
+
+    def easy(self, eid):
+        """Part of "the whole room"."""
+        a = (self.states.get(eid) or {}).get("attributes") or {}
+        return not self.careful(eid) and (eid.split(".")[0] in EASY or eid.startswith(("sensor.", "binary_sensor.")) and a.get("device_class") in EASY_CLASSES)
+
+    def apps(self, device="", uid=""):
         """GET /api/zuhause."""
         on = self.on("homeassistant")
         ready = on and self.connected
         with self.lock:
             all_ = sorted((self.shown(e) for e in self.devices if e in self.states), key=lambda d: (d["raum"] == "", d["raum"].lower(), d["name"].lower())) if ready else []
         return {"an": on, "bereit": ready, "gutenacht": len(self.night()) if on else 0, "musiklicht": self.follows(device), "fehler": "" if ready or not on else self.fault or ("Home Assistant wird verbunden." if self.access() else "Es ist kein Zugang zu Home Assistant hinterlegt."),
+                "kameras": self.cameras(uid) if ready else [],
                 "geraete": [d for d in all_ if d["art"] != "szene"], "szenen": [{"id": d["id"], "name": d["name"], "raum": d["raum"], "heikel": d["heikel"]} for d in all_ if d["art"] == "szene"]}
 
     def allowed(self, uid, admin):
@@ -479,28 +631,48 @@ class Home:
         if not self.allowed(uid, admin):
             return 403, {"text": "Dieser Benutzer darf das Zuhause nicht steuern."}
         if method == "GET" and not what:
-            return 200, self.apps(device)
+            return 200, self.apps(device, uid)
         if not self.on("homeassistant"):
             return 503, {"text": "Home Assistant ist in Fire Free ausgeschaltet."}
         if method == "GET" and what == ["meldungen"]:
             since = q.get("seit", "")
             with self.lock:  # without a number: only where to start, not what happened before
-                return 200, {"stand": self.last, "meldungen": [n for n in self.news if n["nr"] > int(since)] if re.fullmatch(r"\d{1,16}", since, re.A) else []}
+                new = [n for n in self.news if n["nr"] > int(since)] if re.fullmatch(r"\d{1,16}", since, re.A) else []
+                cam = lambda n: (self.devices.get(n["id"]) or {}).get("kamera") or ""  # noqa: E731
+                return 200, {"stand": self.last, "meldungen": [dict(n, kamera=cam(n)) if self.sees(cam(n), uid) else n for n in new]}
         if method == "GET" and what == ["bild"]:
             nr = q.get("nr", "")
             slot = self.pictures.get(int(nr)) if re.fullmatch(r"\d{1,16}", nr, re.A) else None
             if slot:
                 slot["da"].wait(12)
             return (200, slot["bild"]) if slot and slot["bild"] else (404, {"text": "Kein Bild vorhanden."})
-        if method == "POST" and what == ["geraet"]:
+        if what[:1] in (["kamera"], ["live"]) and not self.connected:
+            return 503, {"text": self.fault or "Home Assistant ist noch nicht verbunden."}
+        if method == "GET" and what == ["kamera"]:
+            return self.still(q["id"], q.get("live") == "1") if self.sees(q.get("id"), uid) else (404, {"text": "Diese Kamera ist nicht freigegeben."})
+        if method == "GET" and len(what) in (3, 4) and what[0] == "live":
+            return self.live_part(what[1], "/".join(what[2:]), q, uid)
+        if method == "POST" and len(what) == 3 and what[0] == "live" and what[2] == "ende":
+            with self.lock:
+                if (self.live.get(what[1]) or {}).get("nutzer") == uid:
+                    del self.live[what[1]]
+            return 200, {"text": "Beendet."}
+        if method == "POST" and what in (["geraet"], ["live"]):
             try:
                 d = json.loads(body)
             except ValueError:
                 d = None
             if not isinstance(d, dict):
                 return 400, {"text": "Unbekannte Aktion."}
+            if what == ["live"]:
+                return self.watch(d["id"], uid) if isinstance(d.get("id"), str) and self.sees(d["id"], uid) else (404, {"text": "Diese Kamera ist nicht freigegeben."})
+            sure = d.get("warten") is True and isinstance(d.get("id"), str)  # older apps do not ask and get the short answer at once
+            before = (self.shown(d["id"]), (self.states.get(d["id"]) or {}).get("state")) if sure else None
             code, text = self.do(d.get("id"), d.get("aktion"), d.get("wert"), d.get("dauer"))
-            return code, {"text": text}
+            if not sure or code != 200:
+                return code, {"text": text}
+            fade = d.get("dauer") or 0
+            return code, dict({"text": text}, **self.settled(d["id"], d["aktion"], d.get("wert"), *before, self.SURE + min(fade, 2)))
         if method == "POST" and what == ["gutenacht"]:
             return self.good_night()
         if method == "POST" and what == ["musiklicht"]:
@@ -549,6 +721,21 @@ class Home:
         except Down as e:
             return 503, str(e)
         return 200, "Erledigt."
+
+    def settled(self, eid, act, v, was, state, seconds):
+        """Waits until Home Assistant reports what was asked for. Not confirmed is no failure: a thermostat with a battery answers late."""
+        end = time.time() + seconds
+        while True:
+            with self.lock:
+                d, now = self.shown(eid), (self.states.get(eid) or {}).get("state")
+            ok = {"an": d["an"] is True, "aus": d["an"] is False, "umschalten": d["an"] != was["an"], "helligkeit": d["an"] is True and abs((d.get("helligkeit") or 0) - (v if act == "helligkeit" else 0)) <= 5,
+                  "farbe": d.get("farbe") is not None and (d["farbe"] != was.get("farbe") or d["farbe"] == str(v).lower()), "soll": d.get("soll") == v,
+                  "position": now in ("opening", "closing") or abs((-99 if d.get("position") is None else d["position"]) - (v if act == "position" else 0)) <= 5,
+                  "auf": now in ("opening", "open"), "zu": now in ("closing", "closed"), "stopp": now not in ("opening", "closing"),
+                  "abschliessen": now in ("locking", "locked"), "starten": now != state}[act]
+            if ok or time.time() >= end:
+                return {"bestaetigt": ok, "geraet": d}
+            time.sleep(0.05)
 
     def let_go(self, eid, colour):
         """Switched by hand in an app: that light no longer belongs to the film (or, for its colour, to the music)."""
@@ -615,20 +802,26 @@ class Home:
 
     # ---- choices of the owner (status page, administrator)
     def keep(self):
-        self.save(self.choice_file, {"geraete": self.devices, "nutzer": self.users, "film": self.film, "musik": self.music})
+        self.save(self.choice_file, {"geraete": self.devices, "nutzer": self.users, "film": self.film, "musik": self.music, "kameras": self.cams})
 
     def offered(self):
         """What the page lists: everything of a kind the apps can show, without what Home Assistant itself hides."""
         return [e for e in self.states if e.split(".")[0] in KINDS and ENTITY.fullmatch(e) and (e not in self.hidden or e in self.devices)]
 
-    def tick_all(self, on, sure):
-        """All at once, but never a delicate one: those need their own confirmation each."""
+    def tick_all(self, on, sure, room=None):
+        """All at once, or what is easy to judge in one room, but never a delicate one: those need their own confirmation each."""
         with self.lock:
             if on:
                 if not self.connected:
                     return 409, "Home Assistant ist noch nicht verbunden."
-                rest = [e for e in self.offered() if e not in self.devices]
-                new = [e for e in rest if not risky(e, self.states[e].get("attributes") or {})]
+                rest = [e for e in self.offered() if e not in self.devices and (room is None or self.rooms.get(e) == room)]
+                if room is not None:
+                    new = [e for e in rest if self.easy(e)]
+                    self.devices.update((e, {}) for e in new)
+                    self.keep()
+                    left = len(rest) - len(new)
+                    return 200, f"{amount(len(new), 'Gerät', 'Geräte')} freigegeben." + (f" {left} {'bleibt' if left == 1 else 'bleiben'} aus und {'lässt' if left == 1 else 'lassen'} sich einzeln freigeben." if left else "")
+                new = [e for e in rest if not self.careful(e)]
                 left = len(rest) - len(new)
                 stay = f" {left} {'heikles bleibt' if left == 1 else 'heikle bleiben'} aus." if left else ""
                 if not new:
@@ -639,9 +832,10 @@ class Home:
                 self.devices.update((e, {}) for e in new)
                 self.keep()
                 return 200, f"{amount(len(new), 'Gerät', 'Geräte')} freigegeben.{stay}"
-            if not self.devices:
+            gone = [e for e in self.devices if room is None or self.rooms.get(e) == room]
+            if not gone:
                 return 200, "Es ist nichts freigegeben."
-            picks, n = list(self.devices.values()), len(self.devices)
+            picks, n = [self.devices[e] for e in gone], len(gone)
             if not sure:
                 lost = [amount(k, *w) for k, w in ((sum(bool(p.get("film")) for p in picks), ("Lampe fürs Filmlicht", "Lampen fürs Filmlicht")),
                                                    (sum(bool(p.get("musik")) for p in picks), ("Lampe fürs Musiklicht", "Lampen fürs Musiklicht")),
@@ -650,7 +844,8 @@ class Home:
                                                    (sum(p.get("melden") == "klingel" for p in picks), ("Klingel", "Klingeln")),
                                                    (sum(bool(p.get("kamera")) for p in picks), ("Kamera", "Kameras"))) if k]
                 return 428, f"{amount(n, 'Gerät', 'Geräte')} abwählen?" + (f" Auch weg ist dann die Auswahl: {', '.join(lost)}." if lost else "")
-            self.devices.clear()
+            for e in gone:
+                del self.devices[e]
             self.keep()
             return 200, f"{amount(n, 'Gerät', 'Geräte')} abgewählt."
 
@@ -671,9 +866,12 @@ class Home:
                 rows.append({"id": eid, "name": d["name"], "raum": d["raum"], "art": KINDS[eid.split(".")[0]], "heikel": d["heikel"], "an": pick is not None, "meldbar": tellable(eid, self.states.get(eid) or {}),
                              "melden": (pick or {}).get("melden") or "nein", "kamera": (pick or {}).get("kamera") or "", "filmbar": filmable(eid, d["heikel"]), "film": bool((pick or {}).get("film")),
                              "nacht": bool((pick or {}).get("nacht")), "musikbar": colourful(eid, self.states.get(eid)), "musik": bool((pick or {}).get("musik"))})
-            cams = [{"id": e, "name": self.shown(e)["name"]} for e in self.states if e.startswith("camera.") and ENTITY.fullmatch(e)]
+            cams = [{"id": e, "name": self.shown(e)["name"], "raum": self.rooms.get(e, ""), "an": e in self.cams, "nutzer": self.cams.get(e, [])}
+                    for e in dict.fromkeys([*self.states, *self.cams]) if e.startswith("camera.") and ENTITY.fullmatch(e)]
+            easy = [(self.rooms.get(e), e in self.devices) for e in self.offered() if self.rooms.get(e) and self.easy(e)]
         rows.sort(key=lambda d: (d["raum"] == "", d["raum"].lower(), d["name"].lower()))
-        return 200, "", {"verbunden": self.connected, "adresse": access[0] if access else "", "geraete": rows, "kameras": cams, "nutzer": users, "abspieler": players, "film": self.film, "musik": self.music}
+        return 200, "", {"verbunden": self.connected, "adresse": access[0] if access else "", "geraete": rows, "kameras": cams,
+                         "raeume": [{"name": n, "von": sum(x == n for x, _ in easy), "an": sum(on for x, on in easy if x == n)} for n in sorted({x for x, _ in easy}, key=str.lower)], "nutzer": users, "abspieler": players, "film": self.film, "musik": self.music}
 
     def settings(self, act, key, body):
         """The ha_... actions of POST /einstellungen -> (code, text, data)."""
@@ -686,6 +884,32 @@ class Home:
             return self.listing()
         if act == "ha_alle":
             return (*self.tick_all(v == "an", body.get("bestaetigt") is True), None) if v in ("an", "aus") else (400, "unbekannte Einstellung", None)
+        if act == "ha_raum":
+            return (*self.tick_all(v == "an", body.get("bestaetigt") is True, key), None) if v in ("an", "aus") and key and isinstance(key, str) else (400, "unbekannte Einstellung", None)
+        if act == "ha_kam":
+            with self.lock:
+                if v == "aus" and key in self.cams if isinstance(key, str) else False:
+                    del self.cams[key]
+                    text = "Nicht mehr zu sehen."
+                elif v == "an" and isinstance(key, str) and key.startswith("camera.") and ENTITY.fullmatch(key) and key in self.states:
+                    self.cams.setdefault(key, [])
+                    text = "Freigegeben. Wähle jetzt, wer sie sehen darf."
+                else:
+                    return 404, "Diese Kamera gibt es in Home Assistant nicht.", None
+                self.keep()
+            self.sweep()
+            return 200, text, None
+        if act == "ha_kam_nutzer":
+            who = v.get("nutzer") if isinstance(v, dict) else None
+            if not isinstance(who, str) or not re.fullmatch(r"[0-9a-f-]{32,36}", who, re.A) or v.get("an") not in (True, False):
+                return 400, "unbekannter Benutzer", None
+            with self.lock:
+                if not isinstance(key, str) or key not in self.cams:
+                    return 409, "Bitte zuerst die Kamera anhaken.", None
+                self.cams[key] = [u for u in self.cams[key] if u != who] + [who] * v["an"]
+                self.keep()
+            self.sweep()
+            return 200, "Darf die Kamera jetzt sehen." if v["an"] else "Darf die Kamera nicht mehr sehen.", None
         if act == "ha_film_werte":
             if not isinstance(v, dict) or not isinstance(v.get("geraet"), str) or len(v["geraet"]) > 200 or number(v.get("hell"), 0, 100) is None or number(v.get("pause"), 0, 100) is None:
                 return 400, "Bitte Werte von 0 bis 100 eingeben.", None
@@ -705,6 +929,8 @@ class Home:
                 return 400, "unbekannter Benutzer", None
             with self.lock:
                 self.users = [u for u in self.users if u != key] + [key] * (v == "an")
+                if v == "aus":  # ticked again later must not bring the cameras back
+                    self.cams = {e: [u for u in who if u != key] for e, who in self.cams.items()}
                 self.keep()
             return 200, "Darf jetzt schalten." if v == "an" else "Darf nicht mehr schalten.", None
         with self.lock:
@@ -716,7 +942,9 @@ class Home:
             if not s or key.split(".")[0] not in KINDS or not ENTITY.fullmatch(key):
                 return 404, "Dieses Gerät gibt es in Home Assistant nicht.", None
             if act == "ha_geraet" and v == "an":
-                if risky(key, s.get("attributes") or {}) and body.get("bestaetigt") is not True:
+                if self.careful(key) and body.get("bestaetigt") is not True:
+                    if not self.shown(key)["heikel"]:
+                        return 428, f"Home Assistant sagt nicht, was die Szene {self.shown(key)['name']} schaltet. Trotzdem freigeben?", None
                     return 428, f"{self.shown(key)['name']} ist heikel (Tür, Tor, Schloss oder Alarm). Bitte ein zweites Mal bestätigen.", None
                 self.devices.setdefault(key, {})
                 text = "Freigegeben."
@@ -929,6 +1157,16 @@ class Home:
 
 def amount(n, one, many):
     return f"{n} {one if n == 1 else many}"
+
+
+def own_files_only(playlist):
+    """Whether a playlist names nothing but files of the same video: no other address, no way out of the folder."""
+    try:
+        lines = playlist.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return False
+    names = [x for line in lines if line.startswith("#") for x in re.findall(r'URI="([^"]*)"', line)] + [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+    return lines[:1] == ["#EXTM3U"] and all(LIVE_FILE.fullmatch(x.removeprefix("./")) for x in names)
 
 
 def risky(eid, a):

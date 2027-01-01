@@ -6,6 +6,7 @@ services:
     restart: unless-stopped
     init: true
     mem_limit: 2g
+    cpu_shares: 128  # nur ein kleiner Anteil, wenn mehrere rechnen: Jellyfin geht beim Schauen vor (ohne Andrang bleibt alles frei)
     user: "1026:100"                                   # <-- deine Benutzer- und Gruppennummer
     ports:
       - "8095:8095"

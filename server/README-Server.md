@@ -75,6 +75,10 @@ Ordner wie `@eaDir` und `#recycle` fasst der Dienst nie an, ebenso die `._`-Date
 
 Einen Ordner (Dataset) für den Dienst anlegen, den Inhalt von `server` hineinkopieren, dem Benutzer `apps` (568:568) Schreibrechte geben. Apps > Discover Apps > ⋮ > Install via YAML: den Inhalt von `compose.yaml` einfügen. TrueNAS liest keine `.env`: ersetze dort jedes `${...}` durch deinen Wert und `./` durch den vollen Pfad des Ordners.
 
+## Jellyfin geht vor
+
+Umwandeln braucht viel Rechenzeit. Die Zeile `cpu_shares: 128` in der `compose.yaml` gibt dem Dienst nur einen kleinen Anteil, sobald Jellyfin selbst rechnet; ist sonst nichts los, nutzt er weiter alle Kerne. Schon eingerichtet? Die Zeile unter `restart:` ergänzen und das Projekt (TrueNAS: die App) neu erstellen lassen, am besten gleich nach einer fertigen Umwandlung, denn eine laufende beginnt danach von vorn. Meldet Docker „does not support CPU shares“, ignoriert dein NAS die Zeile, sonst ändert sich nichts.
+
 ## Anderes Docker
 
 Den Ordner `server` kopieren, `env.example` als `.env` ausfüllen, darin `docker compose up -d`. Intel/AMD und ARM mit 64 Bit werden unterstützt.

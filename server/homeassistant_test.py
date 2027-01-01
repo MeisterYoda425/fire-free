@@ -15,6 +15,14 @@ import homeassistant as H
 KEY = "eyJhbGciOiJIUzI1NiJ9.testschluessel-nur-hier.0123456789"
 
 
+HLS = "abcdef0123456789" * 4  # Home Assistant's secret name of a stream
+
+
+def picture(path):
+    """A made-up picture, different for every camera (nobody here decodes it)."""
+    return b"\xff\xd8" + hashlib.sha256(path.encode()).digest()
+
+
 def state(eid, value, **a):
     return {"entity_id": eid, "state": value, "attributes": a, "last_changed": "2026-01-01T00:00:00"}
 
@@ -24,7 +32,10 @@ class Fake:
 
     def __init__(self):
         self.key, self.states, self.calls, self.lines, self.logins, self.mode, self.pings = KEY, {}, [], [], 0, "", 0
-        self.lock = threading.Lock()
+        self.lock, self.got, self.slow, self.stream = threading.Lock(), [], None, f"/api/hls/{HLS}/master_playlist.m3u8"
+        self.video = {"master_playlist.m3u8": b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS="avc1.64001f"\nplaylist.m3u8\n',
+                      "playlist.m3u8": b'#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXT-X-PART:DURATION=1,URI="./segment/7.0.m4s"\n#EXTINF:2,\n./segment/6.m4s\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI="./segment/7.1.m4s"\n',
+                      "init.mp4": b"ftyp", "segment/6.m4s": b"m" * 1000, "segment/7.0.m4s": b"part"}
         for s in (state("light.sofa", "on", friendly_name="Sofa", brightness=204, supported_color_modes=["hs", "color_temp"], color_mode="hs", hs_color=[32, 100], rgb_color=[255, 136, 0]),
                   state("light.regal", "on", friendly_name="Regal", brightness=128, supported_color_modes=["rgb", "color_temp"], color_mode="color_temp", color_temp_kelvin=2700, rgb_color=[255, 167, 87]),
                   state("light.flur", "on", friendly_name="Flur Haustür", supported_color_modes=["onoff"]),
@@ -34,7 +45,7 @@ class Fake:
                   state("cover.rollo", "open", friendly_name="Rollo", current_position=100, supported_features=15),
                   state("cover.auto", "closed", friendly_name="Auto", device_class="garage", supported_features=15),
                   state("lock.haus", "unlocked", friendly_name="Haus"), state("alarm_control_panel.a", "disarmed", friendly_name="Anlage"),
-                  state("scene.nacht", "unknown", friendly_name="Gute Nacht"), state("event.ding", "unknown", friendly_name="Haustür", device_class="doorbell"),
+                  state("scene.nacht", "unknown", friendly_name="Gute Nacht", entity_id=["light.sofa", "cover.rollo"]), state("event.ding", "unknown", friendly_name="Haustür", device_class="doorbell"),
                   state("binary_sensor.fenster", "off", friendly_name="Fenster", device_class="window"),
                   state("sensor.temp", "21.5", friendly_name="Temperatur", unit_of_measurement="°C"),
                   state("camera.tuer", "idle", friendly_name="Türkamera", access_token="kameratoken", entity_picture="/api/camera_proxy/camera.tuer?token=kameratoken"),
@@ -65,7 +76,15 @@ class Fake:
                     return self.out(401, b"401: " + (self.headers.get("Authorization") or "").encode())
                 if fake.mode == "umleitung":
                     return self.out(302, b"", Location="/fremd")
-                self.out(200, b"\xff\xd8bild", "text/html" if fake.mode == "html" else "image/jpeg")
+                path, _, query = self.path.partition("?")
+                fake.got.append((path, query))
+                if path.startswith("/api/hls/"):
+                    name = path.removeprefix(f"/api/hls/{HLS}/")
+                    data = fake.video.get(name)
+                    return self.out(200 if data else 404, data or b"", "video/iso.segment")
+                if fake.slow:
+                    fake.slow.wait(5)
+                self.out(200, picture(path) if query else b"\xff\xd8bild", "text/html" if fake.mode == "html" else "image/jpeg")
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -93,6 +112,8 @@ class Fake:
                             assert m["event_type"] == "state_changed"
                             with fake.lock:
                                 fake.lines.append(self)
+                        elif m["type"] == "camera/stream":
+                            r.update({"result": {"url": fake.stream}} if fake.stream else {"success": False, "error": {"code": "start_stream_failed", "message": "rtsp://geheim:kamerapasswort@10.0.0.9"}})
                         elif m["type"] == "get_states":
                             r["result"] = list(fake.states.values())
                         elif m["type"] == "config/area_registry/list":
@@ -221,7 +242,7 @@ def run():
         rows = {r["id"]: r for r in d["geraete"]}
         assert code == 200 and not any(r["an"] for r in rows.values()) and rows["light.sofa"]["raum"] == "Wohnzimmer" and "sensor.intern" not in rows and "person.x" not in rows
         assert {k for k, r in rows.items() if r["heikel"]} == {"cover.auto", "lock.haus", "alarm_control_panel.a"} and [c["id"] for c in d["kameras"]] == ["camera.tuer"]
-        assert A("GET", "")[1] == {"an": True, "bereit": True, "gutenacht": 0, "musiklicht": False, "fehler": "", "geraete": [], "szenen": []}
+        assert A("GET", "")[1] == {"an": True, "bereit": True, "gutenacht": 0, "musiklicht": False, "fehler": "", "kameras": [], "geraete": [], "szenen": []}
         assert do("light.sofa", "an") == do("light.erfunden", "an") == do(None, "an") == do("camera.tuer", "an") and do("light.sofa", "an")[0] == 404 and not fake.calls
         # everything at once: asks first with numbers, saves once, never takes a delicate one along, keeps what was chosen
         fake.states["switch.tor"] = home.states["switch.tor"] = state("switch.tor", "off", friendly_name="Hoftor")  # delicate only by its name
@@ -301,6 +322,9 @@ def run():
         assert do("light.sofa", "an") == (503, {"text": "Home Assistant hat das abgelehnt (500)."})
         fake.mode = ""
 
+        settled(home, fake, S, A)
+        rooms(home, fake, S, A)
+        cameras(home, fake, S, A, logs, td)
         film(home, fake, on, sessions, S, load)
         music(home, fake, on, sessions, S, load)
         night(home, fake, on, sessions, S, A)
@@ -314,7 +338,7 @@ def run():
         until(lambda: home.connected)
         on.clear()
         until(lambda: not home.connected)
-        assert A("GET", "")[1] == {"an": False, "bereit": False, "gutenacht": 0, "musiklicht": False, "fehler": "", "geraete": [], "szenen": []} and do("light.sofa", "an")[0] == A("GET", "meldungen")[0] == 503
+        assert A("GET", "")[1] == {"an": False, "bereit": False, "gutenacht": 0, "musiklicht": False, "fehler": "", "kameras": [], "geraete": [], "szenen": []} and do("light.sofa", "an")[0] == A("GET", "meldungen")[0] == 503
         assert S("ha_loeschen")[0] == 200 and not os.path.exists(home.key_file)
         save(home.key_file, {"adresse": "http://127.0.0.1:9", "schluessel": KEY})  # nobody there
         try:
@@ -324,7 +348,7 @@ def run():
             assert str(e) == H.FAR and not isinstance(e, H.Refused)
         os.remove(home.key_file)
         files = "".join(open(os.path.join(td, n), encoding="utf-8").read() for n in os.listdir(td))
-        for secret in (KEY, "x" * 40, "kameratoken"):
+        for secret in (KEY, "x" * 40, "kameratoken", HLS, "kamerapasswort"):
             assert secret not in repr(answers) and secret not in "\n".join(logs) and secret not in files and secret not in repr(home.view()) and secret not in repr(list(home.news))
         assert fake.url not in "\n".join(logs) + repr(home.view())
     finally:
@@ -333,6 +357,134 @@ def run():
         fake.server.server_close()
         shutil.rmtree(td, ignore_errors=True)
     print("homeassistant: ok")
+
+
+def settled(home, fake, S, A):
+    """The new state comes along when an app asks for it; a deaf lamp is told apart; nobody else waits."""
+    go = lambda eid, act, wert=None, **k: A("POST", "geraet", body={"id": eid, "aktion": act, "wert": wert, "warten": True, **k})
+    code, d = go("light.sofa", "helligkeit", 55)
+    assert code == 200 and d["bestaetigt"] is True and d["geraet"]["helligkeit"] == 55 and d["text"] == "Erledigt.", d
+    assert go("light.sofa", "farbe", "#102030")[1]["bestaetigt"] and go("light.sofa", "umschalten")[1]["geraet"]["an"] is False and go("light.sofa", "an")[1]["bestaetigt"]
+    home.SURE, fake.mode = 0.2, "taub"
+    code, d = go("light.sofa", "aus")
+    assert code == 200 and d["bestaetigt"] is False and d["geraet"]["an"] is True
+    for x in (("climate.bad", "soll", 23), ("cover.rollo", "position", 10), ("cover.rollo", "zu"), ("lock.haus", "abschliessen"), ("scene.nacht", "starten")):
+        assert go(*x)[1]["bestaetigt"] is False, x
+    assert go("cover.rollo", "stopp")[1]["bestaetigt"] and go("cover.rollo", "position", 98)[1]["bestaetigt"]
+    fake.mode = ""
+    assert go("light.erfunden", "an") == (404, {"text": "Dieses Gerät ist nicht freigegeben."}) and set(go("light.sofa", "helligkeit", 0)[1]) == {"text"}
+    assert set(A("POST", "geraet", body={"id": "light.sofa", "aktion": "an"})[1]) == {"text"}
+    window = next(d for d in A("GET", "")[1]["geraete"] if d["id"] == "binary_sensor.fenster")
+    assert window["klasse"] == "window"
+
+
+def rooms(home, fake, S, A):
+    """A room releases what is easy to judge; scenes only when Home Assistant names harmless parts."""
+    for s in (state("light.k1", "on", friendly_name="Küche 1"), state("switch.k2", "on", friendly_name="Relais 7"), state("binary_sensor.k3", "off", friendly_name="Fenster K", device_class="window"),
+              state("cover.k4", "closed", friendly_name="Tor K", device_class="gate", supported_features=15), state("sensor.k5", "3", friendly_name="Signal", unit_of_measurement="dB"),
+              state("scene.k6", "x", friendly_name="Essen", entity_id=["light.k1"]), state("scene.k7", "x", friendly_name="Brücke"), state("scene.k8", "x", friendly_name="Kommen", entity_id=["light.k1", "cover.k4"]),
+              state("scene.k9", "x", friendly_name="Skript", entity_id=["script.alles"])):
+        fake.states[s["entity_id"]] = home.states[s["entity_id"]] = s
+        home.rooms[s["entity_id"]] = "Küche"
+    room = lambda: next(r for r in S("ha_liste")[2]["raeume"] if r["name"] == "Küche")
+    before = set(home.devices)
+    assert room() == {"name": "Küche", "von": 3, "an": 0} and S("ha_raum", "Küche", "an")[1] == "3 Geräte freigegeben. 6 bleiben aus und lassen sich einzeln freigeben."
+    assert set(home.devices) - before == {"light.k1", "binary_sensor.k3", "scene.k6"} and room()["an"] == 3
+    assert S("ha_geraet", "scene.k7", "an")[:2] == (428, "Home Assistant sagt nicht, was die Szene Brücke schaltet. Trotzdem freigeben?") and "heikel" in S("ha_geraet", "scene.k8", "an")[1] and S("ha_geraet", "scene.k9", "an")[0] == 428
+    assert S("ha_geraet", "scene.k7", "an", bestaetigt=True)[0] == 200
+    shown = lambda: {x["id"]: x["heikel"] for x in A("GET", "")[1]["szenen"]}
+    assert shown()["scene.k6"] is shown()["scene.k7"] is False
+    home.states["scene.k6"] = dict(home.states["scene.k6"], attributes={"friendly_name": "Essen", "entity_id": ["cover.k4"]})  # the owner puts the gate into it later: the apps ask from now on
+    assert shown()["scene.k6"] is True
+    assert S("ha_film", "light.k1", "an")[0] == 200 and S("ha_raum", "Küche", "aus")[0] == 428 and S("ha_raum", "Küche", "aus", bestaetigt=True)[1] == "4 Geräte abgewählt." and set(home.devices) == before
+    assert S("ha_raum", "", "an")[0] == S("ha_raum", None, "an")[0] == S("ha_raum", "Küche", "x")[0] == 400 and S("ha_raum", "Mond", "an")[1] == "0 Geräte freigegeben."
+    for e in [e for e in fake.states if e[-2:-1] == "k" and e[-1].isdigit()]:
+        del fake.states[e], home.states[e]
+
+
+def cameras(home, fake, S, A, logs, td):
+    """Off at first, one by one, only for chosen users; stills are shared, videos go through under our own number and end with the permission."""
+    chef, kind, cam = "a" * 32, "b" * 32, "camera.tuer"
+    get = lambda what, uid=chef, **q: A("GET", what, {k: str(v) for k, v in q.items()}, uid=uid, admin=uid == chef)
+    live = lambda uid=chef, eid=cam: A("POST", "live", body={"id": eid}, uid=uid, admin=uid == chef)
+    fake.states[cam] = home.states[cam] = state(cam, "idle", friendly_name="Türkamera", supported_features=2, access_token="kameratoken")
+    fake.states["camera.hof"] = home.states["camera.hof"] = state("camera.hof", "idle", friendly_name="Hofkamera", access_token="kameratoken")
+    fake.got.clear()
+    ring = lambda: [m for m in get("meldungen", seit=0)[1]["meldungen"] if m["art"] == "klingel"][0]
+    assert cam not in home.devices and get("")[1]["kameras"] == [] and get("kamera", id=cam)[0] == get("kamera")[0] == live()[0] == live(eid=None)[0] == live(eid=["x"])[0] == 404 and not fake.got and "kamera" not in ring()
+    assert S("ha_kam_nutzer", cam, {"nutzer": chef, "an": True})[0] == 409 and S("ha_kam", "camera.erfunden", "an")[0] == S("ha_kam", "light.sofa", "an")[0] == S("ha_kam", None, "aus")[0] == 404
+    assert S("ha_kam", cam, "an")[0] == S("ha_kam", "camera.hof", "an")[0] == 200 and get("kamera", id=cam)[0] == 404, "auch Administratoren erst nach Auswahl"
+    for bad in (None, {"nutzer": chef}, {"nutzer": "x", "an": True}, {"nutzer": chef, "an": 1.5}):
+        assert S("ha_kam_nutzer", cam, bad)[0] == 400, bad
+    assert S("ha_nutzer", kind, "an")[0] == 200
+    for c, u in ((cam, chef), ("camera.hof", chef), (cam, kind)):
+        assert S("ha_kam_nutzer", c, {"nutzer": u, "an": True})[0] == 200
+    assert [k["name"] for k in get("")[1]["kameras"]] == ["Hofkamera", "Türkamera"] and get("", kind)[1]["kameras"] == [{"id": cam, "name": "Türkamera", "raum": "", "erreichbar": True}] and get("kamera", kind, id="camera.hof")[0] == 404
+    assert ring()["kamera"] == cam and H.Home(td, logs.append, None, lambda k: True, home.load, home.save).cams == home.cams
+
+    # stills: one question for all who look at once
+    out = []
+    many = [threading.Thread(target=lambda: out.append(get("kamera", id=cam))) for _ in range(6)]
+    [t.start() for t in many], [t.join() for t in many]
+    assert out == [(200, ("image/jpeg", picture("/api/camera_proxy/" + cam)))] * 6 and fake.got == [("/api/camera_proxy/" + cam, "width=640&height=360")], fake.got
+    assert get("kamera", id=cam, live=1)[0] == 200 and fake.got[-1][1] == "width=1280&height=720"
+    home.stills.clear()
+    fake.mode = "html"
+    n = len(fake.got)
+    assert get("kamera", id=cam)[0] == get("kamera", id=cam)[0] == 503 and len(fake.got) == n + 1, "eine stumme Kamera wird kurz in Ruhe gelassen"
+    fake.mode = ""
+    home.stills.clear()
+    fake.slow, held = threading.Event(), home.eyes  # hanging cameras do not keep the lamps waiting
+    home.eyes = threading.BoundedSemaphore(1)
+    hang = threading.Thread(target=lambda: get("kamera", id=cam))
+    hang.start()
+    until(lambda: home.eyes._value == 0)
+    assert A("POST", "geraet", body={"id": "light.sofa", "aktion": "an"})[0] == 200
+    fake.slow.set()
+    hang.join()
+    fake.slow, home.eyes = None, held
+
+    # video
+    assert live(eid="camera.hof") == (200, {"art": "bilder", "takt": 1})
+    code, v = live()
+    assert code == 200 and v["art"] == "video" and v["liste"] == f"/api/zuhause/live/{v['nr']}/master_playlist.m3u8" and v["sekunden"] == 600
+    part = lambda name, uid=chef, nr=None, **q: get(f"live/{nr or v['nr']}/{name}", uid, **q)
+    assert part("master_playlist.m3u8")[1][0] == "application/vnd.apple.mpegurl" and b"init.mp4" in part("playlist.m3u8", _HLS_msn=7, _HLS_part=1, token="x")[1][1] and fake.got[-1][1] == "_HLS_msn=7&_HLS_part=1"
+    assert part("init.mp4") == (200, ("video/mp4", b"ftyp")) and part("segment/6.m4s")[1][1] == b"m" * 1000 and part("segment/7.0.m4s")[0] == 200 and part("segment/9.m4s")[0] == 503
+    n = len(fake.got)
+    for bad in ("../states", "segment/../../../states", "segment/6.m4s?x", "segment/x.m4s", "init.mp4/x", "%2e%2e/init.mp4", ""):
+        assert part(bad)[0] == 404, bad
+    assert part("init.mp4", kind)[0] == part("init.mp4", nr="0" * 32)[0] == 404 and len(fake.got) == n
+    good = fake.video["playlist.m3u8"]
+    for bad in (b"#EXTM3U\nhttp://10.0.0.9/x.m4s\n", b'#EXTM3U\n#EXT-X-MAP:URI="/api/states"\n', b'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="http://x/k"\n', b"\xff\xfe", b"<html>"):
+        fake.video["playlist.m3u8"] = bad
+        assert part("playlist.m3u8")[0] == 503, bad
+    fake.video["playlist.m3u8"] = good
+    second = live()[1]["nr"]
+    third = live()[1]["nr"]
+    assert set(home.live) == {second, third} and part("init.mp4")[0] == 404, "das älteste eigene macht Platz"
+    home.LIVE_ALL = 2
+    assert live(kind)[0] == 429
+    assert A("POST", f"live/{third}/ende", body={}, uid=kind, admin=False)[0] == 200 and third in home.live, "nur das eigene"
+    assert A("POST", f"live/{third}/ende", body={})[0] == 200 and third not in home.live
+    code, theirs = live(kind)
+    assert code == 200 and part("init.mp4", kind, theirs["nr"])[0] == 200
+    S("ha_kam_nutzer", cam, {"nutzer": kind, "an": False})
+    assert part("init.mp4", kind, theirs["nr"])[0] == 404 and theirs["nr"] not in home.live, "Haken weg: das laufende Bild endet"
+    for field, value in (("bis", 0), ("zuletzt", 0), ("bytes", home.LIVE_BYTES)):
+        nr = live()[1]["nr"]
+        assert part("init.mp4", nr=nr)[0] == 200
+        home.live[nr][field] = value
+        assert part("init.mp4", nr=nr)[0] == 404, field
+    for url in (None, "http://10.0.0.9/api/hls/" + HLS + "/master_playlist.m3u8", "/api/hls/../states", 5):
+        fake.stream = url
+        assert live() == (200, {"art": "bilder", "takt": 1}), url
+    assert any("kein Livebild" in x for x in logs) and not [x for x in logs if "amera." in x or "Türkamera" in x or "Hofkamera" in x]
+    S("ha_kam_nutzer", cam, {"nutzer": kind, "an": True})
+    S("ha_nutzer", kind, "aus")
+    assert home.cams[cam] == [chef] and get("kamera", kind, id=cam)[0] == 403
+    assert S("ha_kam", cam, "aus")[0] == 200 and get("kamera", id=cam)[0] == 404 and not [k for k in home.stills if k[0] == cam] and "kamera" not in ring()
+    assert not [f for f in os.listdir(td) if open(os.path.join(td, f), "rb").read(2) == b"\xff\xd8"], "keine Bilder auf der Platte"
 
 
 def film(home, fake, on, sessions, S, load):

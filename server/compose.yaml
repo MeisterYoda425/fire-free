@@ -8,6 +8,7 @@ services:
     user: "${PUID}:${PGID}"
     init: true
     mem_limit: ${MEM_LIMIT:-2g}
+    cpu_shares: 128  # nur ein kleiner Anteil, wenn mehrere rechnen: Jellyfin geht beim Schauen vor (ohne Andrang bleibt alles frei)
     ports:
       - "${STATUS_PORT_HOST:-8095}:8095"
     environment:
