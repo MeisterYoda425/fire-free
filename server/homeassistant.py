@@ -534,11 +534,15 @@ class Home:
             v["zuletzt"], path = time.time(), v["pfad"] + file
         wait = {k: q[k] for k in ("_HLS_msn", "_HLS_part") if re.fullmatch(r"\d{1,9}", q.get(k, ""), re.A)}  # low latency: the answer waits for the next piece
         text = file.endswith(".m3u8")
+        begun = time.time()
         try:
             data = self.rest("GET", path + ("?" + urllib.parse.urlencode(wait) if wait and text else ""), raw=True, slots=self.eyes, timeout=25 if text else 10, limit=MAX_PART)[1]
             if text and not own_files_only(data):
                 raise Down("Die Kamera liefert kein Video.")
         except Down as e:
+            if not v.get("klage"):  # once per picture, without the camera's name
+                v["klage"] = True
+                self.log(f"✗ Home Assistant: Livebild bricht ab bei {file} nach {v['bytes'] >> 10} KB, {time.time() - begun:.1f} s: {e}")
             return 503, {"text": str(e)}
         with self.lock:
             v["bytes"] += len(data)
