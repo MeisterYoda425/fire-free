@@ -1,5 +1,6 @@
 """Self check of homeassistant.py against a small imitation of Home Assistant (REST and WebSocket) on 127.0.0.1."""
 import base64
+import concurrent.futures
 import gzip
 import hashlib
 import http.server
@@ -37,10 +38,10 @@ class Fake:
         self.video = {"master_playlist.m3u8": b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS="avc1.64001f"\nplaylist.m3u8\n',
                       "playlist.m3u8": b'#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXT-X-PART:DURATION=1,URI="./segment/7.0.m4s"\n#EXTINF:2,\n./segment/6.m4s\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI="./segment/7.1.m4s"\n',
                       "init.mp4": b"ftyp", "segment/6.m4s": b"m" * 1000, "segment/7.0.m4s": b"part"}
-        for s in (state("light.sofa", "on", friendly_name="Sofa", brightness=204, supported_color_modes=["hs", "color_temp"], color_mode="hs", hs_color=[32, 100], rgb_color=[255, 136, 0]),
+        for s in (state("light.sofa", "on", friendly_name="Sofa", supported_features=32, brightness=204, supported_color_modes=["hs", "color_temp"], color_mode="hs", hs_color=[32, 100], rgb_color=[255, 136, 0]),
                   state("light.regal", "on", friendly_name="Regal", brightness=128, supported_color_modes=["rgb", "color_temp"], color_mode="color_temp", color_temp_kelvin=2700, rgb_color=[255, 167, 87]),
                   state("light.flur", "on", friendly_name="Flur Haustür", supported_color_modes=["onoff"]),
-                  state("light.aus", "off", friendly_name="Ecke", supported_color_modes=["brightness"]),
+                  state("light.aus", "off", friendly_name="Ecke", supported_features=32, supported_color_modes=["brightness"]),
                   state("switch.kaffee", "off", friendly_name="Kaffee"), state("switch.fern", "unavailable", friendly_name="Fern"),
                   state("climate.bad", "heat", friendly_name="Bad", temperature=21, current_temperature=19.5, min_temp=5, max_temp=30, supported_features=1),
                   state("cover.rollo", "open", friendly_name="Rollo", current_position=100, supported_features=15),
@@ -155,6 +156,10 @@ class Fake:
         self.url = f"http://127.0.0.1:{self.server.server_port}"
 
     def serve(self, service, body):
+        if isinstance(body["entity_id"], list):
+            for e in body["entity_id"]:
+                self.serve(service, dict(body, entity_id=e))
+            return
         eid = body["entity_id"]
         old, a = self.states[eid], {}
         if "brightness_pct" in body:
@@ -175,6 +180,11 @@ class Fake:
                 line.frame({"id": 1, "type": "event", "event": {"event_type": "state_changed", "data": {"entity_id": eid, "old_state": old, "new_state": new}}})
             except OSError:
                 self.lines.remove(line)
+
+
+def told(calls):
+    """One entry for each lamp, also when several were named in one call."""
+    return [(s, dict(b, entity_id=e)) for s, b in calls for e in (b["entity_id"] if isinstance(b["entity_id"], list) else [b["entity_id"]])]
 
 
 def until(check, seconds=10):
@@ -205,6 +215,8 @@ def run():
             return [{"Id": "a" * 32, "Name": "Chef", "Policy": {"IsAdministrator": True}}, {"Id": "b" * 32, "Name": "Kind"}]
         if path == "/Devices":
             return {"Items": [{"Id": "tv", "Name": "Fernseher", "AppName": "Fire Free Player"}]}
+        if path.startswith("/Items?Ids="):
+            return {"Items": [{"Type": "Trailer" if "Ids=f" in path else "Movie"}]}
         if sessions == ["weg"]:
             raise OSError("weg")
         return sessions
@@ -502,23 +514,25 @@ def film(home, fake, on, sessions, S, load):
     def tick(seconds=3):
         now[0] += seconds
         n = len(fake.calls)
+        home.stir.clear()
         home.film_tick(now[0])
-        for c in fake.calls[n:]:  # the change comes back over the WebSocket
+        concurrent.futures.wait([f for l in list(home.flying.values()) for f in l])
+        for c in told(fake.calls[n:]):  # the change comes back over the WebSocket
             if fake.mode != "taub":
                 e = c[1]["entity_id"]
                 until(lambda e=e: home.states[e] is not None and home.states[e]["state"] == fake.states[e]["state"] and H.level(home.states[e]) == H.level(fake.states[e]))
-        return len(fake.calls) - n
+        return len(told(fake.calls[n:]))
 
     def user(e, value, **a):
         fake.set(e, value, **a)
-        until(lambda: H.level(home.states[e]) == H.level(fake.states[e]))
+        until(lambda: (home.states[e] or {}).get("attributes") == fake.states[e]["attributes"] and home.states[e]["state"] == value)
 
     def play(kind="Movie", paused=False, device="tv", item="1"):
         sessions[:] = [{"DeviceId": device, "NowPlayingItem": {"Type": kind, "Id": item}, "PlayState": {"IsPaused": paused}}]
     user("light.sofa", "on", brightness=204)
     user("light.flur", "on")
     for e in ("light.sofa", "light.flur", "light.aus"):
-        assert S("ha_film", e, "an")[0] == 200
+        assert S("ha_film", e, "an")[0] == 200, (e, S("ha_film", e, "an"))
     assert S("ha_film", "climate.bad", "an")[0] == S("ha_film_werte", None, {"geraet": "tv", "hell": -1, "pause": 40})[0] == 400
     assert S("ha_film_werte", None, {"geraet": "tv", "hell": 10, "pause": 40})[0] == 200
     play()
@@ -598,10 +612,147 @@ def film(home, fake, on, sessions, S, load):
     assert lamp() == 60 and lamp("light.flur") == 100 and not home.running, (lamp(), home.running)
     on.add("ha_filmlicht")
 
+    film_fade(home, fake, sessions, tick, user, play, now, S)
+
     play(item="3")
     tick(), tick()
     sessions[:] = []
     assert tick(3 * 3600) == 0 and lamp() == 10 and not home.running, "alter Stand: nachts geht kein Licht an"
+
+
+def film_fade(home, fake, sessions, tick, user, play, now, S):
+    """Its own word goes before Jellyfin; all start together in one colour; steps for lamps that cannot fade; nobody's hand where there was none."""
+    def cue(stand, item="7", device="tv", **more):
+        code, out = home.answer("POST", ["filmlicht", "zuruf"], {}, json.dumps(dict({"stand": stand, "film": item}, **more)).encode(), "a" * 32, True, device)
+        if home.cue:
+            home.cue["um"] = now[0]  # the clock of this test
+        return code, out
+
+    def since(n):
+        return fake.calls[n:]
+    level = lambda e: H.level(fake.states[e])  # noqa: E731
+    both = ("light.sofa", "light.regal")
+    modes = dict(supported_color_modes=["hs", "color_temp"], supported_features=0, min_color_temp_kelvin=2000, max_color_temp_kelvin=6500)
+    user("light.sofa", "on", brightness=204, color_mode="hs", hs_color=[32, 100], rgb_color=[255, 136, 0], **modes)
+    user("light.regal", "unavailable", **modes)
+    user("light.aus", "off", supported_color_modes=["rgb"], supported_features=32)
+    home.devices.setdefault("light.regal", {})
+    for e in ("light.regal", "light.aus"):
+        assert S("ha_film", e, "an")[0] == 200, (e, S("ha_film", e, "an"))
+    sessions[:] = []
+    assert cue("film", device="handy") == (200, {"dabei": False}) and not home.cue, "nur das gewählte Gerät"
+    assert cue("film", item="../x")[0] == cue("los")[0] == home.answer("POST", ["filmlicht", "zuruf"], {}, b"[]", "a" * 32, True, "tv")[0] == 400
+    home.stir.clear()
+    assert cue("film", item="f1")[0] == 200 and not home.cue and not home.stir.is_set(), "ein Trailer ist kein Film"
+    assert cue("film") == (200, {"dabei": True}) and home.stir.is_set()
+    home.stir.clear()
+    n = len(fake.calls)
+    tick()  # Jellyfin does not know of a film yet
+    sofa = [b for _, b in since(n) if b["entity_id"] == "light.sofa"]
+    assert home.running and level("light.sofa") == 10 and 2 < len(sofa) <= 6 and sofa[0]["color_temp_kelvin"] == 2700 and "transition" not in sofa[0], sofa
+    assert [b["brightness_pct"] for b in sofa] == sorted((b["brightness_pct"] for b in sofa), reverse=True) and all("color_temp_kelvin" not in b for b in sofa[1:])
+    aus = [b for _, b in since(n) if b["entity_id"] == "light.aus"]
+    assert aus == [{"entity_id": "light.aus", "brightness_pct": 10, "rgb_color": [255, 167, 87], "transition": 1.5}], "Farbe und Helligkeit in einem Aufruf"
+    play(item="7", paused=True)  # Jellyfin is late in both directions
+    cue("film")
+    assert tick(1) == 0 and home.running["phase"] == "film"
+    play(item="7")
+    user("light.regal", "on", brightness=128, color_mode="color_temp", color_temp_kelvin=4000)  # has power again: comes in
+    tick()
+    assert level("light.regal") == 10 and fake.states["light.regal"]["attributes"]["color_temp_kelvin"] == 2700
+    user("light.regal", "on", brightness=255)  # flashes up as it was: not a hand, it is told again
+    tick(2), tick(3)
+    user("light.regal", "on", brightness=26)
+    tick(), tick()
+    assert "light.regal" in home.running["lampen"]
+
+    n = len(fake.calls)
+    cue("pause")
+    tick()
+    assert any(b["entity_id"] == list(both) for _, b in since(n)) and level("light.sofa") == level("light.regal") == level("light.aus") == 40, "gleiche Ziele in einem Aufruf"
+    play(item="7", paused=True)
+    tick(9)
+    threading.Timer(.3, lambda: cue("film")).start()  # the next press in the middle of a fade
+    home.stir.clear()
+    play(item="7")
+    home.cue = None
+    home.film["hell"] = 1
+    n, t = len(fake.calls), time.monotonic()
+    home.film_tick(now[0])
+    assert time.monotonic() - t < 1 and home.running["lampen"]["light.sofa"]["mal"] == 0, "bricht sofort ab"
+    until(lambda: home.cue)
+    home.stir.clear()
+    was = home.running["lampen"]["light.sofa"]["jetzt"]
+    n = len(fake.calls)
+    tick(.1)
+    way = [b["brightness_pct"] for _, b in since(n) if "light.sofa" in b["entity_id"]]
+    assert 1 < was < 40 and way[0] < was and way[-1] == 1, (was, way)
+    home.film["hell"] = 10
+    tick(9), tick(9)
+
+    serve, when, free = fake.serve, [], threading.Event()  # one lamp answers late: neither the others nor the next press wait for it
+
+    def slow(service, body):
+        for e in body["entity_id"] if isinstance(body["entity_id"], list) else [body["entity_id"]]:
+            if e == "light.regal":
+                free.wait(5)
+            when.append((e, body.get("brightness_pct"), time.monotonic()))
+            serve(service, dict(body, entity_id=e))
+    fake.serve = slow
+    home.stir.clear()
+    threading.Timer(.5, lambda: cue("film")).start()
+    now[0] += 30
+    cue("pause"), home.stir.clear()
+    play(item="7")
+    home.film_tick(now[0])
+    until(lambda: home.cue["stand"] == "film")
+    pressed = time.monotonic()
+    home.stir.clear()
+    threading.Thread(target=home.film_tick, args=(now[0],)).start()
+    until(lambda: any(e == "light.aus" and v == 10 and x >= pressed for e, v, x in when))
+    assert time.monotonic() - pressed < .3 and not free.is_set() and len(home.flying["light.regal"]) <= 4, "eine träge Lampe hält die anderen auf"
+    free.set()
+    time.sleep(1.8)
+    fake.serve = serve
+    tick(9), tick(9), tick(9)
+    assert level("light.sofa") == level("light.regal") == level("light.aus") == 10, [fake.states[e] for e in both]
+
+    assert home.answer("POST", ["filmlicht"], {}, b'{"farbe": "rot"}', "a" * 32, True, "tv")[0] == 400
+    assert home.answer("POST", ["filmlicht"], {}, b'{"farbe": "#5fd38a"}', "a" * 32, True, "tv")[1]["farbe"] == "#5fd38a" and home.film["hell"] == 10
+    n = len(fake.calls)
+    tick()
+    assert all(b["rgb_color"] == [0x5f, 0xd3, 0x8a] for _, b in since(n) if "rgb_color" in b) and len({e for _, b in told(since(n)) for e in [b["entity_id"]]}) == 3
+    home.film["farbe"] = "warm"
+    tick(9), tick(9)
+    home.running = json.loads(json.dumps(home.running))  # a restart
+    cue("ende")
+    play(item="7")  # Jellyfin still shows it
+    tick()
+    a = [fake.states[e]["attributes"] for e in both]
+    assert level("light.sofa") == 80 and a[0]["hs_color"] == [32, 100] and level("light.regal") == 50 and a[1]["color_temp_kelvin"] == 4000 and level("light.aus") == 0, "Farbe und Helligkeit wie vorher"
+    assert tick(5) == 0 and tick(9) == 0 and not home.running
+    sessions[:] = []
+    assert tick(61) == 0
+
+    cue("film", item="8")  # somebody gives it another colour by hand: theirs
+    tick()
+    play(item="8")
+    tick(9)
+    tick()
+    user("light.sofa", "on", rgb_color=[0, 0, 255], hs_color=[240, 100], color_mode="hs")
+    tick()
+    assert "light.sofa" not in home.running["lampen"]
+    cue("ende", item="8")
+    sessions[:] = []
+    tick(), tick(5)
+    assert fake.states["light.sofa"]["attributes"]["rgb_color"] == [0, 0, 255] and not home.running
+    home.cue, home.film["farbe"] = None, "warm"
+    for e in ("light.regal", "light.aus"):
+        S("ha_film", e, "aus")
+    del home.devices["light.regal"]
+    user("light.aus", "off", supported_color_modes=["brightness"])
+    user("light.regal", "on", brightness=128, supported_color_modes=["rgb", "color_temp"], color_mode="color_temp", color_temp_kelvin=2700, rgb_color=[255, 167, 87])
+    user("light.sofa", "on", brightness=153, color_mode="hs", hs_color=[32, 100], rgb_color=[255, 136, 0], supported_features=32)
 
 
 def film_app(home, fake, on, sessions, S, load):
@@ -618,11 +769,13 @@ def film_app(home, fake, on, sessions, S, load):
     def tick(seconds=3):
         now[0] += seconds
         n = len(fake.calls)
+        home.stir.clear()
         home.film_tick(now[0])
-        for c in fake.calls[n:]:
+        concurrent.futures.wait([f for l in list(home.flying.values()) for f in l])
+        for c in told(fake.calls[n:]):
             if fake.mode != "taub":
                 until(lambda e=c[1]["entity_id"]: H.level(home.states[e]) == H.level(fake.states[e]))
-        return [(c[1]["entity_id"], c[1].get("brightness_pct", 0)) for c in fake.calls[n:]]
+        return [(c[1]["entity_id"], c[1].get("brightness_pct", 0)) for c in told(fake.calls[n:])]
 
     def user(e, value, **a):
         fake.set(e, value, **a)
@@ -632,7 +785,7 @@ def film_app(home, fake, on, sessions, S, load):
         S("ha_film", e, "aus")
     for e in ("light.sofa", "light.flur"):
         S("ha_geraet", e, "an")
-    home.film, home.turn = {"geraet": "", "hell": 10, "pause": 40}, lambda k, v: ((on.add if v == "an" else on.discard)(k), (200, v))[1]
+    home.film, home.turn = {"geraet": "", "hell": 10, "pause": 40, "farbe": "warm"}, lambda k, v: ((on.add if v == "an" else on.discard)(k), (200, v))[1]
     on.discard("ha_filmlicht")
     home.users = []
     assert G(uid=kid, admin=False)[0] == P(uid=kid, admin=False, an=True)[0] == 403
@@ -757,7 +910,9 @@ def music(home, fake, on, sessions, S, load):
     def tick(seconds=3):
         now[0] += seconds
         n = len(fake.calls)
+        home.stir.clear()
         home.film_tick(now[0])
+        concurrent.futures.wait([f for l in list(home.flying.values()) for f in l])
         home.music_tick(now[0])
         until(lambda: all(home.states[e] == fake.states[e] for e in home.states))
         return fake.calls[n:]

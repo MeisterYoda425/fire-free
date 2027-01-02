@@ -205,6 +205,8 @@ class Home:
     SURE = 2  # seconds an app that asks for it waits for the new state
     STILL, FRESH = 10, 1  # seconds a camera picture is good for: on the page / of an opened camera
     LIVE, IDLE, LIVE_ALL, LIVE_EACH, LIVE_BYTES = 600, 45, 4, 2, 600 << 20  # per live picture: seconds, seconds unused; at a time: all, one user; bytes
+    CUE, CHECK, STEP = 6, 4, 0.25  # seconds: what the player says itself goes before Jellyfin / until a lamp must have arrived, before that every report is our own doing / between two steps of a fade
+    FADE = {"film": 1.5, "pause": 0.8, "ende": 1.5}
     SETTLE, END, STALE = 8, 15, 600  # seconds: a fade is over / the film is over / a remembered state is worth nothing any more
 
     def __init__(self, folder, log, ask, on, load, save, turn=None):
@@ -223,11 +225,13 @@ class Home:
         # apart from the devices, so nothing that works on "all devices" ever releases one; camera -> who may see it, administrators too only when ticked
         self.cams = {e: list(u) for e, u in (d.get("kameras") or {}).items()}
         self.eyes, self.stills, self.live = threading.BoundedSemaphore(8), {}, {}  # own places: a hanging camera must not block the lamps
-        self.film = dict({"geraet": "", "hell": 10, "pause": 40}, **(d.get("film") or {}))
+        self.film = dict({"geraet": "", "hell": 10, "pause": 40, "farbe": "warm"}, **(d.get("film") or {}))
+        self.cue, self.title = None, ""  # the last word of the player itself; the title it was about
         self.running = load(self.film_file, None) or None  # the film light in progress; survives the daily restart
         self.music, self.tune_file = dict({"geraet": ""}, **(d.get("musik") or {})), os.path.join(folder, "homeassistant_musik.json")
         self.tune = load(self.tune_file, None) or None  # the music light in progress
         self.colors, self.colored, self.heard, self.film_waits = (self.tune or {}).get("farben") or [], 0, 0, False
+        self.fader, self.flying, self.lamp_slots = concurrent.futures.ThreadPoolExecutor(12, "ha-filmlicht"), {}, threading.BoundedSemaphore(12)  # a slow lamp holds up neither the others nor the next press
         self.hand = threading.Lock()  # one command of the two lights at a time: whoever switches waits for it and then has the last word
 
     # ---- address and key
@@ -681,6 +685,8 @@ class Home:
                 return code, {"text": text}
             fade = d.get("dauer") or 0
             return code, dict({"text": text}, **self.settled(d["id"], d["aktion"], d.get("wert"), *before, self.SURE + min(fade, 2)))
+        if method == "POST" and what == ["filmlicht", "zuruf"]:
+            return self.film_cue(body, device)
         if what == ["filmlicht"] and method in ("GET", "POST"):
             return self.film_view(uid, admin, device) if method == "GET" else self.film_set(body, uid, admin, device)
         if method == "POST" and what == ["gutenacht"]:
@@ -748,14 +754,17 @@ class Home:
             time.sleep(0.05)
 
     def let_go(self, eid, colour):
-        """Switched by hand in an app: that light no longer belongs to the film (or, for its colour, to the music)."""
+        """Switched by hand in an app: that light no longer belongs to the film, and for its colour not to the music either. Gives what the music knew of it."""
         with self.hand:
-            run, path = (self.tune, self.tune_file) if colour else (self.running, self.film_file)
-            lamp = run["lampen"].pop(eid, None) if run else None
-            if lamp:
-                with contextlib.suppress(OSError):
-                    self.save(path, run)
-            return lamp
+            lamp = None
+            for run, path in ((self.running, self.film_file),) + (((self.tune, self.tune_file),) if colour else ()):
+                lamp = run["lampen"].pop(eid, None) if run else None
+                if lamp:
+                    with contextlib.suppress(OSError):
+                        self.save(path, run)
+            flying = self.flying.get(eid, ())
+        concurrent.futures.wait(flying, timeout=10)  # what the film light sent before has arrived: the hand has the last word
+        return lamp
 
     def harmless(self, e):
         """Asked again before every command nobody pressed a button for: a switch may be renamed to "Garagentor" after it was chosen."""
@@ -774,6 +783,7 @@ class Home:
         with self.hand:  # all of them, also those not chosen here: the end of the film must not light up the bedroom
             if self.running:
                 self.running["lampen"].clear()
+                self.running["gewaehlt"] = [e for e, p in list(self.devices.items()) if p.get("film")]  # also one that gets power only later
                 with contextlib.suppress(OSError):
                     self.save(self.film_file, self.running)
 
@@ -827,17 +837,17 @@ class Home:
         """`hier`: the film light belongs to the device that asks. The players only for GET, that is a question to Jellyfin."""
         with self.lock:
             lamps = [dict({k: self.shown(e)[k] for k in ("id", "name", "raum", "erreichbar")}, an=bool(p.get("film"))) for e, p in self.devices.items() if e in self.states and self.harmless(e)]
-            out = {"an": self.on("ha_filmlicht"), "geraet": self.film["geraet"], "hier": bool(device) and device == self.film["geraet"], "hell": self.film["hell"], "pause": self.film["pause"],
+            out = {"an": self.on("ha_filmlicht"), "geraet": self.film["geraet"], "hier": bool(device) and device == self.film["geraet"], "hell": self.film["hell"], "pause": self.film["pause"], "farbe": self.film["farbe"],
                    "lampen": sorted(lamps, key=lambda d: (d["raum"] == "", d["raum"].lower(), d["name"].lower()))}
         return 200, dict(out, geraete=self.film_players(uid, admin, device)) if text is None else dict(out, text=text)
 
     def film_set(self, body, uid, admin, device):
-        """Only what is named changes: {"lampe", "dabei"}, {"hell", "pause"}, {"geraet"} ("" = the one that asks), {"an"}. Everything is checked before anything is kept."""
+        """Only what is named changes: {"lampe", "dabei"}, {"hell", "pause"}, {"farbe"}, {"geraet"} ("" = the one that asks), {"an"}. Everything is checked before anything is kept."""
         try:
             d = json.loads(body)
         except ValueError:
             d = None
-        if not isinstance(d, dict) or not d or set(d) - {"lampe", "dabei", "hell", "pause", "geraet", "an"} or ("lampe" in d) != ("dabei" in d) or not all(isinstance(d.get(k, True), bool) for k in ("dabei", "an")):
+        if not isinstance(d, dict) or not d or set(d) - {"lampe", "dabei", "hell", "pause", "farbe", "geraet", "an"} or ("lampe" in d) != ("dabei" in d) or not all(isinstance(d.get(k, True), bool) for k in ("dabei", "an")):
             return 400, {"text": "Unbekannte Einstellung."}
         player = d.get("geraet", self.film["geraet"])
         player = device if "geraet" in d and player == "" else player
@@ -848,15 +858,17 @@ class Home:
             return 409, {"text": "Bitte zuerst das Abspielgerät wählen."}
         if any(k in d and number(d[k], 0, 100) is None for k in ("hell", "pause")):
             return 400, {"text": "Die Helligkeit geht von 0 bis 100."}
+        if "farbe" in d and not film_color(d["farbe"]):
+            return 400, {"text": "Diese Farbe gibt es nicht."}
         code, text = 200, "Gespeichert."
         if "lampe" in d:
             with self.lock:
                 if not isinstance(d["lampe"], str) or d["lampe"] not in self.devices or d["lampe"] not in self.states:  # the same answer for "not ticked" and "does not exist"
                     return 404, {"text": "Dieses Gerät ist nicht freigegeben."}
                 code, text, _ = self.settings("ha_film", d["lampe"], {"wert": "an" if d["dabei"] else "aus"})
-        if code == 200 and {"hell", "pause", "geraet"} & set(d):
+        if code == 200 and {"hell", "pause", "farbe", "geraet"} & set(d):
             with self.lock:
-                code, text, _ = self.settings("ha_film_werte", None, {"wert": {"geraet": player, "hell": d.get("hell", min(self.film["hell"], d.get("pause", 100))), "pause": d.get("pause", self.film["pause"])}})
+                code, text, _ = self.settings("ha_film_werte", None, {"wert": {"geraet": player, "hell": d.get("hell", min(self.film["hell"], d.get("pause", 100))), "pause": d.get("pause", self.film["pause"]), "farbe": d.get("farbe", self.film["farbe"])}})
         if code == 200 and "an" in d and d["an"] != self.on("ha_filmlicht"):
             code, text = self.turn("ha_filmlicht", "an" if d["an"] else "aus") if self.turn else (409, "Das geht nur auf der Dienstseite.")
             self.stir.set()
@@ -977,10 +989,10 @@ class Home:
             self.sweep()
             return 200, "Darf die Kamera jetzt sehen." if v["an"] else "Darf die Kamera nicht mehr sehen.", None
         if act == "ha_film_werte":
-            if not isinstance(v, dict) or not isinstance(v.get("geraet"), str) or len(v["geraet"]) > 200 or number(v.get("hell"), 0, 100) is None or number(v.get("pause"), 0, 100) is None:
+            if not isinstance(v, dict) or not isinstance(v.get("geraet"), str) or len(v["geraet"]) > 200 or number(v.get("hell"), 0, 100) is None or number(v.get("pause"), 0, 100) is None or not film_color(v.get("farbe", "warm")):
                 return 400, "Bitte Werte von 0 bis 100 eingeben.", None
             with self.lock:
-                self.film = {"geraet": v["geraet"], "hell": round(v["hell"]), "pause": max(round(v["pause"]), round(v["hell"]))}
+                self.film = {"geraet": v["geraet"], "hell": round(v["hell"]), "pause": max(round(v["pause"]), round(v["hell"])), "farbe": v.get("farbe", self.film["farbe"])}
                 self.keep()
             return 200, "Gespeichert.", None
         if act == "ha_musik_geraet":
@@ -1037,8 +1049,44 @@ class Home:
             except Exception as e:
                 self.log(f"✗ Licht zu Film und Musik: Unerwarteter Fehler ({type(e).__name__})")
                 time.sleep(60)
-            self.stir.wait(3)
+            self.stir.wait(1 if any(not l["da"] for l in list((self.running or {"lampen": {}})["lampen"].values())) else 3)
             self.stir.clear()
+
+    def film_cue(self, body, device):
+        """The player itself says what it does, so that the light does not wait for the next look at Jellyfin. Only the chosen device counts."""
+        try:
+            d = json.loads(body)
+        except ValueError:
+            d = None
+        if not isinstance(d, dict) or d.get("stand") not in ("film", "pause", "ende") or not isinstance(d.get("film"), str) or not re.fullmatch(r"[0-9a-fA-F-]{1,40}", d["film"], re.A):
+            return 400, {"text": "Unbekannte Meldung."}
+        mine = bool(device) and device == self.film["geraet"]
+        if mine and self.on("ha_filmlicht") and self.is_film(d["film"]):
+            self.cue = {"stand": d["stand"], "film": d["film"], "um": time.time(), "neu": True}
+            self.stir.set()
+        return 200, {"dabei": mine}
+
+    def is_film(self, item):
+        """A film or an episode; music videos, trailers and television leave the light alone. Asked once for each title, a pause costs nothing."""
+        if plain(item) != self.title:
+            try:
+                if ((self.ask(f"/Items?Ids={item}&EnableImages=false") or {}).get("Items") or [{}])[0].get("Type") not in ("Movie", "Episode"):
+                    return False
+            except Exception:
+                return False  # then the light follows what Jellyfin says of the session
+            self.title = plain(item)
+        return True
+
+    def film_now(self, now):
+        """What the chosen device does: (None, "film" or "pause"; id of the film). Its own word goes first: for some seconds Jellyfin may still tell the old state, and at the end until it knows."""
+        c = self.cue
+        if c and c["stand"] != "ende" and now - c["um"] < self.CUE:
+            return c["stand"], c["film"]
+        s = self.plays(self.film["geraet"])
+        film = s and s["NowPlayingItem"].get("Id")
+        if c and c["stand"] == "ende" and now - c["um"] < 60 and (not s or plain(film) == plain(c["film"])):
+            return None, None
+        return s and ("pause" if (s.get("PlayState") or {}).get("IsPaused") else "film"), film
 
     def aim(self, lamp, phase):
         """A chosen lamp goes to the brightness that was set, also from off. What cannot be dimmed is off in the film and never comes on for the pause alone."""
@@ -1067,11 +1115,11 @@ class Home:
         seen = None
         if on:
             try:
-                s = self.plays(self.film["geraet"])
+                seen, film = self.film_now(now)
             except Exception:
                 return
-            seen = s and ("pause" if (s.get("PlayState") or {}).get("IsPaused") else "film")
-        if old and not (seen and run["film"] == s["NowPlayingItem"].get("Id")):  # nobody wants yesterday's light tonight
+        cue = self.cue if on else None
+        if old and not (seen and plain(run["film"]) == plain(film)):  # nobody wants yesterday's light tonight
             self.film_done()
             run = None
             if not seen:
@@ -1085,76 +1133,149 @@ class Home:
                     return
                 run = {"phase": "", "zuletzt": now, "gesichert": now, "lampen": {}, "gewaehlt": []}
                 self.running = run
-            run.update(zuletzt=now, film=s["NowPlayingItem"].get("Id"))
+            run.update(zuletzt=now, film=film)
             if now - run["gesichert"] > 60:
                 run["gesichert"] = now
                 self.save(self.film_file, run)
             phase = seen
         elif not run:
             return
-        elif run["phase"] != "ende" and on and now - run["zuletzt"] < self.END:
+        elif run["phase"] != "ende" and on and now - run["zuletzt"] < self.END and not (cue and cue["stand"] == "ende"):
             phase = run["phase"]  # the gap between two episodes
         else:
             phase = "ende"
         if phase != "ende":
+            known = run.setdefault("gewaehlt", list(lamps))
             for e in lamps:  # all at the start, later only the newly chosen: one that was switched by hand does not come back
                 lamp = self.states.get(e) or {}
-                if e not in run.setdefault("gewaehlt", list(lamps)) and e not in run["lampen"] and level(lamp) is not None:
-                    run["lampen"][e] = {"vorher": level(lamp), "dimmbar": can_dim(e, lamp), "ziel": level(lamp), "da": True, "soll": None}
-            run["gewaehlt"] = lamps
-        picked = [(e, l, self.aim(l, phase if e in lamps else "ende")) for e, l in list(run["lampen"].items())]  # no longer chosen: back to before
-        fresh = [x for x in picked if phase != run["phase"] or x[1].get("soll", x[2]) != x[2]]
-        if fresh or phase != run["phase"]:
-            for e, l, want in fresh:
-                cur = level(self.states.get(e))
-                if l["da"] and cur is not None and not near(cur, l["ziel"]):
-                    run["lampen"].pop(e, None)
-                    continue
-                way = [x for x in (l.get("von"), l["ziel"], cur, *(l.get("weg") or [])) if x is not None] if not l["da"] or now - l.get("um", 0) < self.SETTLE else None
-                l.update(von=l["ziel"] if cur is None else cur, weg=way and [min(way), max(way)], ziel=want, soll=want, da=False, mal=0, um=0)
-            if phase != run["phase"]:
-                run.update(phase=phase, seit=now)
-            self.save(self.film_file, run)  # before the first command: the way back must survive a crash
+                if e not in known and level(lamp) is not None:  # one without power comes in when it is back
+                    run["lampen"].setdefault(e, {"vorher": level(lamp), "zurueck": colour(lamp) if level(lamp) else None, "dimmbar": can_dim(e, lamp), "ziel": level(lamp), "da": True, "soll": None})
+                    known.append(e)
+            run["gewaehlt"] = [e for e in known if e in lamps]
+        moving, told = [], None
         for e, l in list(run["lampen"].items()):
-            self.film_lamp(run, e, l, now)
+            if not self.harmless(e):
+                run["lampen"].pop(e, None)
+                continue
+            goes, cur = phase if e in lamps else "ende", level(self.states.get(e))  # no longer chosen: back to before
+            want = self.aim(l, goes)
+            soll = [want, self.tint(e, l, goes) if want else None]
+            fresh = l.get("soll", soll) != soll or phase != run["phase"] and l["ziel"] != want
+            if cur is None:
+                if fresh:
+                    l.update(soll=soll, ziel=want, da=False, mal=0, um=0)
+                continue
+            own = now - l.get("um", 0) < self.CHECK  # a lamp may still tell of the way, or flash up as it was: not somebody's hand
+            if l["da"] and not own:
+                if not near(cur, l["ziel"]) or cur and l.get("ist") and rgb(self.states[e]) and max(abs(a - b) for a, b in zip(rgb(self.states[e]), l["ist"])) > 12:
+                    self.film_drop(run, e, "von Hand geändert")
+                    continue
+                l["ist"] = l.get("ist") or rgb(self.states[e])  # lamps report their colour a little different
+            at = l["jetzt"] if own and l.get("jetzt") is not None else cur  # broken off: from where it was told to be, its report comes late
+            if fresh:
+                l.update(soll=soll, ziel=want, da=not own and near(cur, want) and not soll[1], mal=0, um=0, ist=None)
+                if not l["da"]:
+                    moving.append((e, l, at))
+            elif l["da"]:
+                l["soll"] = soll
+            elif near(cur, l["ziel"]) and not l.get("offen") and l["mal"]:
+                l["da"] = True
+            elif own and l["mal"]:
+                continue
+            elif cur == 0 and l["ziel"] and l["mal"] and l.get("von"):
+                self.film_drop(run, e, "von Hand ausgeschaltet")
+            elif l["mal"] >= 3:
+                self.film_drop(run, e, "reagiert nicht")
+            elif l["mal"] == 2 and cur and l["ziel"] and not l.get("offen") and not near(cur, l["von"]):  # twice told, it moved and stopped: it cannot go lower
+                l.update(ziel=cur, da=True)
+            else:
+                moving.append((e, l, at))
+        if phase != run["phase"]:
+            run.update(phase=phase, seit=now)
+            new = cue and cue.pop("neu", None) and cue["um"]
+            if moving:  # no names: only how many take part, and whether it is quick enough
+                told = lambda: self.log(f"Filmlicht {phase}: {len(moving)} von {len(lamps)} Lampen" + (f", erster Befehl {max(0, round((time.time() - new) * 1000))} ms nach der Meldung" if new else ""))  # noqa: E731
+        if moving or len(run["lampen"]) != run.get("zahl"):
+            run["zahl"] = len(run["lampen"])
+            self.save(self.film_file, run)  # before the first command: the way back must survive a crash
+        self.fade(run, moving, phase, now, told)
+        for e, l in list(run["lampen"].items()):
             if e not in lamps and l["da"] and phase != "ende":
                 run["lampen"].pop(e, None)
                 self.save(self.film_file, run)
         if phase == "ende" and (all(l["da"] for l in run["lampen"].values()) or now - run["seit"] > 60):
             self.film_done()
 
-    def film_lamp(self, run, e, l, now):
-        if not self.harmless(e):
-            run["lampen"].pop(e, None)
-            return
-        cur = level(self.states.get(e))
-        if cur is None:
-            return
-        late = l.get("weg")  # changed again in the middle of a fade: the lamp may still report everything between the values before
-        if near(cur, l["ziel"]) and (late is None or l["mal"] and now - l["um"] >= 3):
-            l.update(da=True, weg=None)
-            return
-        ways = [l["von"], l["ziel"], *(late or [])]
-        if l["da"] or not min(ways) - 3 <= cur <= max(ways) + 3 or (cur == 0 and l["ziel"] and l["von"] and not (late and late[0] == 0)):
-            run["lampen"].pop(e, None)  # changed by somebody else
-            return self.save(self.film_file, run)
-        if l["mal"] and now - l["um"] < self.SETTLE:
-            return
-        if l["mal"] and not near(cur, l["von"]):  # it moved and stopped: a lamp that cannot go lower
-            l["ziel"], l["da"] = cur, True
-            return
-        if l["mal"] >= 3:
-            run["lampen"].pop(e, None)
-            return
-        l["mal"], l["um"] = l["mal"] + 1, now
-        domain, data = e.split(".")[0], {"entity_id": e}
-        if l["dimmbar"]:
-            data["transition"] = 2 if run["phase"] == "pause" else 3
-            if l["ziel"]:
-                data["brightness_pct"] = l["ziel"]
-        with self.hand, contextlib.suppress(Down):  # tried again after SETTLE
-            if run["lampen"].get(e) is l:
-                self.rest("POST", f"/api/services/{domain}/" + ("turn_on" if l["ziel"] else "turn_off"), data)
+    def film_drop(self, run, e, why):
+        run["lampen"].pop(e, None)
+        self.log(f"Filmlicht: eine Lampe ist nicht mehr dabei ({why})")
+
+    def tint(self, e, l, phase):
+        """One colour for all that can: in the film the chosen one, afterwards the one from before. None = the lamp keeps its own, also where nobody could bring that back."""
+        if phase == "ende" or self.film["farbe"] == "vorher":
+            return l.get("zurueck")
+        if l["vorher"] and not l.get("zurueck"):
+            return None
+        a = (self.states.get(e) or {}).get("attributes") or {}
+        modes, c = set(a.get("supported_color_modes") or []), self.film["farbe"]
+        if c != "warm" and modes & COLOR_MODES:
+            return {"rgb_color": [int(c[i:i + 2], 16) for i in (1, 3, 5)]}
+        if "color_temp" in modes:
+            lo, hi = number(a.get("min_color_temp_kelvin"), 1000, 20000) or 2000, number(a.get("max_color_temp_kelvin"), 1000, 20000) or 6500
+            return {"color_temp_kelvin": round(max(lo, min(hi, 2700)))}
+        return {"rgb_color": [255, 167, 87]} if modes & COLOR_MODES else None
+
+    def fade(self, run, moving, phase, now, told):
+        """All lamps start together and arrive together. Who can fade by itself gets one command; for the others the service goes in a few steps. The next
+        press of a key breaks it off: what is not there yet starts from where it stands."""
+        seconds = self.FADE[phase]
+        steps, k, start = max(1, round(seconds / self.STEP)), 0, time.monotonic()
+        for e, l, cur in moving:
+            a = (self.states.get(e) or {}).get("attributes") or {}
+            l.update(von=l["von"] if l["mal"] else cur, offen=True, mal=l["mal"] + 1, um=now, jetzt=None)
+            l["sanft"] = not l["dimmbar"] or l["mal"] > 1 or bool(int(number(a.get("supported_features"), 0, 1 << 30) or 0) & 32)
+        while k < steps and moving:
+            first, k = not k, min(steps, max(k + 1, int((time.monotonic() - start) / self.STEP) + 1))  # a slow lamp gets fewer steps, not a longer fade
+            calls = {}
+            with self.hand:
+                for e, l, cur in moving:
+                    self.flying[e] = [f for f in self.flying.get(e, ()) if not f.done()]
+                    if run["lampen"].get(e) is not l or l["sanft"] and not first:
+                        continue
+                    v = l["ziel"] if l["sanft"] or k == steps else max(1, round(cur + (l["ziel"] - cur) * k / steps))
+                    if not first and l["jetzt"] == v and not l["offen"] or 0 < k < steps and len(self.flying[e]) > 1:
+                        continue  # a lamp that is still busy leaves steps out, never the last one
+                    data = {}
+                    if v and l["dimmbar"]:
+                        data["brightness_pct"] = v
+                        if l["offen"] and l["soll"][1]:  # with the first step, so that it never lights up in the old colour
+                            data.update(l["soll"][1])
+                    if l["sanft"] and l["dimmbar"]:
+                        data["transition"] = seconds
+                    # all together at the start; afterwards each by itself, or the slowest of them would set the pace
+                    key = (f"{e.split('.')[0]}/turn_{'on' if v else 'off'}", json.dumps(data, sort_keys=True), e if l["mal"] > 1 or not first else "")
+                    calls.setdefault(key, []).append((e, l))
+                    l["jetzt"], l["offen"] = v, False
+                for key, group in calls.items():
+                    f = self.fader.submit(self.fade_step, key, group)
+                    for e, _ in group:
+                        self.flying[e].append(f)
+            if first and told:
+                told()
+            if all(l["sanft"] for _, l, _ in moving):
+                return
+            if k < steps and self.stir.wait(max(0, start + k * self.STEP - time.monotonic())):
+                for _, l, _ in moving:
+                    if not l["sanft"]:
+                        l["mal"] = 0  # on its way: goes on from here at once
+                return
+
+    def fade_step(self, key, group):
+        try:
+            self.rest("POST", "/api/services/" + key[0], dict(json.loads(key[1]), entity_id=[e for e, _ in group] if len(group) > 1 else group[0][0]), slots=self.lamp_slots)
+        except Down:  # the next step takes the colour along again; after the last one it is told once more after CHECK
+            for _, l in group:
+                l["offen"] = True
 
     # ---- light follows the music
     def music_tick(self, now):
@@ -1275,6 +1396,15 @@ def risky(eid, a):
 def tellable(eid, s):
     """Things that happen; a thermometer would report all day."""
     return eid.startswith(("binary_sensor.", "event.")) or (eid.startswith("sensor.") and not (s.get("attributes") or {}).get("unit_of_measurement"))
+
+
+def plain(item):
+    """An id of Jellyfin, with and without dashes."""
+    return str(item or "").replace("-", "").lower()
+
+
+def film_color(c):
+    return isinstance(c, str) and (c in ("warm", "vorher") or bool(COLOR.fullmatch(c)))
 
 
 def filmable(eid, delicate):
