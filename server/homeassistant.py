@@ -860,6 +860,9 @@ class Home:
         if code == 200 and "an" in d and d["an"] != self.on("ha_filmlicht"):
             code, text = self.turn("ha_filmlicht", "an" if d["an"] else "aus") if self.turn else (409, "Das geht nur auf der Dienstseite.")
             self.stir.set()
+            with contextlib.suppress(Exception):  # only a hint
+                if code == 200 and d["an"] and not self.plays(player):
+                    return 200, dict(self.film_view(uid, admin, device, text)[1], hinweis="Geht an, sobald ein Film läuft.")
         return self.film_view(uid, admin, device, text) if code == 200 else (code, {"text": text})
 
     # ---- choices of the owner (status page, administrator)
@@ -1038,11 +1041,18 @@ class Home:
             self.stir.clear()
 
     def aim(self, lamp, phase):
-        want = {"film": self.film["hell"], "pause": self.film["pause"], "ende": 100}[phase]
-        return min(lamp["vorher"], want) if lamp["dimmbar"] else 100 if want and phase != "film" else 0
+        """A chosen lamp goes to the brightness that was set, also from off. What cannot be dimmed is off in the film and never comes on for the pause alone."""
+        if phase == "ende":
+            return lamp["vorher"]
+        want = self.film["hell" if phase == "film" else "pause"]
+        return want if lamp["dimmbar"] else lamp["vorher"] if want and phase == "pause" else 0
+
+    def plays(self, device):
+        """The session in which this device has a film or an episode open, None = none."""
+        return next((s for s in self.ask("/Sessions") or [] if s.get("DeviceId") == device and (s.get("NowPlayingItem") or {}).get("Type") in ("Movie", "Episode")), None)
 
     def film_tick(self, now):
-        """Start: chosen lamps that are on go down. Pause: gently up. End: back to before. A lamp somebody else changed
+        """Start: the chosen lamps go to the brightness of the film. Pause: gently up. End: back to before, also to off. A lamp somebody else changed
         meanwhile is theirs from then on. No answer from Jellyfin or Home Assistant is neither an end nor a change."""
         self.film_waits = False
         run, on = self.running, self.on("ha_filmlicht") and self.on("homeassistant") and bool(self.film["geraet"])
@@ -1057,10 +1067,9 @@ class Home:
         seen = None
         if on:
             try:
-                sessions = self.ask("/Sessions") or []
+                s = self.plays(self.film["geraet"])
             except Exception:
                 return
-            s = next((s for s in sessions if s.get("DeviceId") == self.film["geraet"] and (s.get("NowPlayingItem") or {}).get("Type") in ("Movie", "Episode")), None)
             seen = s and ("pause" if (s.get("PlayState") or {}).get("IsPaused") else "film")
         if old and not (seen and run["film"] == s["NowPlayingItem"].get("Id")):  # nobody wants yesterday's light tonight
             self.film_done()
@@ -1090,7 +1099,7 @@ class Home:
         if phase != "ende":
             for e in lamps:  # all at the start, later only the newly chosen: one that was switched by hand does not come back
                 lamp = self.states.get(e) or {}
-                if e not in run.setdefault("gewaehlt", list(lamps)) and e not in run["lampen"] and lamp.get("state") == "on":
+                if e not in run.setdefault("gewaehlt", list(lamps)) and e not in run["lampen"] and level(lamp) is not None:
                     run["lampen"][e] = {"vorher": level(lamp), "dimmbar": can_dim(e, lamp), "ziel": level(lamp), "da": True, "soll": None}
             run["gewaehlt"] = lamps
         picked = [(e, l, self.aim(l, phase if e in lamps else "ende")) for e, l in list(run["lampen"].items())]  # no longer chosen: back to before

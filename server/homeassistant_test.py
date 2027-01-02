@@ -384,6 +384,7 @@ def settled(home, fake, S, A):
 
 def rooms(home, fake, S, A):
     """A room releases what is easy to judge; scenes only when Home Assistant names harmless parts."""
+    home.registries = lambda r: None  # a late answer of the fake, which does not know this kitchen, would take the rooms away again
     for s in (state("light.k1", "on", friendly_name="Küche 1"), state("switch.k2", "on", friendly_name="Relais 7"), state("binary_sensor.k3", "off", friendly_name="Fenster K", device_class="window"),
               state("cover.k4", "closed", friendly_name="Tor K", device_class="gate", supported_features=15), state("sensor.k5", "3", friendly_name="Signal", unit_of_measurement="dB"),
               state("scene.k6", "x", friendly_name="Essen", entity_id=["light.k1"]), state("scene.k7", "x", friendly_name="Brücke"), state("scene.k8", "x", friendly_name="Kommen", entity_id=["light.k1", "cover.k4"]),
@@ -404,6 +405,7 @@ def rooms(home, fake, S, A):
     assert S("ha_raum", "", "an")[0] == S("ha_raum", None, "an")[0] == S("ha_raum", "Küche", "x")[0] == 400 and S("ha_raum", "Mond", "an")[1] == "0 Geräte freigegeben."
     for e in [e for e in fake.states if e[-2:-1] == "k" and e[-1].isdigit()]:
         del fake.states[e], home.states[e]
+    del home.registries
 
 
 def cameras(home, fake, S, A, logs, td):
@@ -526,10 +528,10 @@ def film(home, fake, on, sessions, S, load):
         play(*other)
         assert tick() == 0 and not home.running
     play()
-    assert tick() == 2 and lamp() == 10 and lamp("light.flur") == 0 and lamp("light.aus") == 0
-    assert load(home.film_file, {})["lampen"]["light.sofa"]["vorher"] == 80 and tick() == 0
+    assert tick() == 3 and lamp() == lamp("light.aus") == 10 and lamp("light.flur") == 0, "auch die ausgeschaltete geht an"
+    assert load(home.film_file, {})["lampen"]["light.aus"]["vorher"] == 0 and load(home.film_file, {})["lampen"]["light.sofa"]["vorher"] == 80 and tick() == 0
     play(paused=True)
-    assert tick() == 2 and lamp() == 40 and lamp("light.flur") == 100
+    assert tick() == 3 and lamp() == lamp("light.aus") == 40 and lamp("light.flur") == 100
     play()
     tick()
     assert lamp() == 10 and tick() == 0
@@ -549,6 +551,27 @@ def film(home, fake, on, sessions, S, load):
     assert lamp() == 80 and lamp("light.flur") == 100 and lamp("light.aus") == 0
     tick()
     assert not home.running and not os.path.exists(home.film_file)
+
+    user("light.flur", "off")  # what cannot be dimmed does not come on, neither in the film nor in the pause; 0 % stays dark
+    home.film["hell"] = 0
+    play()
+    assert tick() == 1 and lamp() == lamp("light.aus") == lamp("light.flur") == 0 and tick() == 0
+    play(paused=True)
+    tick(), tick()
+    assert lamp("light.aus") == 40 and lamp("light.flur") == 0
+    user("light.aus", "off")  # switched off by hand: stays off
+    tick()
+    play()
+    tick()
+    play(paused=True)
+    tick()
+    assert lamp("light.aus") == 0 and "light.aus" not in home.running["lampen"]
+    sessions[:] = []
+    tick(), tick(20), tick()
+    assert lamp() == 80 and lamp("light.aus") == 0 and not home.running
+    home.film["hell"] = 10
+    user("light.flur", "on")
+    S("ha_film", "light.aus", "aus")
 
     play()  # somebody makes it brighter during the film: theirs from now on
     tick(), tick()
@@ -629,7 +652,7 @@ def film_app(home, fake, on, sessions, S, load):
     assert home.answer("POST", ["filmlicht"], {}, b"[1]", "a" * 32, True, "tv")[0] == home.answer("POST", ["filmlicht"], {}, b"{", "a" * 32, True, "tv")[0] == 400
     assert P(an=True)[0] == 409 and json.dumps([home.film, home.devices]) == before and "ha_filmlicht" not in on
     code, v = P(uid=kid, admin=False, an=True, geraet="")
-    assert code == 200 and v["an"] and v["hier"] and home.film["geraet"] == "tv" and "geraete" not in v
+    assert v["hinweis"] == "Geht an, sobald ein Film läuft." and code == 200 and v["an"] and v["hier"] and home.film["geraet"] == "tv" and "geraete" not in v
     assert G("handy", kid, False)[1]["geraete"] == [{"id": "tv", "name": "Fernseher · Fire Free Player"}] and not G("handy")[1]["hier"]
     assert P("handy", geraet="")[1]["hier"] and home.film["geraet"] == "handy" and P("handy", geraet="tv")[1]["geraet"] == "tv"
     assert P(lampe="light.sofa", dabei=True)[1]["text"] == "Gespeichert." and [d["id"] for d in G()[1]["lampen"] if d["an"]] == ["light.sofa"]
